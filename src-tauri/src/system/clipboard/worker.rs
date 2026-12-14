@@ -72,14 +72,15 @@ pub enum WorkerExit {
 /// 内容约 1 秒后自动重新弹出）相反：旧实现保住了「重复复制仍能触发」，
 /// 却让关闭动作自身变成重新触发的扳机，违反「关闭就是关闭」这条更根本
 /// 的产品承诺。
-fn absorb_current(backend: &mut dyn ClipboardBackend) -> (Option<String>, Option<u32>) {
+/// 返回 `None` 表示读取失败（此时调用方应保留原有 `last_text`，绝不能
+/// 把它当成「剪贴板为空」而清掉基线）。`Some((None, seq))` 才是真正的空剪贴板。
+fn absorb_current(backend: &mut dyn ClipboardBackend) -> Option<(Option<String>, Option<u32>)> {
     let seq = backend.seq();
-    let text = match backend.get_text() {
-        Ok(ClipboardRead::Text(t)) => Some(t),
-        // 读失败或内容为空时置 None：与 `get_text().ok()` 的既有语义一致
-        _ => None,
-    };
-    (text, seq)
+    match backend.get_text() {
+        Ok(ClipboardRead::Text(t)) => Some((Some(t), seq)),
+        Ok(ClipboardRead::Empty) => Some((None, seq)),
+        Err(_) => None,
+    }
 }
 
 /// 「这次读取是不是一段新内容」的判定（计划第 54 节：核心算法纯函数化）。
@@ -139,15 +140,23 @@ pub fn run_worker(
     sink: &dyn TranslationSink,
     timing: WorkerTiming,
 ) -> WorkerExit {
-    let mut last_text: Option<String> = None;
+    // 启动基线：进程启动时剪贴板里已经存在的内容不是「用户刚刚复制」，
+    // 不能触发翻译。先吸收当前快照；若首次读取失败，则等第一次成功读取
+    // 时补吸收（下面的 startup_absorb_pending），期间照常走读取退避。
+    let initial = absorb_current(backend.as_mut());
+    let mut last_text: Option<String> = initial.as_ref().and_then(|(text, _)| text.clone());
+    // 上次判定时的剪贴板序列号，用于识别「同一段文本被重新复制」。
+    // None = 平台不提供序列号，走 seq 不可用时的降级策略（见 is_new 判定）
+    let mut last_seq: Option<u32> = initial
+        .as_ref()
+        .and_then(|(_, seq)| *seq)
+        .or_else(|| backend.seq());
+    let mut startup_absorb_pending = initial.is_none();
     // 防抖挂起项：请求文本（QT-009 的结构保真版本）+ 入队时刻 +
     // 去重键（normalize_text 的折叠键，与 last_text 的比较语义一致）。
     // 此前 pending 只存归一化键并把键直接当翻译输入 —— 终端日志与代码
     // 的空白结构在进入翻译源之前就被折叠掉了。
     let mut pending: Option<PendingCopy> = None;
-    // 上次判定时的剪贴板序列号，用于识别「同一段文本被重新复制」。
-    // None = 平台不提供序列号，走 seq 不可用时的降级策略（见 is_new 判定）
-    let mut last_seq: Option<u32> = backend.seq();
 
     loop {
         if controller.is_shutdown_requested() {
@@ -173,30 +182,54 @@ pub fn run_worker(
         //   同文本 + 同序列号 → 原地未动，不触发（浮窗保持关闭）
         //   同文本 + 序列号变化 → 用户真的重新复制了一次，正常触发
         if controller.reset_requested.swap(false, Ordering::SeqCst) {
-            let (absorbed, seq) = absorb_current(backend.as_mut());
-            last_seq = seq;
-            last_text = absorbed;
-            pending = None;
-            tracing::info!(
-                "[clipboard] hide_popup 触发：seq={:?} absorbed={}",
-                last_seq,
-                last_text.is_some()
-            );
+            if let Some((absorbed, seq)) = absorb_current(backend.as_mut()) {
+                last_seq = seq;
+                last_text = absorbed;
+                pending = None;
+                tracing::info!(
+                    "[clipboard] hide_popup 触发：seq={:?} absorbed={}",
+                    last_seq,
+                    last_text.is_some()
+                );
+            } else {
+                // 读取失败时保留旧基线，并且把重置请求放回去：不能继续
+                // 往下走「正常读取」，否则一旦下次读取成功，会把关闭前
+                // 的旧内容/新复制直接送进翻译，绕过关闭语义。
+                controller.reset_requested.store(true, Ordering::SeqCst);
+                tracing::warn!(
+                    event = "clipboard_hide_absorb_failed",
+                    "[clipboard] hide_popup 吸收读取失败，保留旧基线并重试"
+                );
+                thread::sleep(timing.poll_interval);
+                continue;
+            }
         }
 
         // 从暂停恢复：吸收当前内容，避免翻译暂停期间用户复制的东西。
         // 与上面的 hide_popup 路径共用吸收语义，只是日志事件不同。
         if controller.take_absorb_request() {
-            let (absorbed, seq) = absorb_current(backend.as_mut());
-            last_seq = seq;
-            last_text = absorbed;
-            pending = None;
-            tracing::info!(
-                event = "clipboard_resume_absorbed",
-                "[clipboard] resume 触发：seq={:?} absorbed={}",
-                last_seq,
-                last_text.is_some()
-            );
+            if let Some((absorbed, seq)) = absorb_current(backend.as_mut()) {
+                last_seq = seq;
+                last_text = absorbed;
+                pending = None;
+                tracing::info!(
+                    event = "clipboard_resume_absorbed",
+                    "[clipboard] resume 触发：seq={:?} absorbed={}",
+                    last_seq,
+                    last_text.is_some()
+                );
+            } else {
+                // 读取失败：把吸收请求放回去，下一轮再试；保留旧基线。
+                // 必须 continue，不能在同轮继续读——否则成功读取会把
+                // 暂停期间复制的内容直接翻译，恢复吸收形同虚设。
+                controller.request_absorb();
+                tracing::warn!(
+                    event = "clipboard_resume_absorb_failed",
+                    "[clipboard] resume 吸收读取失败，下一轮重试"
+                );
+                thread::sleep(timing.poll_interval);
+                continue;
+            }
         }
 
         thread::sleep(timing.poll_interval);
@@ -271,6 +304,20 @@ pub fn run_worker(
         // 变化代数提前到 app 写入吸收之前读取：期望登记要靠「代数是否
         // 从基线前进」判断写入是否落地（QT-013）
         let current_seq = backend.seq();
+
+        // 启动时首次读取失败过：第一次成功读到的内容作为基线吸收，
+        // 不触发翻译（它与「启动前就在剪贴板里」无法区分）。
+        if startup_absorb_pending {
+            startup_absorb_pending = false;
+            last_text = Some(current);
+            last_seq = current_seq;
+            pending = None;
+            tracing::info!(
+                event = "clipboard_startup_absorbed",
+                "[clipboard] 启动后首次成功读取，吸收现有内容作为基线"
+            );
+            continue;
+        }
 
         // app 主动写入剪贴板（复制译文/原文）：哈希匹配 + 代数前进才吸收。
         // 文本相同但代数未前进 = 写入尚未落地，保留登记且不触发翻译；
@@ -442,6 +489,47 @@ mod tests {
             "测试应通过停机请求结束"
         );
         (sink.emitted(), controller)
+    }
+
+    // ── 启动基线：已有剪贴板内容不得被当成新复制 ──────────────────────
+
+    #[test]
+    fn startup_existing_clipboard_is_absorbed_without_translating() {
+        let controller = Arc::new(MonitorController::new());
+        let backend = MockClipboardBackend::new_with_existing_clipboard(vec![Step::Text(
+            "pre-existing clipboard",
+        )]);
+        let (sink, handle) = spawn(backend, &controller, usize::MAX);
+
+        thread::sleep(Duration::from_millis(40));
+        controller.request_shutdown();
+        let exit = handle.join().unwrap();
+
+        assert!(matches!(exit, WorkerExit::Shutdown));
+        assert!(
+            sink.emitted().is_empty(),
+            "启动前就在剪贴板里的内容不能触发翻译"
+        );
+    }
+
+    #[test]
+    fn startup_read_failure_absorbs_the_first_successful_snapshot() {
+        let controller = Arc::new(MonitorController::new());
+        let backend = MockClipboardBackend::new_with_existing_clipboard(vec![
+            Step::Transient("CLIPBOARD_OCCUPIED"),
+            Step::Text("pre-existing clipboard"),
+        ]);
+        let (sink, handle) = spawn(backend, &controller, usize::MAX);
+
+        thread::sleep(Duration::from_millis(40));
+        controller.request_shutdown();
+        let exit = handle.join().unwrap();
+
+        assert!(matches!(exit, WorkerExit::Shutdown));
+        assert!(
+            sink.emitted().is_empty(),
+            "启动读取失败后的首个成功快照也只能作为基线"
+        );
     }
 
     // ── 计划 34.2：连续读取失败后自动恢复 ────────────────────────────────
