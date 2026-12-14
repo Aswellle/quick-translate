@@ -24,14 +24,17 @@ vi.mock("@/lib/commands", async (importOriginal) => {
     importGlossaryCsv: vi.fn(),
     exportGlossaryJson: vi.fn(),
     exportGlossaryCsv: vi.fn(),
+    copyToClipboard: vi.fn(),
   };
 });
 
 vi.mock("@/components/ToastManager", () => ({ toast: vi.fn() }));
 
 import {
+  copyToClipboard,
   createGlossaryEntry,
   deleteGlossaryEntry,
+  exportGlossaryJson,
   importGlossaryJson,
   listGlossaryEntries,
 } from "@/lib/commands";
@@ -40,6 +43,8 @@ const mockedList = vi.mocked(listGlossaryEntries);
 const mockedCreate = vi.mocked(createGlossaryEntry);
 const mockedDelete = vi.mocked(deleteGlossaryEntry);
 const mockedImportJson = vi.mocked(importGlossaryJson);
+const mockedExportJson = vi.mocked(exportGlossaryJson);
+const mockedCopy = vi.mocked(copyToClipboard);
 
 function config(provider: string): AppConfig {
   return {
@@ -211,6 +216,20 @@ describe("GlossaryTab", () => {
       true,
       "inline"
     );
+  });
+
+  it("复制导出走 Rust 剪贴板命令，避免被监控当成用户复制", async () => {
+    mockedList.mockResolvedValue([]);
+    mockedExportJson.mockResolvedValue("[]");
+    render();
+    await act(async () => {});
+
+    await act(async () => {
+      clickByText(container, "复制 JSON");
+    });
+
+    expect(mockedExportJson).toHaveBeenCalledWith("en", "zh");
+    expect(mockedCopy).toHaveBeenCalledWith("[]");
   });
 
   it("腾讯云术语库 ID 失焦提交", async () => {
