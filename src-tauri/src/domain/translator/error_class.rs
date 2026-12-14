@@ -27,9 +27,13 @@ pub enum ErrorClass {
     Auth,
     /// 额度耗尽。重试无意义 —— 要用户充值或换源。
     Quota,
-    /// 不支持的语种、输入过长、本地配置错误。
+    /// 不支持的语种、本地配置错误等。
     /// 换 provider 大概率也没用，因此默认不 fallback。
     Permanent,
+    /// 当前 provider 因请求体积拒绝（HTTP 413/414），例如 Google GET
+    /// query 装不下长文本。这不是 provider 故障，但换一个 POST 型 provider
+    /// 可能成功：允许 fallback、不重试、不计熔断。
+    InputTooLong,
     /// 源语言与目标语言相同。**这不是失败**，是一次正常的空操作。
     SameLanguage,
 }
@@ -43,17 +47,21 @@ impl ErrorClass {
     pub fn counts_toward_circuit(self) -> bool {
         match self {
             Self::Transient | Self::RateLimit | Self::Auth | Self::Quota => true,
-            Self::Permanent | Self::SameLanguage => false,
+            Self::Permanent | Self::InputTooLong | Self::SameLanguage => false,
         }
     }
 
     /// 是否允许换下一个 provider。
     ///
     /// Permanent 不换：同一个请求打到哪家都是同样结果，换源只是让用户
-    /// 多等几个超时。SameLanguage 不换：它根本不是失败。
+    /// 多等几个超时。InputTooLong 换：另一种 provider 的传输方式可能
+    /// 装得下（Google 的 GET query 装不下，不代表 DeepL 的 POST 装不下）。
+    /// SameLanguage 不换：它根本不是失败。
     pub fn allows_fallback(self) -> bool {
         match self {
-            Self::Transient | Self::RateLimit | Self::Auth | Self::Quota => true,
+            Self::Transient | Self::RateLimit | Self::Auth | Self::Quota | Self::InputTooLong => {
+                true
+            }
             Self::Permanent | Self::SameLanguage => false,
         }
     }
@@ -89,6 +97,12 @@ pub fn classify(err: &AppError) -> ErrorClass {
         // 不是失败，是正常的空操作
         AppError::SameLanguage { .. } => ErrorClass::SameLanguage,
 
+        // 请求体积被当前 provider 拒绝：换一种传输方式（POST vs GET）可能
+        // 成功，因此单独归类为「允许 fallback、不重试、不计熔断」。
+        AppError::ProviderRejected {
+            status: 413 | 414, ..
+        } => ErrorClass::InputTooLong,
+
         // 输入的锅，不是 provider 的锅。
         // ProviderRejected 同理：4xx 表示「这个请求被拒绝了」，
         // 换一家还是同样结果，而 provider 本身是健康的。
@@ -100,7 +114,7 @@ pub fn classify(err: &AppError) -> ErrorClass {
         | AppError::SensitiveContentBlocked { .. } => ErrorClass::Permanent,
 
         // 本地配置错误：换源也没用，得先修配置
-        AppError::ConfigError(_) => ErrorClass::Permanent,
+        AppError::ConfigError(_) | AppError::ConfigSideEffectFailed(_) => ErrorClass::Permanent,
 
         // 聚合错误：它只应由引擎自己产生，不该出现在单 provider 的返回值里。
         // 归为 Permanent 会让「不该发生」表现为「不去重试」，比误熔断安全。
@@ -184,6 +198,22 @@ mod tests {
             "语种/输入问题不是 provider 的健康问题 —— 熔断它会白白损失一个正常的翻译源"
         );
         assert!(!c.allows_fallback(), "换一家也是同样结果");
+    }
+
+    /// 413/414 是「当前 provider 装不下」，不是 provider 故障：换源可能成功，
+    /// 但绝不能重试或熔断一家健康的源。
+    #[test]
+    fn oversized_request_falls_back_without_penalizing_the_provider() {
+        for status in [413u16, 414] {
+            let c = cls(AppError::ProviderRejected {
+                provider: "google".into(),
+                status,
+            });
+            assert_eq!(c, ErrorClass::InputTooLong);
+            assert!(c.allows_fallback());
+            assert!(!c.counts_toward_circuit());
+            assert!(!c.uses_long_cooldown());
+        }
     }
 
     #[test]

@@ -165,6 +165,7 @@ export const ERROR_MESSAGES: Record<string, string> = {
   CLIPBOARD_ERROR:     "剪贴板操作失败",
   DATABASE_ERROR:      "数据存储错误",
   CONFIG_ERROR:        "配置错误",
+  CONFIG_SIDE_EFFECT_FAILED: "设置已保存，但部分项未能生效，请重试",
   // 计划第 52 节：error code ≠ user message。以下错误码原先缺席，
   // 会把 Rust 的 to_string() 原样漏进浮窗/设置面板。
   STORAGE_UNAVAILABLE: "本地存储暂不可用，历史记录功能已降级",

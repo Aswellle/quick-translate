@@ -17,10 +17,11 @@
 // 关键性质：翻译结果在入队之前就已经 emit 给用户了，因此数据库再慢也
 // 影响不到用户看到的译文；队列满时丢弃并告警，而不是把主链路堵住。
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use tauri::async_runtime::JoinHandle;
 use tauri::Emitter;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tracing::{error, info, warn};
 
 use crate::domain::cache::{CacheEntry, TranslationCache};
@@ -81,6 +82,10 @@ pub struct PersistenceWriter {
     /// 丢弃本身仍是正确行为（绝不能阻塞翻译结果回传），但静默丢弃会
     /// 让「历史莫名少了记录」无法排查 —— 计数暴露在诊断快照里（计划 3.3）。
     runtime: Option<Arc<RuntimeStatus>>,
+    /// 退出排空信号与 worker 句柄。正常退出时 `shutdown()` 通知 worker
+    /// 把队列里剩余任务写完再结束，避免最后一次翻译丢失。
+    shutdown: Arc<Notify>,
+    handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl PersistenceWriter {
@@ -124,27 +129,69 @@ impl PersistenceWriter {
         let (tx, mut rx) = mpsc::channel::<PersistJob>(capacity);
         // writer 侧留一份引用用于入队失败记账（worker 侧的会被 async move 拿走）
         let runtime_for_writer = runtime.clone();
+        let shutdown = Arc::new(Notify::new());
+        let shutdown_worker = shutdown.clone();
 
-        tauri::async_runtime::spawn(async move {
+        let handle = tauri::async_runtime::spawn(async move {
             info!("[persistence] worker 已启动");
-            while let Some(job) = rx.recv().await {
-                let history_written = process(&history, &cache, &runtime, job).await;
-                if history_written {
-                    // 历史窗口 / 设置仪表盘监听这条事件后各自刷新 ——
-                    // 这两个窗口都是 hide 而非销毁，组件树永不重挂载，
-                    // 没有这条事件它们会一直展示打开时的旧快照
-                    if let Some(app) = app.as_ref() {
-                        let _ = app.emit("history-changed", ());
+            loop {
+                tokio::select! {
+                    maybe = rx.recv() => {
+                        let Some(job) = maybe else { break };
+                        let history_written = process(&history, &cache, &runtime, job).await;
+                        if history_written {
+                            // 历史窗口 / 设置仪表盘监听这条事件后各自刷新 ——
+                            // 这两个窗口都是 hide 而非销毁，组件树永不重挂载，
+                            // 没有这条事件它们会一直展示打开时的旧快照
+                            if let Some(app) = app.as_ref() {
+                                let _ = app.emit("history-changed", ());
+                            }
+                        }
+                    }
+                    _ = shutdown_worker.notified() => {
+                        // 退出路径：把已经入队的任务尽力写完，不再等新任务。
+                        // 队列有界，drain 的最坏时长由最多 32 次本地写决定。
+                        while let Ok(job) = rx.try_recv() {
+                            let history_written = process(&history, &cache, &runtime, job).await;
+                            if history_written {
+                                if let Some(app) = app.as_ref() {
+                                    let _ = app.emit("history-changed", ());
+                                }
+                            }
+                        }
+                        break;
                     }
                 }
             }
-            // 所有 sender 都 drop 了（进程退出路径）
-            info!("[persistence] 队列已关闭，worker 退出");
+            info!("[persistence] worker 退出（队列已排空）");
         });
 
         Self {
             tx,
             runtime: Some(runtime_for_writer),
+            shutdown,
+            handle: Mutex::new(Some(handle)),
+        }
+    }
+
+    /// 正常退出前调用：通知 worker 排空队列并等待完成（最多 2s）。
+    ///
+    /// 不调用时进程直接退出，Tokio runtime 可能先于 worker 销毁，最后
+    /// 一次翻译的历史/缓存就丢了。2s 是本地写入的宽松上限；超时后仍退出，
+    /// 不让一个卡死的数据库阻塞关窗。
+    pub async fn shutdown(&self) {
+        self.shutdown.notify_one();
+        let handle = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(handle) = handle {
+            if tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+                .await
+                .is_err()
+            {
+                warn!(
+                    event = "persistence_shutdown_timeout",
+                    "落盘 worker 排空超时"
+                );
+            }
         }
     }
 
@@ -174,7 +221,12 @@ impl PersistenceWriter {
     fn channel_only(capacity: usize) -> Self {
         let (tx, rx) = mpsc::channel(capacity);
         std::mem::forget(rx);
-        Self { tx, runtime: None }
+        Self {
+            tx,
+            runtime: None,
+            shutdown: Arc::new(Notify::new()),
+            handle: Mutex::new(None),
+        }
     }
 }
 
@@ -400,6 +452,32 @@ mod tests {
         );
     }
 
+    /// 退出排空：shutdown 后队列里已入队的任务必须全部落盘。
+    #[tokio::test]
+    async fn shutdown_drains_queued_jobs() {
+        let db = migrated_db();
+        let history = Arc::new(HistoryRepository::new(
+            crate::infra::database::Db::available(db.clone()),
+        ));
+        let cache = Arc::new(TranslationCache::new(
+            crate::infra::database::Db::available(db.clone()),
+        ));
+        let runtime = test_runtime();
+        let writer = PersistenceWriter::spawn_without_events(
+            history.clone(),
+            cache.clone(),
+            runtime.clone(),
+        );
+
+        for i in 0..5 {
+            assert!(writer.enqueue(job(&format!("shutdown-{}", i))));
+        }
+        writer.shutdown().await;
+
+        let count = history.query(&HistoryQuery::default()).await.unwrap().len();
+        assert_eq!(count, 5, "退出前必须把已入队任务排空");
+    }
+
     #[tokio::test]
     async fn writer_processes_a_burst_in_order() {
         let db = migrated_db();
@@ -455,6 +533,8 @@ mod tests {
         let writer = PersistenceWriter {
             tx,
             runtime: Some(runtime.clone()),
+            shutdown: Arc::new(Notify::new()),
+            handle: std::sync::Mutex::new(None),
         };
 
         assert!(writer.enqueue(job("a")));

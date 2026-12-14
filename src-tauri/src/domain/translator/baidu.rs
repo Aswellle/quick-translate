@@ -93,6 +93,39 @@ struct BaiduTransItem {
     dst: String,
 }
 
+/// 百度通用翻译错误码 → 统一错误分类。
+///
+/// 关键区分（官方错误码表）：
+/// - 54004 = 账户余额不足 → Quota（长冷却，允许切源），不是 RateLimit；
+/// - 58001 = 语言方向不支持 → Permanent（换源也未必支持，且不该熔断百度）；
+/// - 52003/54001/58000/90107 = 鉴权/IP 白名单问题 → Auth；
+/// - 54003/54005 = 频率受限 → RateLimit。
+fn map_baidu_error(code: &str, message: &str) -> AppError {
+    match code {
+        "52001" => AppError::Timeout { timeout_secs: 5 },
+        "52002" => AppError::NetworkError("百度翻译系统错误".into()),
+        "52003" | "54001" | "58000" | "90107" => AppError::AuthError {
+            provider: "baidu".into(),
+        },
+        "54004" => AppError::QuotaExhausted {
+            provider: "baidu".into(),
+        },
+        "54003" | "54005" => AppError::RateLimit {
+            provider: "baidu".into(),
+            retry_after_secs: None,
+        },
+        "54000" | "58001" => AppError::ProviderRejected {
+            provider: "baidu".into(),
+            status: 400,
+        },
+        // 服务被关闭/未开通：需要用户在控制台处理，按鉴权失败走长冷却。
+        "58002" => AppError::AuthError {
+            provider: "baidu".into(),
+        },
+        _ => AppError::NetworkError(format!("百度翻译错误 {}: {}", code, message)),
+    }
+}
+
 #[async_trait]
 impl TranslationProvider for BaiduProvider {
     async fn translate(
@@ -173,26 +206,10 @@ impl TranslationProvider for BaiduProvider {
             .map_err(|e| AppError::NetworkError(format!("百度翻译响应解析失败: {}", e)))?;
 
         if let Some(code) = resp.error_code {
-            return match code.as_str() {
-                "52001" => Err(AppError::Timeout { timeout_secs: 5 }),
-                "52002" => Err(AppError::NetworkError("百度翻译系统错误".into())),
-                "52003" | "54001" => Err(AppError::AuthError {
-                    provider: "baidu".into(),
-                }),
-                "54003" | "54004" => Err(AppError::RateLimit {
-                    provider: "baidu".into(),
-                    retry_after_secs: None,
-                }),
-                "54005" => Err(AppError::RateLimit {
-                    provider: "baidu".into(),
-                    retry_after_secs: None,
-                }),
-                _ => Err(AppError::NetworkError(format!(
-                    "百度翻译错误 {}: {}",
-                    code,
-                    resp.error_msg.unwrap_or_default()
-                ))),
-            };
+            return Err(map_baidu_error(
+                &code,
+                resp.error_msg.as_deref().unwrap_or_default(),
+            ));
         }
 
         let items = resp
@@ -309,5 +326,25 @@ mod tests {
         );
         let auto = BaiduProvider::build_params("hello", "auto", "ZH", "app", "1", "sign", false);
         assert!(auto.iter().any(|(k, v)| *k == "from" && *v == "auto"));
+    }
+
+    #[test]
+    fn baidu_error_codes_are_classified_by_business_meaning() {
+        use crate::domain::translator::error_class::{classify, ErrorClass};
+
+        let quota = map_baidu_error("54004", "账户余额不足");
+        assert_eq!(quota.error_code(), "QUOTA_EXHAUSTED");
+        assert_eq!(classify(&quota), ErrorClass::Quota);
+
+        let auth = map_baidu_error("90107", "auth failed");
+        assert_eq!(classify(&auth), ErrorClass::Auth);
+
+        let rate = map_baidu_error("54003", "frequency limit");
+        assert_eq!(classify(&rate), ErrorClass::RateLimit);
+        let long_rate = map_baidu_error("54005", "long query frequency");
+        assert_eq!(classify(&long_rate), ErrorClass::RateLimit);
+
+        let unsupported = map_baidu_error("58001", "language direction not supported");
+        assert_eq!(classify(&unsupported), ErrorClass::Permanent);
     }
 }

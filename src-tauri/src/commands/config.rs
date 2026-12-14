@@ -14,6 +14,12 @@ pub async fn get_config(state: State<'_, AppState>) -> Result<AppConfig, AppErro
     Ok(state.config.read().await.get_all())
 }
 
+/// 启动时是否有凭证因机器密钥变化/损坏而无法解密。
+#[tauri::command]
+pub async fn get_credential_recovery_needed(state: State<'_, AppState>) -> Result<bool, AppError> {
+    Ok(state.config.read().await.credential_recovery_needed())
+}
+
 /// 更新单个配置项，并触发必要的副作用
 ///
 /// 统一委托批量管线（校验 → 持久化 → 副作用）：此前单项与批量是两套
@@ -92,7 +98,7 @@ async fn set_config_batch_inner(
         }
     }
     if !failed_keys.is_empty() {
-        return Err(AppError::ConfigError(format!(
+        return Err(AppError::ConfigSideEffectFailed(format!(
             "设置已保存，但以下项生效失败（请重试保存）: {}",
             failed_keys.join(", ")
         )));

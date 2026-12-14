@@ -112,6 +112,43 @@ struct YoudaoResponse {
     lang_pair: Option<String>,
 }
 
+/// 有道智云错误码 → 统一错误分类（官方错误码表）。
+///
+/// 旧实现把 101–104（缺参数/语种不支持/文本过长/服务不支持）当成鉴权失败，
+/// 又把 207（应用密钥无效）当成限流 —— 前者会让用户被误导去改 Key，后者
+/// 会在密钥错误时反复快速重试。401（欠费）也必须与 411/412（频率）分开。
+fn map_youdao_error(code: &str) -> AppError {
+    match code {
+        // 欠费：长冷却，允许切到其他已配置的源
+        "401" => AppError::QuotaExhausted {
+            provider: "youdao".into(),
+        },
+        // 访问频率/长请求频率
+        "411" | "412" => AppError::RateLimit {
+            provider: "youdao".into(),
+            retry_after_secs: None,
+        },
+        // 账号、密钥、IP 白名单、服务未开通/平台不匹配
+        "109" | "110" | "111" | "112" | "202" | "203" | "205" | "206" | "207" => {
+            AppError::AuthError {
+                provider: "youdao".into(),
+            }
+        }
+        // 缺参数、语种/服务不支持、文本过长、解密失败：请求本身的问题
+        "101" | "102" | "103" | "104" | "105" | "106" | "107" | "108" | "113" | "114" | "201" => {
+            AppError::ProviderRejected {
+                provider: "youdao".into(),
+                status: 400,
+            }
+        }
+        // 服务端查询/内部异常：暂态
+        "301" | "302" | "303" => {
+            AppError::NetworkError(format!("有道翻译服务异常（错误码 {}）", code))
+        }
+        _ => AppError::NetworkError(format!("有道翻译错误 {}", code)),
+    }
+}
+
 #[async_trait]
 impl TranslationProvider for YoudaoProvider {
     async fn translate(
@@ -192,23 +229,7 @@ impl TranslationProvider for YoudaoProvider {
             .map_err(|e| AppError::NetworkError(format!("有道翻译响应解析失败: {}", e)))?;
 
         if resp.error_code != "0" {
-            return match resp.error_code.as_str() {
-                "101" | "102" | "103" | "104" => Err(AppError::AuthError {
-                    provider: "youdao".into(),
-                }),
-                "207" => Err(AppError::RateLimit {
-                    provider: "youdao".into(),
-                    retry_after_secs: None,
-                }),
-                "411" | "412" => Err(AppError::RateLimit {
-                    provider: "youdao".into(),
-                    retry_after_secs: None,
-                }),
-                _ => Err(AppError::NetworkError(format!(
-                    "有道翻译错误 {}",
-                    resp.error_code
-                ))),
-            };
+            return Err(map_youdao_error(&resp.error_code));
         }
 
         let items = resp
@@ -320,5 +341,17 @@ mod tests {
         let auto =
             YoudaoProvider::build_params("hello", "auto", "en", "key", "salt", "sign", "1", None);
         assert!(auto.iter().any(|(k, v)| *k == "from" && *v == "auto"));
+    }
+
+    #[test]
+    fn youdao_error_codes_are_classified_by_business_meaning() {
+        use crate::domain::translator::error_class::{classify, ErrorClass};
+
+        assert_eq!(classify(&map_youdao_error("207")), ErrorClass::Auth);
+        assert_eq!(classify(&map_youdao_error("401")), ErrorClass::Quota);
+        assert_eq!(classify(&map_youdao_error("411")), ErrorClass::RateLimit);
+        assert_eq!(classify(&map_youdao_error("412")), ErrorClass::RateLimit);
+        assert_eq!(classify(&map_youdao_error("103")), ErrorClass::Permanent);
+        assert_eq!(classify(&map_youdao_error("303")), ErrorClass::Transient);
     }
 }

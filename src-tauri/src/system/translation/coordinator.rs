@@ -23,6 +23,7 @@
 // 而这个证明与回传动作在同一把锁内完成。
 
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use tauri::async_runtime::JoinHandle;
 use tauri::{AppHandle, Manager};
@@ -48,10 +49,16 @@ struct Inner {
     /// —— 下一次复制（supersede）或手动覆盖取走后即清空。绝不落盘、
     /// 绝不进日志、绝不出现在任何事件里。
     last_filtered: Option<(String, (f64, f64))>,
+    /// 手动翻译路径最近一次被敏感过滤拦截的文本，供 `force=true` 的一次性
+    /// 确认消费。只活在内存里，不落盘、不进日志。
+    last_manual_filtered: Option<(String, Instant)>,
     /// 最近一次**通过过滤并实际发起**的翻译原文（快捷键「重新翻译上一次」
     /// 的数据源）。只活在内存里，不落盘、不进日志；被拦截的内容不会记入。
     last_text: Option<String>,
 }
+
+/// 手动确认放行的有效期：用户看到确认框后不应无限期保留放行资格。
+const MANUAL_FILTERED_TTL: Duration = Duration::from_secs(5 * 60);
 
 /// 浮窗 show 流程的跨请求互斥锁。
 ///
@@ -90,6 +97,7 @@ impl TranslationCoordinator {
                 generation: RequestGeneration::default(),
                 in_flight: None,
                 last_filtered: None,
+                last_manual_filtered: None,
                 last_text: None,
             }),
         }
@@ -121,6 +129,7 @@ impl TranslationCoordinator {
         let mut inner = self.lock();
         let id = inner.generation.begin();
         inner.last_filtered = None;
+        inner.last_manual_filtered = None;
         if let Some(handle) = inner.in_flight.take() {
             handle.abort();
         }
@@ -143,6 +152,38 @@ impl TranslationCoordinator {
     /// 取走被拦截内容（读后即清）。手动覆盖路径的唯一数据源。
     pub fn take_filtered(&self) -> Option<(String, (f64, f64))> {
         self.lock().last_filtered.take()
+    }
+
+    /// 记录手动翻译路径最近一次被拦截的文本。后端只对这一版文本放行
+    /// `force=true`，不信任前端传来的任意布尔值。
+    pub fn record_manual_filtered(&self, text: &str) {
+        self.lock().last_manual_filtered = Some((text.to_string(), Instant::now()));
+    }
+
+    pub fn clear_manual_filtered(&self) {
+        self.lock().last_manual_filtered = None;
+    }
+
+    /// 消费一次手动放行资格：文本必须与最近被拦截的版本完全一致，且未过期。
+    pub fn take_manual_filtered(&self, text: &str) -> bool {
+        let mut inner = self.lock();
+        let Some((approved, at)) = inner
+            .last_manual_filtered
+            .as_ref()
+            .map(|(text, at)| (text.clone(), *at))
+        else {
+            return false;
+        };
+        if at.elapsed() > MANUAL_FILTERED_TTL {
+            inner.last_manual_filtered = None;
+            return false;
+        }
+        if approved == text {
+            inner.last_manual_filtered = None;
+            true
+        } else {
+            false
+        }
     }
 
     /// 记录被敏感过滤拦截的内容，**不打断在途翻译**。
@@ -922,6 +963,34 @@ mod tests {
 
         let _b = c.supersede();
         assert!(c.take_filtered().is_none(), "新复制后旧拦截内容必须失效");
+    }
+
+    /// 手动放行只能是「同一版文本 + 一次」：前端 force 布尔值不再是凭证。
+    #[test]
+    fn manual_override_is_text_bound_and_single_use() {
+        let c = TranslationCoordinator::new();
+        c.record_manual_filtered("secret");
+        assert!(!c.take_manual_filtered("other"), "不同文本不得放行");
+        assert!(c.take_manual_filtered("secret"), "同一文本首次放行");
+        assert!(!c.take_manual_filtered("secret"), "放行资格只能消费一次");
+    }
+
+    /// 新的手动请求（非 force）会清掉旧放行资格。
+    #[test]
+    fn clear_manual_override_invalidates_pending_text() {
+        let c = TranslationCoordinator::new();
+        c.record_manual_filtered("secret");
+        c.clear_manual_filtered();
+        assert!(!c.take_manual_filtered("secret"));
+    }
+
+    /// 新的复制（supersede）同样让手动放行资格失效。
+    #[test]
+    fn supersede_clears_manual_override() {
+        let c = TranslationCoordinator::new();
+        c.record_manual_filtered("secret");
+        let _ = c.supersede();
+        assert!(!c.take_manual_filtered("secret"));
     }
 
     /// 被拦截的暂存不参与「在途任务」语义：拦截不该显示成有一个任务在跑。

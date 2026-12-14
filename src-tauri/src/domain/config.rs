@@ -179,6 +179,9 @@ pub const HISTORY_LIMIT_MAX: i64 = 100_000;
 pub struct ConfigService {
     db: Db,
     cache: AppConfig,
+    /// 启动时无法解密的凭证键。UI 据此提示用户重新输入；对应键被重新
+    /// 写入非空值后，该键即从列表语义上失效（仍保留原始键名用于诊断）。
+    credential_recovery_keys: Vec<String>,
 }
 
 impl ConfigService {
@@ -186,18 +189,18 @@ impl ConfigService {
     /// 数据库不可用或读取失败时回退内存默认值并记录事件，
     /// 进程照常启动；翻译主链路不依赖本函数的成功。
     pub fn load(db: Db) -> Self {
-        let cache = match db.try_conn() {
+        let (cache, credential_recovery_keys) = match db.try_conn() {
             Some(conn) => {
                 let conn = conn.blocking_lock();
-                match load_config_from_db(&conn) {
-                    Ok(cache) => cache,
+                match load_config_from_db_with_status(&conn) {
+                    Ok((cache, failed_keys)) => (cache, failed_keys),
                     Err(e) => {
                         tracing::error!(
                             event = "config_load_failed",
                             "配置读取失败，回退内存默认值: {}",
                             e
                         );
-                        AppConfig::default()
+                        (AppConfig::default(), Vec::new())
                     }
                 }
             }
@@ -208,10 +211,24 @@ impl ConfigService {
                     event = "config_loaded_without_storage",
                     "数据库不可用，配置回退到内存默认值（凭证为空）"
                 );
-                AppConfig::default()
+                (AppConfig::default(), Vec::new())
             }
         };
-        ConfigService { db, cache }
+        ConfigService {
+            db,
+            cache,
+            credential_recovery_keys,
+        }
+    }
+
+    /// 是否需要提示用户重新输入凭证。
+    ///
+    /// 只在「启动时有密文、但新旧密钥都无法解密」且该键当前仍为空时
+    /// 返回 true；用户重新输入后缓存非空，提示自然消失。
+    pub fn credential_recovery_needed(&self) -> bool {
+        self.credential_recovery_keys
+            .iter()
+            .any(|key| self.get_credential(key).is_empty())
     }
 
     pub fn get_all(&self) -> AppConfig {
@@ -363,8 +380,17 @@ impl ConfigService {
     }
 }
 
+/// 测试使用的兼容包装；启动路径使用带状态的版本。
+#[cfg(test)]
 fn load_config_from_db(conn: &Connection) -> Result<AppConfig, AppError> {
+    load_config_from_db_with_status(conn).map(|(config, _)| config)
+}
+
+fn load_config_from_db_with_status(
+    conn: &Connection,
+) -> Result<(AppConfig, Vec<String>), AppError> {
     let mut config = AppConfig::default();
+    let mut failed_credential_keys: Vec<String> = Vec::new();
     let mut stmt = conn
         .prepare("SELECT key, value FROM app_config")
         .map_err(|e| AppError::DatabaseError(e.to_string()))?;
@@ -405,8 +431,10 @@ fn load_config_from_db(conn: &Connection) -> Result<AppConfig, AppError> {
                     }
                 };
                 if plain.is_empty() && !raw.is_empty() {
-                    // 新旧密钥均无法解密：可能是损坏数据，保留空值
+                    // 新旧密钥均无法解密：可能是损坏数据。缓存置空但
+                    // 不删除密文；记录键名供 UI 提示重新输入。
                     tracing::warn!("凭证 {} 无法解密，已重置为空", key);
+                    failed_credential_keys.push(key.clone());
                 } else if from_legacy_key && !plain.is_empty() {
                     // 旧密钥解密成功 → 需要迁移到新版密钥
                     to_migrate.push((key.clone(), plain.clone()));
@@ -488,7 +516,7 @@ fn load_config_from_db(conn: &Connection) -> Result<AppConfig, AppError> {
         }
         tracing::info!("已迁移 {} 条凭证到新版加密密钥", to_migrate.len());
     }
-    Ok(config)
+    Ok((config, failed_credential_keys))
 }
 
 fn ps(raw: &str) -> Option<String> {
@@ -526,6 +554,7 @@ mod tests {
         ConfigService {
             db,
             cache: AppConfig::default(),
+            credential_recovery_keys: Vec::new(),
         }
     }
 
@@ -743,6 +772,7 @@ mod batch_tests {
         let mut svc = ConfigService {
             db: db.clone(),
             cache: AppConfig::default(),
+            credential_recovery_keys: Vec::new(),
         };
 
         svc.set_batch(vec![
@@ -777,6 +807,7 @@ mod batch_tests {
         let mut svc = ConfigService {
             db,
             cache: AppConfig::default(),
+            credential_recovery_keys: Vec::new(),
         };
 
         svc.set_batch(vec![("theme".to_string(), "light".to_string())])
@@ -816,6 +847,7 @@ mod masked_value_tests {
         let mut svc = ConfigService {
             db: db.clone(),
             cache: AppConfig::default(),
+            credential_recovery_keys: Vec::new(),
         };
 
         svc.set("deepl_api_key", "real-key-123").await.unwrap();
@@ -837,6 +869,40 @@ mod masked_value_tests {
     }
 
     #[tokio::test]
+    async fn credential_recovery_flag_clears_after_rewrite() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::infra::database::run_migrations(&conn).unwrap();
+        let db = Db::available(std::sync::Arc::new(tokio::sync::Mutex::new(conn)));
+        let mut svc = ConfigService {
+            db,
+            cache: AppConfig::default(),
+            credential_recovery_keys: vec!["deepl_api_key".into()],
+        };
+        assert!(svc.credential_recovery_needed(), "解密失败的凭证应提示恢复");
+
+        svc.set("deepl_api_key", "test-key-recovery").await.unwrap();
+        assert!(
+            !svc.credential_recovery_needed(),
+            "用户重新输入后提示必须消失"
+        );
+    }
+
+    /// 真实启动路径：库里有无密钥无法解密的密文时，状态列表必须包含该键。
+    #[test]
+    fn load_reports_undecryptable_credential_keys() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::infra::database::run_migrations(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO app_config (key, value, updated_at) VALUES ('deepl_api_key', ?1, 0)",
+            rusqlite::params!["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"],
+        )
+        .unwrap();
+
+        let (_config, failed) = load_config_from_db_with_status(&conn).unwrap();
+        assert_eq!(failed, vec!["deepl_api_key".to_string()]);
+    }
+
+    #[tokio::test]
     async fn set_batch_skips_masked_values_in_db_and_cache() {
         // 回归：set_batch 此前只在写库循环里跳过掩码值，第二个循环仍把
         // 掩码串 apply_to_cache 进内存 —— 数据库是真凭证、缓存是掩码串，
@@ -851,6 +917,7 @@ mod masked_value_tests {
         let mut svc = ConfigService {
             db: db.clone(),
             cache: AppConfig::default(),
+            credential_recovery_keys: Vec::new(),
         };
 
         svc.set("deepl_api_key", "real-key-123").await.unwrap();

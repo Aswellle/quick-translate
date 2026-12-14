@@ -203,6 +203,45 @@ pub(crate) fn ensure_plain_file_name(file_name: &str) -> Result<(), AppError> {
             file_name
         )));
     }
+
+    // Windows 设备名（CON/NUL/COM1…）即使带扩展名也会被重定向到设备，
+    // 写入行为不受普通文件路径约束。导出名虽由自家前端生成，但 IPC 写入
+    // 面不能假设调用方可信。
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let reserved = matches!(
+        stem.as_str(),
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    );
+    if reserved {
+        return Err(AppError::ConfigError(format!(
+            "导出文件名不能使用系统设备名: {}",
+            file_name
+        )));
+    }
     Ok(())
 }
 
@@ -220,8 +259,24 @@ fn dedupe_path(path: std::path::PathBuf) -> std::path::PathBuf {
         .extension()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
-    let name = format!("{}-{}.{}", stem, local_timestamp(), ext);
-    path.with_file_name(name)
+
+    // 同一毫秒内连续导出、或用户目录里恰好已有同时间戳文件时，单次
+    // dedupe 仍会撞名并静默覆盖。循环到真正不存在的名字；上限只是防御
+    // 异常文件系统，正常一次就命中。
+    for attempt in 0..1000u32 {
+        let suffix = if attempt == 0 {
+            local_timestamp()
+        } else {
+            format!("{}-{}", local_timestamp(), attempt)
+        };
+        let candidate = path.with_file_name(format!("{}-{}.{}", stem, suffix, ext));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+
+    // 极端情况下用 UUID 兜底，绝不覆盖已有导出。
+    path.with_file_name(format!("{}-{}.{}", stem, uuid::Uuid::new_v4(), ext))
 }
 
 /// 本地时间戳（复用已在依赖树中的 `time` crate，不为此新增依赖）。
@@ -310,6 +365,11 @@ mod tests {
         ensure_plain_file_name(r"a\b.json").unwrap_err();
         // Windows ADS 与设备名形态
         ensure_plain_file_name("f.json:ads").unwrap_err();
+        for device in ["CON.json", "nul.md", "com1.html", "LPT9.json"] {
+            ensure_plain_file_name(device).unwrap_err();
+        }
+        // 仅完整设备名才拒绝，含设备名前缀的普通文件名应放行
+        ensure_plain_file_name("console.json").unwrap();
         // 「.」与「..」本身没有 file_name 分量
         ensure_plain_file_name(".").unwrap_err();
         ensure_plain_file_name("..").unwrap_err();
@@ -340,6 +400,23 @@ mod tests {
             name
         );
         assert_eq!(deduped.parent(), path.parent(), "仍在同一目录内");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeated_dedupe_never_overwrites_an_existing_sibling() {
+        let dir = std::env::temp_dir().join(format!("qt-dedupe-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("report.md");
+        std::fs::write(&path, b"original").unwrap();
+
+        let first = dedupe_path(path.clone());
+        std::fs::write(&first, b"first export").unwrap();
+        let second = dedupe_path(path.clone());
+
+        assert_ne!(second, path);
+        assert_ne!(second, first, "第二次去重不能复用已存在的兄弟文件");
+        assert!(!second.exists(), "返回的路径必须尚不存在");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

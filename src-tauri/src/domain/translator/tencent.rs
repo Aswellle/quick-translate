@@ -176,8 +176,43 @@ struct TencentResponseBody {
 struct TencentError {
     #[serde(rename = "Code")]
     code: String,
-    #[serde(rename = "Message")]
-    message: String,
+}
+
+/// 腾讯云 TMT 错误码 → 统一错误分类。
+///
+/// 腾讯的错误码是 `类别.原因` 形式，按前缀归类比逐条枚举更稳：
+/// `AuthFailure.*` 鉴权、`InvalidParameter.*` 请求输入、`InternalError.*`
+/// 暂态；额度/欠费单独映射为 Quota，避免被当成限流或网络故障反复重试。
+fn map_tencent_error(code: &str) -> AppError {
+    match code {
+        "FailedOperation.NoFreeAmount" | "FailedOperation.ServiceIsolate" => {
+            AppError::QuotaExhausted {
+                provider: "tencent".into(),
+            }
+        }
+        "RequestLimitExceeded" | "LimitExceeded" => AppError::RateLimit {
+            provider: "tencent".into(),
+            retry_after_secs: None,
+        },
+        "FailedOperation.UserNotRegistered" => AppError::AuthError {
+            provider: "tencent".into(),
+        },
+        "UnsupportedOperation" => AppError::ProviderRejected {
+            provider: "tencent".into(),
+            status: 400,
+        },
+        c if c.starts_with("AuthFailure") => AppError::AuthError {
+            provider: "tencent".into(),
+        },
+        c if c.starts_with("InvalidParameter") => AppError::ProviderRejected {
+            provider: "tencent".into(),
+            status: 400,
+        },
+        c if c.starts_with("InternalError") => {
+            AppError::NetworkError(format!("腾讯翻译服务内部错误: {}", c))
+        }
+        _ => AppError::NetworkError(format!("腾讯翻译错误: {}", code)),
+    }
 }
 
 #[async_trait]
@@ -252,19 +287,7 @@ impl TranslationProvider for TencentProvider {
             .map_err(|e| AppError::NetworkError(format!("腾讯翻译响应解析失败: {}", e)))?;
 
         if let Some(err) = resp.response.error {
-            return match err.code.as_str() {
-                "AuthFailure" | "AuthFailure.SignatureFailure" => Err(AppError::AuthError {
-                    provider: "tencent".into(),
-                }),
-                "RequestLimitExceeded" => Err(AppError::RateLimit {
-                    provider: "tencent".into(),
-                    retry_after_secs: None,
-                }),
-                _ => Err(AppError::NetworkError(format!(
-                    "腾讯翻译错误: {} {}",
-                    err.code, err.message
-                ))),
-            };
+            return Err(map_tencent_error(&err.code));
         }
 
         let translated = resp
@@ -504,5 +527,35 @@ mod tests {
         };
         let json = serde_json::to_string(&with_terms).unwrap();
         assert!(json.contains(r#""TermRepoIDList":["repo-1"]"#));
+    }
+
+    #[test]
+    fn tencent_error_codes_are_classified_by_prefix() {
+        use crate::domain::translator::error_class::{classify, ErrorClass};
+
+        assert_eq!(
+            classify(&map_tencent_error("AuthFailure.SignatureFailure")),
+            ErrorClass::Auth
+        );
+        assert_eq!(
+            classify(&map_tencent_error("FailedOperation.NoFreeAmount")),
+            ErrorClass::Quota
+        );
+        assert_eq!(
+            classify(&map_tencent_error("FailedOperation.ServiceIsolate")),
+            ErrorClass::Quota
+        );
+        assert_eq!(
+            classify(&map_tencent_error("RequestLimitExceeded")),
+            ErrorClass::RateLimit
+        );
+        assert_eq!(
+            classify(&map_tencent_error("InvalidParameterValue")),
+            ErrorClass::Permanent
+        );
+        assert_eq!(
+            classify(&map_tencent_error("InternalError")),
+            ErrorClass::Transient
+        );
     }
 }

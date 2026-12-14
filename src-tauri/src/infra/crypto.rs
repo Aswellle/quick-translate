@@ -2,6 +2,7 @@
 // AES-256-GCM 加解密，用于 API Key 安全存储
 // 密钥从「每台机器独有的随机密钥 + 卷序列号」派生（机器级别隔离，非用户级加密）
 
+use std::io::Write;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -61,32 +62,54 @@ fn load_or_create_secret(path: &Path) -> [u8; PER_INSTALL_SECRET_LEN] {
             Ok(bytes) if bytes.len() == PER_INSTALL_SECRET_LEN => {
                 let mut secret = [0u8; PER_INSTALL_SECRET_LEN];
                 secret.copy_from_slice(&bytes);
+                if let Err(e) = restrict_secret_permissions(path) {
+                    tracing::warn!(
+                        event = "machine_secret_permissions_failed",
+                        "机器密钥文件权限收紧失败（{}）: {}",
+                        path.display(),
+                        e
+                    );
+                }
                 return secret;
             }
             Ok(bytes) => {
-                // 长度异常 = 文件损坏：重新生成。旧密文的解密失败由
-                // 配置加载路径按「无法解密，重置为空」处理。
+                // 长度异常 = 文件损坏：先保留现场再重新生成。旧密文仍会
+                // 解密失败，但损坏的密钥文件不应被静默覆盖。
                 tracing::warn!(
                     event = "machine_secret_reset",
-                    "机器密钥文件长度无效（期望 {} 字节，实际 {} 字节），已重新生成",
+                    "机器密钥文件长度无效（期望 {} 字节，实际 {} 字节），备份后重新生成",
                     PER_INSTALL_SECRET_LEN,
                     bytes.len()
                 );
+                if let Err(e) = backup_corrupt_secret(path) {
+                    tracing::warn!(
+                        event = "machine_secret_backup_failed",
+                        "损坏的机器密钥文件备份失败（{}），继续生成新密钥: {}",
+                        path.display(),
+                        e
+                    );
+                }
             }
             Err(e) => {
-                tracing::warn!(
+                // 读取失败可能只是暂时的（杀软/备份软件锁文件）。此时绝不能
+                // 生成新密钥覆盖原文件：那会把「本次读不到」变成「永久丢失」。
+                // 本次运行使用临时密钥，原文件留给下次启动。
+                tracing::error!(
                     event = "machine_secret_unreadable",
-                    "机器密钥文件读取失败（{}），将尝试重新生成: {}",
+                    "机器密钥文件读取失败（{}），本次运行使用临时密钥且不覆盖原文件: {}",
                     path.display(),
                     e
                 );
+                let mut secret = [0u8; PER_INSTALL_SECRET_LEN];
+                rand::rngs::OsRng.fill_bytes(&mut secret);
+                return secret;
             }
         }
     }
 
     let mut secret = [0u8; PER_INSTALL_SECRET_LEN];
     rand::rngs::OsRng.fill_bytes(&mut secret);
-    match std::fs::write(path, secret) {
+    match write_secret_atomically(path, &secret) {
         Ok(()) => {
             if !existed_before {
                 // app_data_dir 位于用户专属 %APPDATA% 下，继承 OS 级 ACL，
@@ -105,6 +128,123 @@ fn load_or_create_secret(path: &Path) -> [u8; PER_INSTALL_SECRET_LEN] {
         }
     }
     secret
+}
+
+/// 把损坏的机器密钥文件改名保留，避免重新生成时静默覆盖。
+fn backup_corrupt_secret(path: &Path) -> std::io::Result<std::path::PathBuf> {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let backup = path.with_file_name(format!(
+        ".machine_secret.corrupt.{}.{}",
+        millis,
+        std::process::id()
+    ));
+    std::fs::rename(path, &backup)?;
+    Ok(backup)
+}
+
+/// 原子写入机器密钥：同目录临时文件 → fsync → 原子替换。
+///
+/// 直接 `std::fs::write(path)` 若在写入 32 字节中途崩溃/断电，会留下截断
+/// 文件；下次启动按「长度异常 = 损坏」重新生成密钥，旧密文将永久无法解密。
+/// 临时文件 + 原子替换保证目标文件要么是旧内容，要么是完整的新内容。
+///
+/// 权限：Unix 下以 0600 创建（仅属主可读写）；Windows 下沿用 app_data_dir
+/// 的用户专属 ACL。写入后再次收紧已有文件的权限，修复早期版本留下的
+/// 0644 文件。
+fn write_secret_atomically(
+    path: &Path,
+    secret: &[u8; PER_INSTALL_SECRET_LEN],
+) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(".machine_secret.tmp.{}", std::process::id()));
+
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(secret)?;
+        file.sync_all()?;
+    }
+
+    if let Err(e) = restrict_secret_permissions(&tmp) {
+        tracing::warn!(
+            event = "machine_secret_permissions_failed",
+            "临时机器密钥文件权限收紧失败（{}）: {}",
+            tmp.display(),
+            e
+        );
+    }
+
+    if let Err(e) = replace_file(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    restrict_secret_permissions(path)
+}
+
+/// Unix 下把密钥文件收紧为 0600；其他平台由父目录 ACL 负责（no-op）。
+fn restrict_secret_permissions(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// 用临时文件原子替换目标文件。
+#[cfg(unix)]
+fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)
+}
+
+/// Windows 下 `std::fs::rename` 在目标已存在时失败；用 MoveFileExW 做
+/// 同卷替换，并带写穿透标志。
+#[cfg(windows)]
+fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    let from_wide: Vec<u16> = from
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let to_wide: Vec<u16> = to
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // SAFETY: 两个指针都指向本函数持有的、以 NUL 结尾的 UTF-16 缓冲区；
+    // MoveFileExW 只读取它们，不保留引用。
+    let ok = unsafe {
+        MoveFileExW(
+            from_wide.as_ptr(),
+            to_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 /// 获取已初始化的 per-install 随机密钥。
@@ -306,6 +446,14 @@ mod tests {
         let rewritten = std::fs::read(&path).unwrap();
         assert_eq!(rewritten.len(), PER_INSTALL_SECRET_LEN);
         assert_ne!(rewritten, [0u8; 10]);
+
+        let backups: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with(".machine_secret.corrupt."))
+            .collect();
+        assert_eq!(backups.len(), 1, "损坏的密钥文件必须备份而不是静默覆盖");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -333,6 +481,43 @@ mod tests {
         let secret = load_or_create_secret(&dir);
 
         assert_eq!(secret.len(), PER_INSTALL_SECRET_LEN);
+        assert!(dir.is_dir(), "读取失败时不能覆盖原有密钥路径");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 临时文件 + 原子替换：目标已存在时也必须被完整覆盖，且不残留 tmp。
+    #[test]
+    fn secret_write_is_atomic_and_replaces_existing_content() {
+        let dir = std::env::temp_dir().join(format!("qt_secret_atomic_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(SECRET_FILE_NAME);
+
+        let first = [0x11u8; PER_INSTALL_SECRET_LEN];
+        write_secret_atomically(&path, &first).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), first);
+
+        let second = [0x22u8; PER_INSTALL_SECRET_LEN];
+        write_secret_atomically(&path, &second).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), second);
+
+        let tmp = dir.join(format!(".machine_secret.tmp.{}", std::process::id()));
+        assert!(!tmp.exists(), "原子替换后不应残留临时文件");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_file_permissions_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("qt_secret_mode_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(SECRET_FILE_NAME);
+
+        write_secret_atomically(&path, &[0x33u8; PER_INSTALL_SECRET_LEN]).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "机器密钥文件必须仅属主可读写");
+
         std::fs::remove_dir_all(&dir).ok();
     }
 

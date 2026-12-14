@@ -11,6 +11,7 @@
 import { useEffect, useState, useCallback, useMemo, useRef } from "react";
 import {
   getConfig,
+  getCredentialRecoveryNeeded,
   setConfigBatch,
   validateProvider,
   getAutostart,
@@ -25,6 +26,7 @@ import {
   onRuntimeStatusChanged,
   getHotkeyStatus,
   type AppConfig,
+  type AppError,
   type StatsResult,
   type ProviderStatus,
   type HotkeyStatus,
@@ -81,6 +83,8 @@ export function SettingsWindow({
   // 标记哪些凭证字段在后端已配置（getConfig 返回 masked 非空值）
   // 用于显示"已配置"状态及决定 Save 时是否包含该字段
   const [maskedCredentials, setMaskedCredentials] = useState<Record<string, boolean>>({});
+  // 机器密钥变化/损坏导致部分凭证无法解密：需要用户重新输入。
+  const [credentialRecoveryNeeded, setCredentialRecoveryNeeded] = useState(false);
   // 翻译源运行时状态（计划第 28 节）：由后端 Runtime 层给出，前端不自行推测。
   // 挂载时拉一次；运行时状态变化（后端有指纹去重，低频）时刷新。
   const [providerStatus, setProviderStatus] = useState<Record<string, ProviderStatus>>({});
@@ -221,6 +225,13 @@ export function SettingsWindow({
     refreshStats();
   }, [activeTab, refreshStats]);
 
+  // 凭证解密失败提示：挂载时查一次；用户重新输入并验证成功后再次查询。
+  useEffect(() => {
+    getCredentialRecoveryNeeded()
+      .then(setCredentialRecoveryNeeded)
+      .catch(() => {});
+  }, []);
+
   // 落盘 worker 每写成功一条历史就广播 history-changed —— 本窗口 hide 而
   // 非销毁，组件树永不重挂载；没有这条监听，仪表盘会一直停留在打开时的
   // 旧快照（「统计更新不及时」的根因）
@@ -336,7 +347,15 @@ export function SettingsWindow({
         // （后端以后一次为准）—— 只有草稿仍持有本次写入的值才允许就地回滚。
         // 回滚后仍对账一次后端真值：连续两次都失败时，previous 本身可能
         // 是从未持久化过的乐观值；「已保存但副作用失败」时后端还可能是新值。
+        const errCode =
+          typeof err === "object" && err && "code" in err
+            ? String((err as AppError).code)
+            : "";
+        // 后端「已落库、副作用失败」不是保存失败：此时草稿必须保留新值，
+        // 不能回滚到旧值（数据库里已经是新值，回滚会让界面与后端漂移）。
+        const savedButInactive = errCode === "CONFIG_SIDE_EFFECT_FAILED";
         if (
+          !savedButInactive &&
           draftRef.current &&
           mayRollBackToPrevious(
             (draftRef.current as unknown as Record<string, unknown>)[key as string],
@@ -349,10 +368,14 @@ export function SettingsWindow({
         }
         setSaveStatus("err");
         setSaveStatusText(
-          `${CONFIG_LABELS[key as string] ?? String(key)}生效失败：已还原`
+          savedButInactive
+            ? `${CONFIG_LABELS[key as string] ?? String(key)}已保存，但未生效`
+            : `${CONFIG_LABELS[key as string] ?? String(key)}生效失败：已还原`
         );
         toast(
-          `${CONFIG_LABELS[key as string] ?? String(key)}生效失败，已还原原值`,
+          savedButInactive
+            ? `${CONFIG_LABELS[key as string] ?? String(key)}已保存，但未生效，请重试`
+            : `${CONFIG_LABELS[key as string] ?? String(key)}生效失败，已还原原值`,
           "error"
         );
         console.error("[SettingsWindow] 配置生效失败:", key, err);
@@ -426,6 +449,10 @@ export function SettingsWindow({
       toast("连接测试失败，请检查网络", "error");
     } finally {
       setTestingId(null);
+      // 重新输入凭证并验证通过后，启动时的解密失败提示应消失。
+      getCredentialRecoveryNeeded()
+        .then(setCredentialRecoveryNeeded)
+        .catch(() => {});
     }
   }, []);
 
@@ -522,15 +549,26 @@ export function SettingsWindow({
           />
         )}
         {activeTab === "provider" && (
-          <ProviderTab
-            draft={draft}
-            onChange={updateDraft}
-            onTest={handleTest}
-            testingId={testingId}
-            testResults={testResults}
-            providerStatus={providerStatus}
-            maskedCredentials={maskedCredentials}
-          />
+          <>
+            {credentialRecoveryNeeded && (
+              <div
+                role="alert"
+                className="mb-3 px-3.5 py-2.5 rounded-lg border border-amber-300/70 bg-amber-50 dark:bg-amber-950/30 dark:border-amber-700/50 text-[12px] leading-relaxed text-amber-800 dark:text-amber-200"
+              >
+                <span className="font-semibold">部分 API 凭证无法解密。</span>{" "}
+                机器密钥可能已更换或损坏；请重新输入对应凭证并点击「验证」。
+              </div>
+            )}
+            <ProviderTab
+              draft={draft}
+              onChange={updateDraft}
+              onTest={handleTest}
+              testingId={testingId}
+              testResults={testResults}
+              providerStatus={providerStatus}
+              maskedCredentials={maskedCredentials}
+            />
+          </>
         )}
         {activeTab === "glossary" && (
           <GlossaryTab

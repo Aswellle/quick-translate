@@ -234,9 +234,25 @@ pub(crate) async fn show_popup_window(app: &AppHandle, position: &PopupPosition)
     // 于习惯把浮窗固定在一角的用户，这等于每次都要重新拖一次。
     // 拖拽位置是显式用户意图，优先级高于「跟着光标跑」的默认行为。
     let target = match popup_geometry::dragged_position() {
-        Some((x, y)) => {
-            tracing::info!("[show_popup_window] 沿用用户拖拽位置 ({}, {})", x, y);
-            (x, y)
+        Some(pos) if dragged_position_is_visible(app, pos) => {
+            tracing::info!(
+                "[show_popup_window] 沿用用户拖拽位置 ({}, {})",
+                pos.0,
+                pos.1
+            );
+            pos
+        }
+        Some(pos) => {
+            // 显示器被拔掉/重排后，旧坐标可能落在所有工作区之外。继续复用
+            // 会让浮窗出现在看不见的地方；丢弃记忆并回到光标锚点。
+            tracing::warn!(
+                event = "popup_dragged_position_off_screen",
+                "[show_popup_window] 拖拽位置 ({}, {}) 已不在任何显示器工作区，改为光标定位",
+                pos.0,
+                pos.1
+            );
+            popup_geometry::forget_dragged();
+            (position.x, position.y)
         }
         None => (position.x, position.y),
     };
@@ -428,6 +444,30 @@ fn desktop_for(app: &AppHandle, cursor: (f64, f64)) -> (f64, (f64, f64), popup_g
             popup_geometry::Rect::new(0.0, 0.0, 1920.0, 1080.0),
         ),
     }
+}
+
+/// 记住的拖拽位置是否仍落在某个显示器工作区内。
+///
+/// 查询失败时保守返回 true —— 拿不到显示器信息不代表位置失效，宁可沿用
+/// 用户位置，也不要在一次查询失败后丢掉它。
+fn dragged_position_is_visible(app: &AppHandle, pos: (f64, f64)) -> bool {
+    let Ok(monitors) = app.available_monitors() else {
+        return true;
+    };
+    let areas: Vec<popup_geometry::Rect> = monitors
+        .iter()
+        .map(|m| {
+            let s = m.scale_factor();
+            let wa = m.work_area();
+            popup_geometry::Rect::new(
+                wa.position.x as f64 / s,
+                wa.position.y as f64 / s,
+                wa.size.width as f64 / s,
+                wa.size.height as f64 / s,
+            )
+        })
+        .collect();
+    areas.is_empty() || popup_geometry::position_on_any_area(pos, &areas)
 }
 
 /// 尺寸变化后按原锚点重新定位。
