@@ -517,10 +517,18 @@ pub fn export_csv(entries: &[GlossaryEntry]) -> String {
 }
 
 fn csv_field(value: &str) -> String {
-    if value.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", value.replace('"', "\"\""))
+    // 电子表格公式注入防护（OWASP CSV Injection）：`= + - @` 开头的字段
+    // 被 Excel/Sheets 当作公式执行。术语是用户可导入的不可信数据，导出
+    // 文件可能被双击打开；前缀单引号让表格按文本处理。JSON 导出不受影响。
+    let guarded = if value.starts_with(['=', '+', '-', '@']) {
+        format!("'{}", value)
     } else {
         value.to_string()
+    };
+    if guarded.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", guarded.replace('"', "\"\""))
+    } else {
+        guarded
     }
 }
 
@@ -884,6 +892,34 @@ mod tests {
                 updated_at: 0,
             },
         ]
+    }
+
+    #[test]
+    fn csv_export_neutralizes_spreadsheet_formula_prefixes() {
+        let entries: Vec<GlossaryEntry> = ["=SUM(A1:A2)", "+1+1", "-1+1", "@cmd"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, term)| GlossaryEntry {
+                id: i as i64,
+                source_lang: "en".into(),
+                target_lang: "zh".into(),
+                source_term: term.into(),
+                target_term: "x".into(),
+                note: String::new(),
+                case_sensitive: false,
+                created_at: 0,
+                updated_at: 0,
+            })
+            .collect();
+
+        let csv = export_csv(&entries);
+        for prefix in ["=SUM", "+1+1", "-1+1", "@cmd"] {
+            assert!(
+                csv.contains(&format!("'{}", prefix)),
+                "公式前缀未被转义: {}",
+                csv
+            );
+        }
     }
 
     #[test]
