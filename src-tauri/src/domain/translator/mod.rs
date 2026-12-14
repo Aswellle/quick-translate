@@ -235,6 +235,11 @@ pub fn http_status_error(provider: &str, status: u16, body: String) -> AppError 
             provider: provider.to_string(),
             retry_after_secs: None,
         },
+        // DeepL 用 456 表示当月额度耗尽；它不是「请求被拒绝」的输入问题，
+        // 归入 Quota 才能触发长冷却并允许用户切到下一个已配置的源。
+        456 => AppError::QuotaExhausted {
+            provider: provider.to_string(),
+        },
         // 408 是服务端在等请求超时，属于暂态
         408 => AppError::NetworkError(format!("{} HTTP 408（服务端等待超时）{}", provider, detail)),
         400..=499 => AppError::ProviderRejected {
@@ -903,7 +908,7 @@ line2"}}"#,
             t = TEXT_SENTINEL
         );
 
-        for status in [401u16, 403, 429, 408, 400, 500, 503] {
+        for status in [401u16, 403, 429, 456, 408, 400, 500, 503] {
             let err = http_status_error("deepl", status, body.clone());
             let display = err.to_string();
             assert!(
@@ -926,6 +931,7 @@ line2"}}"#,
             let expected_code = match status {
                 401 | 403 => "AUTH_ERROR",
                 429 => "RATE_LIMIT",
+                456 => "QUOTA_EXHAUSTED",
                 408 | 500 | 503 => "NETWORK_ERROR",
                 _ => "PROVIDER_REJECTED",
             };
@@ -1490,12 +1496,24 @@ line2"}}"#,
 
     #[test]
     fn http_status_maps_4xx_to_rejection_and_5xx_to_transient() {
-        // 4xx（401/403/408/429 除外）→ 请求被拒绝，不是 provider 故障
-        for status in [400, 404, 413, 422] {
+        // 4xx（401/403/408/413/414/429/456 除外）→ 请求被拒绝，不是 provider 故障
+        for status in [400, 404, 422] {
             let e = http_status_error("deepl", status, String::new());
             assert_eq!(e.error_code(), "PROVIDER_REJECTED", "HTTP {}", status);
             assert_eq!(classify(&e), ErrorClass::Permanent);
         }
+
+        // 请求体积问题：允许换源，但不重试/不熔断
+        for status in [413, 414] {
+            let e = http_status_error("google", status, String::new());
+            assert_eq!(classify(&e), ErrorClass::InputTooLong, "HTTP {}", status);
+        }
+
+        // DeepL 的 456 = 额度耗尽，不是输入问题
+        assert_eq!(
+            http_status_error("deepl", 456, String::new()).error_code(),
+            "QUOTA_EXHAUSTED"
+        );
 
         assert_eq!(
             http_status_error("x", 401, String::new()).error_code(),

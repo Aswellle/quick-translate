@@ -142,9 +142,24 @@ pub(crate) mod mock {
     }
 
     impl MockClipboardBackend {
+        /// 默认脚本前面补一步 `Empty`：worker 启动时会先吸收当前剪贴板
+        /// 作为基线，测试里的 `Text` 步骤因此代表「启动后用户的新复制」。
         pub fn new(script: Vec<Step>) -> Self {
+            Self::build(script, true)
+        }
+
+        /// 模拟「启动时剪贴板里已经有内容」：不补启动空快照。
+        pub fn new_with_existing_clipboard(script: Vec<Step>) -> Self {
+            Self::build(script, false)
+        }
+
+        fn build(script: Vec<Step>, startup_empty: bool) -> Self {
+            let mut script: VecDeque<Step> = script.into();
+            if startup_empty {
+                script.push_front(Step::Empty);
+            }
             Self {
-                script: script.into(),
+                script,
                 seq: Some(1),
                 step_seq: None,
                 shared_seq: None,
@@ -217,7 +232,7 @@ mod tests {
 
     #[test]
     fn transient_and_fatal_are_distinguished() {
-        let mut b = MockClipboardBackend::new(vec![
+        let mut b = MockClipboardBackend::new_with_existing_clipboard(vec![
             Step::Transient("CLIPBOARD_OCCUPIED"),
             Step::Fatal("CLIPBOARD_INIT_FAILED"),
         ]);
@@ -239,7 +254,7 @@ mod tests {
 
     #[test]
     fn script_repeats_last_step_by_default() {
-        let mut b = MockClipboardBackend::new(vec![Step::Text("only")]);
+        let mut b = MockClipboardBackend::new_with_existing_clipboard(vec![Step::Text("only")]);
         for _ in 0..5 {
             assert_eq!(
                 b.get_text().unwrap(),

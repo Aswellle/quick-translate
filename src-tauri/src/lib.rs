@@ -371,6 +371,7 @@ pub fn run() {
             commands::translate::get_provider_status,
             commands::translate::validate_provider,
             commands::config::get_config,
+            commands::config::get_credential_recovery_needed,
             commands::config::set_config,
             commands::config::set_config_batch,
             commands::history::query_history,
@@ -417,8 +418,20 @@ pub fn run() {
             commands::system::get_runtime_status,
             commands::system::get_runtime_diagnostics,
         ])
-        .run(tauri::generate_context!())
-        .expect("QuickTranslate 启动失败");
+        .build(tauri::generate_context!())
+        .expect("QuickTranslate 启动失败")
+        .run(|app_handle, event| {
+            // 正常退出前给落盘队列一个排空机会：Tokio runtime 可能先于
+            // worker 销毁，最后一次翻译的历史/缓存会丢。2s 超时由
+            // PersistenceWriter::shutdown 内部兜底。
+            if let tauri::RunEvent::Exit = event {
+                let persistence = app_handle
+                    .state::<crate::state::AppState>()
+                    .persistence
+                    .clone();
+                tauri::async_runtime::block_on(persistence.shutdown());
+            }
+        });
 }
 
 /// e2e/开发隔离根目录：环境变量 QUICKTRANSLATE_APP_DATA_DIR 非空时返回
@@ -430,6 +443,11 @@ pub(crate) fn isolated_data_root() -> Option<PathBuf> {
 }
 
 /// 纯函数形态（便于测试）：非空白值 → 归一化的目录路径。
+///
+/// **隔离失败必须 fail closed**：环境变量已显式要求隔离，却无法创建目录时，
+/// 绝不能回退到真实用户数据目录。回退会让测试进程读写真实 SQLite、日志、
+/// 机器密钥与 WebView2 配置 —— 一次目录权限错误就足以污染用户数据。
+/// 这里直接 panic，让测试/开发进程立即失败并暴露问题。
 fn resolve_isolated_root(env_value: Option<String>) -> Option<PathBuf> {
     let trimmed = env_value?.trim().to_string();
     if trimmed.is_empty() {
@@ -437,13 +455,16 @@ fn resolve_isolated_root(env_value: Option<String>) -> Option<PathBuf> {
     }
     let path = PathBuf::from(&trimmed);
     if let Err(e) = std::fs::create_dir_all(&path) {
-        // 目录建不出来就退回正常路径 —— 隔离失败不该让应用起不来
-        tracing::warn!(
+        tracing::error!(
             event = "isolated_data_dir_create_failed",
-            "[e2e] 隔离数据目录创建失败，回退正常路径: {}",
+            "[e2e] 隔离数据目录创建失败，拒绝回退真实用户数据目录: {}",
             e
         );
-        return None;
+        panic!(
+            "[e2e] 隔离数据目录创建失败，拒绝回退真实用户数据目录: {} ({})",
+            path.display(),
+            e
+        );
     }
     Some(path)
 }
@@ -493,38 +514,54 @@ fn init_logging(app_data_dir: &Path) {
 
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
-    let logs_dir = app_data_dir.join("logs");
-    // 用 Builder 显式限定 max_log_files：`rolling::daily()` 简写永不清理旧日志，
-    // 日滚动文件会无限累积。保留最近 14 天。
-    let file_appender = rolling::Builder::new()
-        .rotation(rolling::Rotation::DAILY)
-        .filename_prefix("quicktranslate.log")
-        .max_log_files(14)
-        .build(&logs_dir)
-        .expect("日志 appender 初始化失败");
-    let (non_blocking, _guard) = tracing_appender::non_blocking(file_appender);
-
-    // _guard must stay alive for the duration of the process;
-    // leak it intentionally so it is never dropped
-    std::mem::forget(_guard);
-
     let stdout_layer = fmt::layer()
         .with_target(false)
         .with_thread_ids(false)
         .compact();
 
-    let file_layer = fmt::layer()
-        .with_target(true)
-        .with_thread_ids(true)
-        .with_ansi(false)
-        .with_writer(non_blocking);
+    let logs_dir = app_data_dir.join("logs");
+    // 用 Builder 显式限定 max_log_files：`rolling::daily()` 简写永不清理旧日志，
+    // 日滚动文件会无限累积。保留最近 14 天。
+    //
+    // 日志文件是诊断增强，不是启动前提：目录不可写（只读用户目录、磁盘满）
+    // 时降级为 stdout-only，不能让整个应用在 setup 阶段 panic。
+    let file_layer = match rolling::Builder::new()
+        .rotation(rolling::Rotation::DAILY)
+        .filename_prefix("quicktranslate.log")
+        .max_log_files(14)
+        .build(&logs_dir)
+    {
+        Ok(file_appender) => {
+            let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
+            // guard 必须活到进程结束；泄漏是刻意的，避免析构时丢弃队列
+            std::mem::forget(guard);
+            Some(
+                fmt::layer()
+                    .with_target(true)
+                    .with_thread_ids(true)
+                    .with_ansi(false)
+                    .with_writer(non_blocking),
+            )
+        }
+        Err(e) => {
+            eprintln!(
+                "[logging] 无法创建日志文件（{}），本次运行仅输出到 stdout: {}",
+                logs_dir.display(),
+                e
+            );
+            None
+        }
+    };
 
     let subscriber = Registry::default()
         .with(filter)
         .with(stdout_layer)
         .with(file_layer);
 
-    tracing::subscriber::set_global_default(subscriber).expect("日志系统初始化失败");
+    if let Err(e) = tracing::subscriber::set_global_default(subscriber) {
+        // 测试或嵌入场景可能已安装 subscriber；保持启动而不是 panic。
+        eprintln!("[logging] 无法安装全局日志订阅器，继续启动: {}", e);
+    }
 }
 
 #[cfg(test)]
@@ -542,5 +579,62 @@ mod tests {
         );
         assert_eq!(resolve_isolated_root(Some("   ".to_string())), None);
         assert_eq!(resolve_isolated_root(None), None);
+    }
+
+    /// 隔离目录无法创建时必须 fail closed：panic 好过回退到真实用户数据。
+    #[test]
+    fn resolve_isolated_root_fails_closed_when_directory_cannot_be_created() {
+        let dir = std::env::temp_dir().join(format!("qt_isolated_fail_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let not_a_dir = dir.join("blocked");
+        std::fs::write(&not_a_dir, b"x").unwrap();
+
+        let result = std::panic::catch_unwind(|| {
+            resolve_isolated_root(Some(not_a_dir.to_string_lossy().to_string()))
+        });
+
+        assert!(
+            result.is_err(),
+            "隔离目录创建失败时必须终止启动，而不是回退真实路径"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 运行时创建的每个窗口都必须在默认 capability 的 windows 列表里，
+    /// 否则该窗口拿不到 core:event:allow-listen 等权限。手动翻译窗口曾因此
+    /// 收不到 config-changed / toast。
+    #[test]
+    fn default_capability_covers_every_runtime_window_label() {
+        let raw = include_str!("../capabilities/default.json");
+        let value: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let windows: Vec<&str> = value["windows"]
+            .as_array()
+            .expect("capability.windows 必须是数组")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for label in ["popup", "settings", "history", "onboarding", "manual"] {
+            assert!(
+                windows.contains(&label),
+                "capability 缺少窗口 {label}，该窗口将没有事件/窗口权限"
+            );
+        }
+
+        let permissions: Vec<&str> = value["permissions"]
+            .as_array()
+            .expect("capability.permissions 必须是数组")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(permissions.contains(&"core:event:allow-listen"));
+        assert!(
+            !permissions.contains(&"core:default"),
+            "core:default 会展开出 core:event:default（含 allow-emit），必须显式列举"
+        );
+        assert!(
+            !permissions.contains(&"core:event:allow-emit")
+                && !permissions.contains(&"core:event:allow-emit-to"),
+            "前端没有 emit 需求；保留该权限会让任意窗口伪造全局事件"
+        );
     }
 }

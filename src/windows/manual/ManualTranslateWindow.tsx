@@ -5,7 +5,7 @@
 // 管道），历史来源标为 manual。窗口随关闭隐藏而非销毁 —— 上次的输入
 // 与结果保留，连续翻译几段内容时不用重打。
 
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import {
   translateText,
   type TranslationResult,
@@ -37,8 +37,11 @@ export function ManualTranslateWindow() {
   const [result, setResult] = useState<TranslationResult | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // 敏感内容拦截待确认：后端过滤命中（未发送任何请求），等用户决定是否放行
+  // 敏感内容拦截待确认：后端过滤命中（未发送任何请求），等用户决定是否放行。
+  // ref 固定「用户看到并同意放行的那一版文本」：确认时若输入框内容
+  // 已变化，只对新文本重新过滤，绝不能把 force 扩大到另一段未经确认的内容。
   const [pendingSensitive, setPendingSensitive] = useState(false);
+  const pendingSensitiveText = useRef<string | null>(null);
 
   const charCount = [...text].length;
   const overLimit = charCount > MANUAL_MAX_CHARS;
@@ -72,6 +75,7 @@ export function ManualTranslateWindow() {
         );
         setResult(r);
         setPendingSensitive(false);
+        pendingSensitiveText.current = null;
       } catch (err) {
         // 错误码契约（AppError::error_code ↔ ERROR_MESSAGES）：展示层
         // 只用契约文案，不透传上游原始消息。敏感内容拦截不进错误位 ——
@@ -80,8 +84,10 @@ export function ManualTranslateWindow() {
           ? String((err as AppError).code)
           : "UNKNOWN";
         if (code === "SENSITIVE_CONTENT_BLOCKED" && !force) {
+          pendingSensitiveText.current = text.trim();
           setPendingSensitive(true);
         } else {
+          pendingSensitiveText.current = null;
           setError(ERROR_MESSAGES[code] ?? ERROR_MESSAGES["UNKNOWN"]);
         }
         setResult(null);
@@ -222,8 +228,22 @@ export function ManualTranslateWindow() {
           title="疑似敏感内容"
           description="这段内容可能包含密钥、令牌或鉴权头等敏感信息，尚未发送。仍要把它发送到翻译服务吗？"
           confirmLabel="仍要翻译"
-          onConfirm={() => void run(true)}
-          onCancel={() => setPendingSensitive(false)}
+          onConfirm={() => {
+            const approved = pendingSensitiveText.current;
+            pendingSensitiveText.current = null;
+            setPendingSensitive(false);
+            // 同意只覆盖「刚才被拦截的那一版文本」；若输入已变化，
+            // 对新文本重新走一遍过滤，绝不沿用 force。
+            if (approved !== null && approved === text.trim()) {
+              void run(true);
+            } else {
+              void run(false);
+            }
+          }}
+          onCancel={() => {
+            pendingSensitiveText.current = null;
+            setPendingSensitive(false);
+          }}
         />
       )}
     </div>

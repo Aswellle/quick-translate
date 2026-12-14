@@ -65,21 +65,17 @@ fn foreground_window() -> isize {
     let front = workspace.frontmostApplication();
     match front {
         Some(app) => {
-            // 守护进程/后台常驻可能返回 nil policy；pid 本身即够作前台标识
+            // 守护进程/后台常驻可能返回 nil policy；pid 本身即够作前台标识。
+            // 注意：**不再把本进程 pid 折叠成 0**。折叠会让「本应用为前台
+            // 时显示浮窗」得到 baseline=0，should_close 的 baseline != 0
+            // 守卫随后永远不关 —— 用户切到浏览器浮窗仍悬在屏幕上。
+            // 浮窗自身的识别改由 popup_identity() 返回本进程 pid 完成。
             let pid = app.processIdentifier();
             if pid == 0 {
-                return 0;
+                0
+            } else {
+                pid as isize
             }
-            // 浮窗属于本进程：本应用成为最前应用时不该作为「用户切走」
-            // 的信号（与 Windows 行为一致 —— activate 后看守仍守着，这里
-            // 是兜底防线）。直接对比本进程 pid，而非 bundle-id 子串匹配：
-            // 子串在应用更名/重签后会静默失效，届时激活后前台查询返回
-            // 本进程 pid ≠ 0，交互态判定立刻误判「用户切走」—— 恰好复活
-            // 这次要修的激活自关 bug，且只在 release 包名变更后出现。
-            if pid == std::process::id() as i32 {
-                return 0;
-            }
-            pid as isize
         }
         None => 0,
     }
@@ -106,11 +102,10 @@ fn should_close(foreground: isize, baseline: isize) -> bool {
 ///
 /// `popup_identity` 语义（`Option`，两平台含义不同）：
 ///   - `Some(p)`：p 是浮窗的可比标识。`foreground == p` → 浮窗在前台，不关。
-///   - `None`：平台无需/无法自证，穿透到基线判定。macOS 上这是**常态**
-///     （foreground_window 把本应用折叠成 0：浮窗激活后前台查询即 0 →
-///     不关本就是预期；前台变成非 0 的别的应用 → 正常关）。Windows 上
-///     hwnd() 取不到只可能是窗口已销毁（窗口存在则句柄必在），此时
-///     hide 本就是空操作，穿透无碍。
+///   - `None`：平台无需/无法自证，穿透到基线判定。Windows 上 hwnd()
+///     取不到只可能是窗口已销毁（窗口存在则句柄必在），此时 hide 本就是
+///     空操作，穿透无碍；macOS 返回本进程 pid，因此交互态下本应用在前台
+///     时命中 `Some(p)` 分支。
 ///
 /// `ever_held_foreground` 闩位：交互态下 poll 一旦证实浮窗持有过前台，
 /// 「前台 == 基线」的豁免即完成使命。豁免只为消化激活链路（set_focusable
@@ -121,9 +116,9 @@ fn should_close(foreground: isize, baseline: isize) -> bool {
 /// 行为回归）。置闩前后行为差异见 tests 的 latch 两例。
 ///
 /// 已知平台差异（接受并记录）：交互态下用户点进**本应用**的其他窗口
-/// （如设置窗口）—— macOS 上 foreground_window 把本进程折叠成 0，
-/// 走 `foreground == 0` 守卫不关；Windows 上设置窗口句柄 ≠ 浮窗 ≠ 基线，
-/// 会关。差异源自两平台的前台语义，折叠语义有其自身一致性。
+/// （如设置窗口）—— macOS 的前台标识是进程 pid，设置窗口与浮窗同属
+/// 本进程，因此不关；Windows 上设置窗口句柄 ≠ 浮窗 ≠ 基线，会关。
+/// 差异源自两平台的前台语义粒度。
 ///
 /// `foreground == 0 || baseline == 0` 一律不关：查询失败是本地问题，
 /// 不该让浮窗凭空消失。
@@ -152,23 +147,10 @@ fn should_close_interactive(
 /// 交互态下观测「浮窗正持有前台」，观测为真时由调用方置闩。
 ///
 /// Windows：前台句柄 == 浮窗句柄（句柄取不到 = 窗口已销毁，不置闩）。
-/// macOS：没有 per-window 句柄可比，但 foreground_window() 把本进程
-/// 折叠成 0 —— 激活后浮窗就在本进程最前，观测到 0 即「本应用（浮窗
-/// 在其中）持有前台」。NSWorkspace 短暂返回 nil 的极端时刻会被误置闩：
-/// 代价只是下一次回到基线时提前关闭，方向是保守侧可接受的。
-#[cfg(target_os = "windows")]
+/// macOS：前台 pid == 本进程 pid（浮窗所在应用）。查询失败返回 0，
+/// 不会误置闩。
 fn popup_holds_foreground(foreground: isize, popup: Option<isize>) -> bool {
     matches!(popup, Some(p) if p != 0 && foreground == p)
-}
-
-#[cfg(target_os = "macos")]
-fn popup_holds_foreground(foreground: isize, _popup: Option<isize>) -> bool {
-    foreground == 0
-}
-
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
-fn popup_holds_foreground(_foreground: isize, _popup: Option<isize>) -> bool {
-    false
 }
 
 /// 关闭浮窗并停止看守。
@@ -216,17 +198,24 @@ pub struct PopupWatch {
     ever_held_foreground: AtomicBool,
 }
 
-/// 交互态下用「前台是否是浮窗自己」自证。Windows 用 HWND（取不到 =
-/// `None`，交互态保守不关）；macOS 没有 per-window 句柄可比，且
-/// `foreground_window()` 已把本应用折叠成 0 —— 前台非 0 就必然是别的
-/// 应用，无需自证，恒 `None`。
+/// 交互态下用「前台是否是浮窗自己」自证。
+///
+/// Windows 用 HWND（取不到 = `None`，交互态保守不关）；macOS 没有
+/// per-window 句柄可比，用本进程 pid 作为浮窗所在进程的标识 ——
+/// `foreground_window()` 现在返回真实 pid（包含本进程），两者相等即
+/// 「浮窗所在应用在前台」。其他平台 None。
 #[cfg(target_os = "windows")]
 fn popup_identity(app: &AppHandle) -> Option<isize> {
     app.get_webview_window(POPUP_LABEL)
         .and_then(|win| win.hwnd().ok().map(|h| h.0 as isize))
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+fn popup_identity(_app: &AppHandle) -> Option<isize> {
+    Some(std::process::id() as isize)
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn popup_identity(_app: &AppHandle) -> Option<isize> {
     None
 }
@@ -352,6 +341,14 @@ mod tests {
         assert!(!should_close(0, 0));
     }
 
+    /// 本应用为前台时显示浮窗（baseline = 本进程 pid），切到别的应用后
+    /// 必须正常关闭 —— 这是 QT-038 的核心回归。
+    #[test]
+    fn own_app_baseline_closes_after_switching_away() {
+        assert!(!should_close(777, 777), "仍在原应用 → 不关");
+        assert!(should_close(999, 777), "切到别的应用 → 关");
+    }
+
     #[test]
     fn watcher_starts_idle() {
         let w = PopupWatch {
@@ -424,18 +421,22 @@ mod tests {
         assert!(!should_close_interactive(999, 0, Some(777), true));
     }
 
-    /// macOS 形态：本应用持有前台时 foreground_window() 返回 0（本应用被
-    /// 折叠），浮窗激活后查询即 0 → 不关；切到别的应用后前台非 0 → 正常关。
-    /// None 身份在 macOS 上不能触发保守分支，否则交互态永远不自动关闭。
+    /// macOS 形态：前台标识是进程 pid。本应用（含浮窗）在前台时不关；
+    /// 切到别的应用后正常关。此前把本进程折叠成 0，导致「本应用为前台
+    /// 时显示浮窗」的 baseline 也是 0，之后永远不自动关闭。
     #[test]
-    fn interactive_macos_foreground_folded_to_zero_stays_open_then_closes() {
+    fn interactive_own_process_identity_stays_open_then_closes() {
         assert!(
-            !should_close_interactive(0, 1234, None, false),
-            "前台 0 = 本应用（浮窗在其中）→ 不关"
+            !should_close_interactive(777, 777, Some(777), false),
+            "前台是本进程（浮窗所在应用）→ 不关"
         );
         assert!(
-            should_close_interactive(999, 1234, None, false),
-            "前台是非 0 的别的应用 → 关"
+            should_close_interactive(999, 777, Some(777), false),
+            "前台是别的应用 → 关"
+        );
+        assert!(
+            should_close_interactive(999, 777, Some(777), true),
+            "置闩后切走 → 关"
         );
     }
 
@@ -478,21 +479,13 @@ mod tests {
 
     // ── popup_holds_foreground（闩位观测条件）─────────────────────────
 
-    /// Windows 形态：观测条件 = 前台句柄 == 浮窗句柄；句柄缺失（窗口
-    /// 已销毁）不置闩
-    #[cfg(target_os = "windows")]
+    /// 两个平台统一为「前台标识 == 浮窗标识」；标识缺失（窗口已销毁 /
+    /// 平台不提供）不置闩。
     #[test]
-    fn holds_foreground_windows_identity_match() {
+    fn holds_foreground_uses_identity_match() {
         assert!(popup_holds_foreground(777, Some(777)));
         assert!(!popup_holds_foreground(777, Some(999)));
-        assert!(!popup_holds_foreground(777, None), "窗口已销毁不置闩");
-    }
-
-    /// macOS 形态：本进程被折叠成 0，观测到 0 即浮窗（在本进程中）持有前台
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn holds_foreground_macos_folded_zero() {
-        assert!(popup_holds_foreground(0, None));
-        assert!(!popup_holds_foreground(999, None));
+        assert!(!popup_holds_foreground(777, None), "标识缺失不置闩");
+        assert!(!popup_holds_foreground(0, Some(0)), "0 不是有效标识");
     }
 }

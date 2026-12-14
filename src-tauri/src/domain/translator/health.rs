@@ -183,7 +183,8 @@ impl ProviderHealth {
         self.probing = false;
 
         if !class.counts_toward_circuit() {
-            // Permanent / SameLanguage：不是 provider 的健康问题，状态机不动。
+            // Permanent / InputTooLong / SameLanguage：不是 provider 的健康
+            // 问题，状态机不动。
             //
             // 但如果刚才是在探测，必须收尾 —— 探测名额已归还而状态仍停在
             // HalfOpen 的话，`try_acquire` 会对它永久返回 false，

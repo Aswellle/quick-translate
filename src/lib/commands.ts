@@ -208,6 +208,11 @@ export async function getConfig(): Promise<AppConfig> {
   return invoke("get_config");
 }
 
+/** 启动时是否有凭证因机器密钥变化/损坏而无法解密（需用户重新输入）。 */
+export async function getCredentialRecoveryNeeded(): Promise<boolean> {
+  return invoke("get_credential_recovery_needed");
+}
+
 export async function setConfigBatch(
   updates: [string, string][]
 ): Promise<void> {

@@ -10,6 +10,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   clearGlossary,
+  copyToClipboard,
   createGlossaryEntry,
   deleteGlossaryEntry,
   exportGlossaryCsv,
@@ -258,7 +259,10 @@ export function GlossaryTab({
         kind === "json"
           ? await exportGlossaryJson(sourceLang, targetLang)
           : await exportGlossaryCsv(sourceLang, targetLang);
-      await navigator.clipboard.writeText(content);
+      // 必须走 Rust 命令：它会登记 app 写入，避免剪贴板监控把导出的
+      // 术语表当成用户新复制的内容再翻译一遍并弹窗；WebView 的
+      // navigator.clipboard 在部分平台也并不可用。
+      await copyToClipboard(content);
       toast(`已复制 ${kind.toUpperCase()} 到剪贴板`, "success");
     } catch (err) {
       toast(`复制失败：${errorMessage(err)}`, "error");

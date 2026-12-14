@@ -116,6 +116,37 @@ describe("ManualTranslateWindow 敏感内容确认", () => {
     expect(container.textContent).toContain("授权：承载 sk-xxx");
   });
 
+  it("确认放行只作用于被拦截的那一版文本", async () => {
+    mockedTranslate
+      .mockRejectedValueOnce({
+        code: "SENSITIVE_CONTENT_BLOCKED",
+        message: "该内容疑似包含 HTTP 鉴权头，未自动发送到翻译服务",
+      })
+      .mockResolvedValueOnce({
+        source_text: "new text",
+        translated_text: "新文本",
+        detected_source_lang: "en",
+        target_lang: "zh",
+        provider: "deepl",
+        duration_ms: 8,
+        truncated: false,
+      });
+
+    clickByText(container, "翻译");
+    await act(async () => {});
+    // 对话框仍开着时输入框内容发生变化（程序化/粘贴等路径）
+    typeText(container, "new text");
+    clickByText(container, "仍要翻译");
+    await act(async () => {});
+
+    expect(mockedTranslate).toHaveBeenCalledTimes(2);
+    expect(mockedTranslate.mock.calls[1][0]).toBe("new text");
+    expect(
+      mockedTranslate.mock.calls[1][3],
+      "新文本未经确认，不得携带 force"
+    ).toBeUndefined();
+  });
+
   it("取消后不再发起任何请求", async () => {
     mockedTranslate.mockRejectedValueOnce({
       code: "SENSITIVE_CONTENT_BLOCKED",

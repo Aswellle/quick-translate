@@ -134,6 +134,16 @@ fn clamp_y(y: f64, height: f64, area: Rect) -> f64 {
 ///
 /// `popup` 必须是真实宽高而不是估算值：前端会按内容量高再 resize，
 /// 用固定常数参与定位决策，结果一变高下半截就会跑出屏幕。
+/// 位置是否落在任一工作区内（左上角判定）。
+///
+/// 用于校验「用户拖拽后记住的位置」：显示器被拔掉/重排后，旧坐标可能
+/// 落在所有屏幕之外，直接复用会让浮窗出现在看不见的地方。
+pub fn position_on_any_area(pos: (f64, f64), areas: &[Rect]) -> bool {
+    areas
+        .iter()
+        .any(|a| pos.0 >= a.x && pos.0 < a.right() && pos.1 >= a.y && pos.1 < a.bottom())
+}
+
 pub fn place_popup(cursor: (f64, f64), work_area: Rect, popup: (f64, f64)) -> (f64, f64) {
     let (cx, cy) = cursor;
     let (w, h) = popup;
@@ -271,6 +281,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn position_on_any_area_handles_edges_and_negative_monitors() {
+        let hd = hd();
+        assert!(position_on_any_area((0.0, 0.0), &[hd]));
+        assert!(position_on_any_area((1919.0, 1079.0), &[hd]));
+        assert!(!position_on_any_area((1920.0, 0.0), &[hd]));
+        assert!(!position_on_any_area((-1.0, 0.0), &[hd]));
+        assert!(!position_on_any_area((100.0, 100.0), &[]));
+
+        let left = Rect::new(-1920.0, 0.0, 1920.0, 1080.0);
+        assert!(position_on_any_area((-100.0, 100.0), &[hd, left]));
     }
 
     #[test]
