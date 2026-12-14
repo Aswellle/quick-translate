@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::TranslationProvider;
+use super::{TranslateOptions, TranslationProvider};
 use crate::error::AppError;
 use crate::infra::http_client::HttpClient;
 use crate::types::{ProviderInfo, TranslationResult};
@@ -61,10 +61,10 @@ impl GoogleProvider {
     /// 与 reqwest `.query(&[...])` 的序列化结果逐字节一致 —— 两者都用
     /// form-urlencoded 编码（serde_urlencoded 与 url crate 的
     /// Serializer 同源），因此这里算出的长度就是线上请求的真实长度。
-    fn encoded_url_len(text: &str, tl: &str) -> usize {
+    fn encoded_url_len(text: &str, sl: &str, tl: &str) -> usize {
         let query = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("client", "gtx")
-            .append_pair("sl", "auto")
+            .append_pair("sl", sl)
             .append_pair("tl", tl)
             .append_pair("dt", "t")
             .append_pair("q", text)
@@ -115,7 +115,12 @@ impl GoogleProvider {
     }
 
     /// 实际执行单次 HTTP 请求
-    async fn do_request(&self, text: &str, tl: &str) -> Result<(String, String, u64), AppError> {
+    async fn do_request(
+        &self,
+        text: &str,
+        sl: &str,
+        tl: &str,
+    ) -> Result<(String, String, u64), AppError> {
         let ua = self.next_ua();
         let start = Instant::now();
 
@@ -126,7 +131,7 @@ impl GoogleProvider {
             .header("User-Agent", ua)
             .query(&[
                 ("client", "gtx"),
-                ("sl", "auto"),
+                ("sl", sl),
                 ("tl", tl),
                 ("dt", "t"),
                 ("q", text),
@@ -167,12 +172,30 @@ impl TranslationProvider for GoogleProvider {
         text: &str,
         target_lang: &str,
     ) -> Result<TranslationResult, AppError> {
+        self.translate_with_options(text, target_lang, &TranslateOptions::default())
+            .await
+    }
+
+    /// Google 的公开翻译端点同样接受 `sl`。此前恒发 `auto`，设置页/手动
+    /// 窗口选择的显式源语言被静默忽略 —— 其他四个 provider 都下发，
+    /// 只有 Google 与缓存作用域 `src=` 的承诺脱节。
+    async fn translate_with_options(
+        &self,
+        text: &str,
+        target_lang: &str,
+        options: &TranslateOptions,
+    ) -> Result<TranslationResult, AppError> {
         let tl = Self::to_google_lang(target_lang);
+        let sl = options
+            .source_lang
+            .as_deref()
+            .map(Self::to_google_lang)
+            .unwrap_or("auto");
 
         // QT-012：GET query 承载全文 —— 编码后超长的请求在客户端快速失败。
-        // 分类用 ProviderRejected（Permanent：输入的锅，不熔断健康的
-        // Google，fallback 继续尝试 POST 型翻译源）；414 = URI Too Long。
-        if Self::encoded_url_len(text, tl) > GOOGLE_MAX_URL_BYTES {
+        // 分类为 InputTooLong（允许 fallback 到 POST 型源，但不重试、不熔断
+        // 健康的 Google）；414 = URI Too Long。
+        if Self::encoded_url_len(text, sl, tl) > GOOGLE_MAX_URL_BYTES {
             return Err(AppError::ProviderRejected {
                 provider: "google".to_string(),
                 status: 414,
@@ -187,7 +210,7 @@ impl TranslationProvider for GoogleProvider {
         // 引擎的 RequestPolicy（best_effort 策略 max_attempts = 2，但
         // `should_retry` 只对 Transient 类生效 —— 429/限流仍然立刻换源，
         // 非公开接口被限流的风险不变）。
-        let (translated_text, detected_lang, duration_ms) = self.do_request(text, tl).await?;
+        let (translated_text, detected_lang, duration_ms) = self.do_request(text, sl, tl).await?;
 
         // 检查源语言与目标语言是否相同
         let target_lower = target_lang.to_lowercase();
@@ -235,18 +258,18 @@ mod tests {
     /// emoji 12 字节/字 —— 5000 个 CJK 字符的 q 参数一项就 ≈45KB。
     #[test]
     fn encoded_url_length_grows_with_multibyte_content() {
-        let base = GoogleProvider::encoded_url_len("", "zh-CN");
+        let base = GoogleProvider::encoded_url_len("", "auto", "zh-CN");
 
-        let l1 = GoogleProvider::encoded_url_len("a", "zh-CN");
+        let l1 = GoogleProvider::encoded_url_len("a", "auto", "zh-CN");
         assert_eq!(l1, base + 1, "1 个 ASCII 字符占 1 字节");
 
-        let l_ascii_200 = GoogleProvider::encoded_url_len(&"a".repeat(200), "zh-CN");
+        let l_ascii_200 = GoogleProvider::encoded_url_len(&"a".repeat(200), "auto", "zh-CN");
         assert_eq!(l_ascii_200, base + 200);
 
-        let l_cjk_200 = GoogleProvider::encoded_url_len(&"中".repeat(200), "zh-CN");
+        let l_cjk_200 = GoogleProvider::encoded_url_len(&"中".repeat(200), "auto", "zh-CN");
         assert_eq!(l_cjk_200, base + 200 * 9, "每个 CJK 字符编码后占 9 字节");
 
-        let l_emoji_200 = GoogleProvider::encoded_url_len(&"😀".repeat(200), "zh-CN");
+        let l_emoji_200 = GoogleProvider::encoded_url_len(&"😀".repeat(200), "auto", "zh-CN");
         assert_eq!(
             l_emoji_200,
             base + 200 * 12,
@@ -259,17 +282,20 @@ mod tests {
     /// 服务器/代理的合理 URL 预算 —— 客户端护栏必须在请求发出前拦截。
     #[test]
     fn max_length_inputs_measure_as_documented() {
-        let ascii = GoogleProvider::encoded_url_len(&"a".repeat(5000), "zh-CN");
-        assert_eq!(ascii, GoogleProvider::encoded_url_len("", "zh-CN") + 5000);
+        let ascii = GoogleProvider::encoded_url_len(&"a".repeat(5000), "auto", "zh-CN");
+        assert_eq!(
+            ascii,
+            GoogleProvider::encoded_url_len("", "auto", "zh-CN") + 5000
+        );
 
-        let cjk = GoogleProvider::encoded_url_len(&"中".repeat(5000), "zh-CN");
+        let cjk = GoogleProvider::encoded_url_len(&"中".repeat(5000), "auto", "zh-CN");
         assert!(
             cjk > 40_000,
             "5000 CJK 编码后应远超 8KB 常见预算，实测 {}",
             cjk
         );
 
-        let emoji = GoogleProvider::encoded_url_len(&"😀".repeat(5000), "zh-CN");
+        let emoji = GoogleProvider::encoded_url_len(&"😀".repeat(5000), "auto", "zh-CN");
         assert!(emoji > cjk, "emoji 编码膨胀更甚于 CJK");
     }
 
@@ -302,12 +328,12 @@ mod tests {
     fn guard_boundary_matches_encoded_length() {
         let under = "a".repeat(5000); // ≈6.1KB < 7500
         assert!(
-            GoogleProvider::encoded_url_len(&under, "zh-CN") <= GOOGLE_MAX_URL_BYTES,
+            GoogleProvider::encoded_url_len(&under, "auto", "zh-CN") <= GOOGLE_MAX_URL_BYTES,
             "5000 ASCII 应在预算内"
         );
         let over = "中".repeat(1000); // 9KB > 7500
         assert!(
-            GoogleProvider::encoded_url_len(&over, "zh-CN") > GOOGLE_MAX_URL_BYTES,
+            GoogleProvider::encoded_url_len(&over, "auto", "zh-CN") > GOOGLE_MAX_URL_BYTES,
             "1000 CJK（9KB 编码）应超预算"
         );
     }

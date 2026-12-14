@@ -209,6 +209,7 @@ mod tests {
             ErrorClass::Auth,
             ErrorClass::Quota,
             ErrorClass::Permanent,
+            ErrorClass::InputTooLong,
             ErrorClass::SameLanguage,
             // 未解析 Retry-After 之前重试 429 只是盲目重试，见 should_retry 的说明
             ErrorClass::RateLimit,

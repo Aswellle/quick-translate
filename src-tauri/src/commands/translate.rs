@@ -80,17 +80,37 @@ pub async fn translate_text(
         .map(|v| v == "true")
         .unwrap_or(true);
     let force = force.unwrap_or(false);
-    if let Err(e) = manual_filter_check(&text, filter_enabled, force) {
-        tracing::info!(
-            event = "manual_translate_filtered",
-            rule = match &e {
-                AppError::SensitiveContentBlocked { rule, .. } => rule.as_str(),
-                _ => "unknown",
-            },
-            len = text.len(),
-            "[translate_text] 手动翻译命中敏感内容过滤，等待用户确认"
-        );
-        return Err(e);
+    if filter_enabled {
+        if force {
+            // force 必须绑定「后端刚刚拦截并暂存的那一版文本」。前端布尔值
+            // 可以被异常渲染进程伪造，不能作为放行凭证。
+            if !state.coordinator.take_manual_filtered(&text) {
+                return Err(AppError::SensitiveContentBlocked {
+                    rule: "MANUAL_OVERRIDE_UNCONFIRMED".to_string(),
+                    reason: "未找到待确认的敏感内容，请重新发起翻译并确认".to_string(),
+                });
+            }
+        } else {
+            // 新的手动请求使旧的放行资格失效。
+            state.coordinator.clear_manual_filtered();
+            if let Err(e) = manual_filter_check(&text, true, false) {
+                if let AppError::SensitiveContentBlocked { .. } = &e {
+                    state.coordinator.record_manual_filtered(&text);
+                }
+                tracing::info!(
+                    event = "manual_translate_filtered",
+                    rule = match &e {
+                        AppError::SensitiveContentBlocked { rule, .. } => rule.as_str(),
+                        _ => "unknown",
+                    },
+                    len = text.len(),
+                    "[translate_text] 手动翻译命中敏感内容过滤，等待用户确认"
+                );
+                return Err(e);
+            }
+        }
+    } else {
+        state.coordinator.clear_manual_filtered();
     }
 
     // 显式源语言（可空 = 自动检测）。术语表只在这条路径上可能生效 ——
