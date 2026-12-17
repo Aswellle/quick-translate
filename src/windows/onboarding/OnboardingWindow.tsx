@@ -35,6 +35,24 @@ const CONFETTI_COLORS = ["#007AFF", "#5856D6", "#34C759", "#FFCC00", "#FF2D55", 
  *  - 不按 prefers-reduced-motion 静默跳过：这是用户亲手配好密钥那一刻
  *    的一次性奖励动效，跳过会被当成「功能没生效」。1.2 秒、单次、由
  *    用户操作直接触发，不构成持续性动效负担。 */
+/** 撒花实例：**关闭 worker**。
+ *
+ *  canvas-confetti 的默认实例把 canvas transferControl 到 Web Worker 渲染。
+ *  本应用 CSP 为 `script-src 'self'`（没有 `worker-src blob:`），Worker 创建
+ *  被拦截，而 canvas 已经交给那个从未启动的 worker —— 主线程再也画不上
+ *  一个像素。
+ *
+ *  实测证据（e2e 隔离实例）：完成页确实存在 480×600 的 canvas，但对它调用
+ *  `getContext('2d')` 抛 `InvalidStateError`（已被转移），页面同时记录到
+ *  CSP 违规 `worker-src | blob`。这就是「配好了却看不到撒花」的根因。
+ *
+ *  改为主线程绘制：单次约 235 个粒子、1.2 秒，代价可忽略。 */
+const fireConfetti = confetti.create(undefined, {
+  useWorker: false,
+  resize: true,
+  disableForReducedMotion: false,
+});
+
 function celebrate() {
   const base: confetti.Options = {
     colors: CONFETTI_COLORS,
@@ -42,15 +60,15 @@ function celebrate() {
   };
 
   // 中央主爆发
-  confetti({ ...base, particleCount: 90, spread: 75, startVelocity: 38, origin: { y: 0.62 } });
+  fireConfetti({ ...base, particleCount: 90, spread: 75, startVelocity: 38, origin: { y: 0.62 } });
   // 左右礼炮
   setTimeout(() => {
-    confetti({ ...base, particleCount: 45, angle: 60, spread: 60, origin: { x: 0, y: 0.75 } });
-    confetti({ ...base, particleCount: 45, angle: 120, spread: 60, origin: { x: 1, y: 0.75 } });
+    fireConfetti({ ...base, particleCount: 45, angle: 60, spread: 60, origin: { x: 0, y: 0.75 } });
+    fireConfetti({ ...base, particleCount: 45, angle: 120, spread: 60, origin: { x: 1, y: 0.75 } });
   }, 220);
   // 顶部缓落补充
   setTimeout(() => {
-    confetti({ ...base, particleCount: 55, spread: 110, startVelocity: 26, scalar: 0.85, origin: { y: 0.45 } });
+    fireConfetti({ ...base, particleCount: 55, spread: 110, startVelocity: 26, scalar: 0.85, origin: { y: 0.45 } });
   }, 480);
 }
 
