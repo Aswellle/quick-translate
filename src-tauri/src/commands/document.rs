@@ -126,7 +126,9 @@ pub async fn import_document_from_path(
     let total_chars = imported.text.chars().count();
 
     let manager = state.documents.clone();
-    manager.register(job).await;
+    manager
+        .register_with_sensitivity(job, sensitive_rule_for(&state, &imported.text).await)
+        .await;
 
     let info = ImportedDocumentInfo {
         job_id,
@@ -174,7 +176,8 @@ pub async fn create_text_document_job(
         specs.clone(),
     );
     let total_chars = text.chars().count();
-    state.documents.register(job).await;
+    let rule = sensitive_rule_for(&state, &text).await;
+    state.documents.register_with_sensitivity(job, rule).await;
 
     Ok(ImportedDocumentInfo {
         job_id,
@@ -204,6 +207,14 @@ pub async fn start_document_job(
         .await
         .ok_or_else(|| AppError::ConfigError("任务不存在".to_string()))?;
 
+    // 敏感内容未获放行：拒绝启动，让前端弹确认（不发送任何请求）
+    if let Some(rule) = handle.blocked_rule().await {
+        return Err(AppError::SensitiveContentBlocked {
+            rule,
+            reason: "文稿包含疑似敏感内容，尚未发送。确认后才会开始翻译".to_string(),
+        });
+    }
+
     let translator = Arc::new(EngineSegmentTranslator {
         state: state.inner().clone(),
     });
@@ -217,6 +228,34 @@ pub async fn start_document_job(
         let _ = sink_app;
     });
     Ok(())
+}
+
+/// 用户显式放行敏感内容：写入一次性凭证后重新启动任务。
+///
+/// 凭证存在后端、绑定任务、5 分钟时效 —— 前端无法用布尔值伪造放行。
+#[tauri::command]
+pub async fn allow_document_sensitive(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<bool, AppError> {
+    let handle = state
+        .documents
+        .get(&job_id)
+        .await
+        .ok_or_else(|| AppError::ConfigError("任务不存在".to_string()))?;
+    if !handle.grant_override().await {
+        return Ok(false);
+    }
+    let translator = Arc::new(EngineSegmentTranslator {
+        state: state.inner().clone(),
+    });
+    let manager = state.documents.clone();
+    tauri::async_runtime::spawn(async move {
+        manager.run_job(handle, translator).await;
+    });
+    let _ = app;
+    Ok(true)
 }
 
 /// 暂停任务（分段边界生效）。
@@ -408,6 +447,29 @@ pub async fn export_document_to_file(
 }
 
 // ── 内部辅助 ────────────────────────────────────────────────────────────
+
+/// 建任务时扫一次敏感内容（受 `sensitive_filter_enabled` 开关约束）。
+///
+/// 扫描在**导入时**做而不是每段翻译时做：文稿可能上千段，逐段判定会让
+/// 同一份文档反复撞同一条规则；用户确认一次也应当覆盖整份文档。
+async fn sensitive_rule_for(state: &AppState, text: &str) -> Option<String> {
+    let enabled = state
+        .config
+        .read()
+        .await
+        .get("sensitive_filter_enabled")
+        .map(|v| v == "true")
+        .unwrap_or(true);
+    if !enabled {
+        return None;
+    }
+    match crate::domain::clipboard_filter::classify(text) {
+        crate::domain::clipboard_filter::FilterDecision::BlockSensitive { rule } => {
+            Some(rule.code().to_string())
+        }
+        crate::domain::clipboard_filter::FilterDecision::Allow => None,
+    }
+}
 
 fn import_error_to_app(e: ImportError) -> AppError {
     match e {
