@@ -1,0 +1,1093 @@
+// src-tauri/src/domain/document.rs
+// 文稿翻译的领域模型：块解析、分段、任务状态机与进度不变量。
+//
+// 本模块刻意不含任何 I/O、Tauri 或网络依赖 —— 分段规则、状态迁移和
+// 进度语义都能在纯单元测试里穷举。真正调用翻译引擎、发事件、落盘的
+// 是 system::document::manager，它只消费这里的结论。
+//
+// 为什么单独一套状态机：剪贴板路径的 coordinator 是「latest-wins」语义
+// （新请求直接作废旧请求），而文稿任务要的是「同一份文稿持续推进、可
+// 暂停可续传、失败段可单独重试」。把文稿塞进 coordinator 会让两种语义
+// 互相污染，因此文稿任务有独立的任务身份与代际。
+
+use serde::Serialize;
+
+use crate::system::translation::request::MAX_TEXT_CHARS;
+
+/// 单个分段的目标字符上限（Unicode scalar values）。
+///
+/// 引擎单段硬上限是 MAX_TEXT_CHARS（5000）；分段目标取 3500，给术语、
+/// 上下文前缀等留出余量，同时保证任何一段都不会撞上引擎截断。
+pub const SEGMENT_TARGET_CHARS: usize = 3500;
+
+/// 单个文稿允许的最大字符数（解析后合计）。超出直接拒绝导入，
+/// 避免一次导入把内存和任务队列撑爆。
+pub const MAX_DOCUMENT_CHARS: usize = 2_000_000;
+
+/// 单个文稿允许的最大分段数。防御异常输入产生海量分段。
+pub const MAX_SEGMENTS: usize = 20_000;
+
+/// 块的类型。决定是否参与翻译，以及导出时如何还原。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockKind {
+    /// 普通段落
+    Paragraph,
+    /// Markdown 标题
+    Heading,
+    /// 列表项
+    ListItem,
+    /// 引用块
+    Quote,
+    /// 代码围栏（整块保留，不翻译）
+    CodeFence,
+    /// YAML frontmatter（保留，不翻译）
+    FrontMatter,
+}
+
+impl BlockKind {
+    /// 代码围栏与 frontmatter 是结构标记，翻译会破坏其语义，整块原样保留。
+    pub fn is_translatable(self) -> bool {
+        !matches!(self, BlockKind::CodeFence | BlockKind::FrontMatter)
+    }
+}
+
+/// 解析后的一个结构块。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    pub kind: BlockKind,
+    /// 原文（含必要的行内标记，如 `#`、`- `、`> `）。
+    pub text: String,
+}
+
+impl Block {
+    pub fn new(kind: BlockKind, text: impl Into<String>) -> Self {
+        Self {
+            kind,
+            text: text.into(),
+        }
+    }
+
+    /// 该块是否参与翻译。
+    pub fn translatable(&self) -> bool {
+        self.kind.is_translatable()
+    }
+}
+
+/// 分段的来源：要么是若干可翻译块合并，要么是一个原样保留块。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SegmentKind {
+    /// 需要送翻译的正文
+    Translate,
+    /// 结构标记，原样回填（代码围栏/frontmatter）
+    Preserve,
+}
+
+/// 一个待翻译分段。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentSpec {
+    pub kind: SegmentKind,
+    /// 送翻译的文本（Preserve 段即原文本身）。
+    pub text: String,
+}
+
+/// 段落在任务中的处理状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SegmentStatus {
+    /// 尚未处理
+    Pending,
+    /// 正在处理
+    Running,
+    /// 成功
+    Done,
+    /// 失败（可单独重试）
+    Failed,
+    /// 结构标记，无需翻译（原样回填）
+    Preserved,
+}
+
+impl SegmentStatus {
+    /// 是否已到达终态（不会再被处理）。
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            SegmentStatus::Done | SegmentStatus::Failed | SegmentStatus::Preserved
+        )
+    }
+
+    /// 是否计入「已完成进度」。失败段不计入 —— 进度条只反映真正完成的内容。
+    pub fn counts_as_done(self) -> bool {
+        matches!(self, SegmentStatus::Done | SegmentStatus::Preserved)
+    }
+}
+
+/// 任务整体状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobState {
+    /// 已创建，尚未开始
+    Pending,
+    /// 正在处理
+    Running,
+    /// 用户暂停（在分段边界生效）
+    Paused,
+    /// 全部可翻译段成功
+    Completed,
+    /// 部分段失败，其余成功（可导出，但需标注未翻译内容）
+    Partial,
+    /// 用户取消
+    Cancelled,
+    /// 无法继续（如无可用翻译源且无可重试项）
+    Failed,
+}
+
+impl JobState {
+    /// 是否允许导出。
+    pub fn allows_export(self) -> bool {
+        matches!(self, JobState::Completed | JobState::Partial)
+    }
+
+    /// 是否是终态（不会再推进）。
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            JobState::Completed | JobState::Partial | JobState::Cancelled | JobState::Failed
+        )
+    }
+}
+
+/// 一个分段在任务里的运行时记录。
+#[derive(Debug, Clone)]
+pub struct Segment {
+    pub status: SegmentStatus,
+    pub spec: SegmentSpec,
+    /// 译文（Done 时有效；Preserve 段等于原文）。
+    pub translated_text: Option<String>,
+    /// 失败原因代码（不含原文）。
+    pub error_code: Option<String>,
+    /// 本次实际使用的翻译源（诊断用）。
+    pub provider: Option<String>,
+}
+
+impl Segment {
+    fn new(spec: SegmentSpec) -> Self {
+        let status = if spec.kind == SegmentKind::Preserve {
+            SegmentStatus::Preserved
+        } else {
+            SegmentStatus::Pending
+        };
+        let translated_text = if status == SegmentStatus::Preserved {
+            Some(spec.text.clone())
+        } else {
+            None
+        };
+        Self {
+            status,
+            spec,
+            translated_text,
+            error_code: None,
+            provider: None,
+        }
+    }
+
+    /// 该段最终呈现的文本（译文优先，未完成时为 None）。
+    pub fn display_text(&self) -> Option<&str> {
+        self.translated_text.as_deref()
+    }
+}
+
+/// 分段错误：输入本身不合法（不是任务执行期错误）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SegmentError {
+    /// 文档为空（没有可翻译内容）
+    EmptyDocument,
+    /// 文档超过字符上限
+    TooLarge { chars: usize },
+    /// 分段数超过上限
+    TooManySegments { segments: usize },
+}
+
+impl std::fmt::Display for SegmentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SegmentError::EmptyDocument => write!(f, "文稿没有可翻译的内容"),
+            SegmentError::TooLarge { chars } => {
+                write!(f, "文稿过大（{} 字符，上限 {}）", chars, MAX_DOCUMENT_CHARS)
+            }
+            SegmentError::TooManySegments { segments } => {
+                write!(f, "分段过多（{} 段，上限 {}）", segments, MAX_SEGMENTS)
+            }
+        }
+    }
+}
+
+/// 把纯文本按空行切成段落块。
+///
+/// 保留段落内的换行（不把一段内的软换行拆开）—— 句子跨行时拆开会
+/// 让翻译失去上下文。空行是唯一的分段依据。
+pub fn parse_plain_text(text: &str) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    let mut current = String::new();
+
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            if !current.trim().is_empty() {
+                blocks.push(Block::new(BlockKind::Paragraph, current.trim_end().to_string()));
+            }
+            current.clear();
+        } else {
+            if !current.is_empty() {
+                current.push('\n');
+            }
+            current.push_str(line);
+        }
+    }
+    if !current.trim().is_empty() {
+        blocks.push(Block::new(BlockKind::Paragraph, current.trim_end().to_string()));
+    }
+    blocks
+}
+
+/// 解析 Markdown：识别 frontmatter、代码围栏、标题、引用、列表与普通段落。
+///
+/// 只做「保留结构所需」的最小识别 —— 不实现完整 CommonMark。目标是让
+/// 代码与标记不被送去翻译，而不是做 Markdown 渲染器。
+pub fn parse_markdown(text: &str) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    let mut lines = text.lines().peekable();
+    let mut paragraph = String::new();
+
+    let flush_paragraph = |paragraph: &mut String, blocks: &mut Vec<Block>| {
+        if !paragraph.trim().is_empty() {
+            blocks.push(Block::new(
+                BlockKind::Paragraph,
+                paragraph.trim_end().to_string(),
+            ));
+        }
+        paragraph.clear();
+    };
+
+    // frontmatter：文档开头以 --- 包裹的块
+    if let Some(first) = lines.peek() {
+        if first.trim() == "---" {
+            let mut fm = String::from("---\n");
+            lines.next();
+            let mut closed = false;
+            for line in lines.by_ref() {
+                fm.push_str(line);
+                fm.push('\n');
+                if line.trim() == "---" {
+                    closed = true;
+                    break;
+                }
+            }
+            if closed {
+                blocks.push(Block::new(BlockKind::FrontMatter, fm.trim_end().to_string()));
+            } else {
+                // 没有闭合：当成普通段落，避免吞掉正文
+                flush_paragraph(&mut fm, &mut blocks);
+            }
+        }
+    }
+
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim_start();
+
+        // 代码围栏：整块原样保留到闭合围栏
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            flush_paragraph(&mut paragraph, &mut blocks);
+            let fence: &str = if trimmed.starts_with("```") { "```" } else { "~~~" };
+            let mut code = String::new();
+            code.push_str(line);
+            code.push('\n');
+            for inner in lines.by_ref() {
+                code.push_str(inner);
+                code.push('\n');
+                if inner.trim_start().starts_with(fence) {
+                    break;
+                }
+            }
+            blocks.push(Block::new(BlockKind::CodeFence, code.trim_end().to_string()));
+            continue;
+        }
+
+        if line.trim().is_empty() {
+            flush_paragraph(&mut paragraph, &mut blocks);
+            continue;
+        }
+
+        // 标题
+        if trimmed.starts_with('#') {
+            flush_paragraph(&mut paragraph, &mut blocks);
+            blocks.push(Block::new(BlockKind::Heading, line.to_string()));
+            continue;
+        }
+
+        // 引用
+        if trimmed.starts_with('>') {
+            flush_paragraph(&mut paragraph, &mut blocks);
+            blocks.push(Block::new(BlockKind::Quote, line.to_string()));
+            continue;
+        }
+
+        // 列表项（- * + 或 1. 1) 开头）
+        if is_list_item(trimmed) {
+            flush_paragraph(&mut paragraph, &mut blocks);
+            blocks.push(Block::new(BlockKind::ListItem, line.to_string()));
+            continue;
+        }
+
+        if !paragraph.is_empty() {
+            paragraph.push('\n');
+        }
+        paragraph.push_str(line);
+    }
+    flush_paragraph(&mut paragraph, &mut blocks);
+
+    blocks
+}
+
+fn is_list_item(trimmed: &str) -> bool {
+    if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
+        return true;
+    }
+    // 有序列表：数字 + . 或 ) + 空格
+    let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if !digits.is_empty() {
+        let rest = &trimmed[digits.len()..];
+        return rest.starts_with(". ") || rest.starts_with(") ");
+    }
+    false
+}
+
+/// 把块合并成待翻译分段。
+///
+/// 规则：
+/// - 不可翻译块（代码围栏/frontmatter）单独成 Preserve 段；
+/// - 连续可翻译块按 `SEGMENT_TARGET_CHARS` 贪心合并，段间用空行连接；
+/// - 任何单段都绝不超 `SEGMENT_TARGET_CHARS`，也就绝不会超 `MAX_TEXT_CHARS`；
+/// - 单个块本身超过目标时按字符切分（保留所有字符，不丢内容）。
+pub fn build_segments(blocks: &[Block]) -> Vec<SegmentSpec> {
+    let mut segments = Vec::new();
+    let mut buffer: Vec<&Block> = Vec::new();
+    let mut buffer_chars = 0usize;
+
+    let flush = |buffer: &mut Vec<&Block>, buffer_chars: &mut usize, segments: &mut Vec<SegmentSpec>| {
+        if buffer.is_empty() {
+            return;
+        }
+        let joined = buffer
+            .iter()
+            .map(|b| b.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        segments.push(SegmentSpec {
+            kind: SegmentKind::Translate,
+            text: joined,
+        });
+        buffer.clear();
+        *buffer_chars = 0;
+    };
+
+    for block in blocks {
+        if !block.translatable() {
+            flush(&mut buffer, &mut buffer_chars, &mut segments);
+            segments.push(SegmentSpec {
+                kind: SegmentKind::Preserve,
+                text: block.text.clone(),
+            });
+            continue;
+        }
+
+        let block_chars = block.text.chars().count();
+
+        // 单块本身超长：先冲刷缓冲，再把该块按目标切分
+        if block_chars > SEGMENT_TARGET_CHARS {
+            flush(&mut buffer, &mut buffer_chars, &mut segments);
+            for chunk in split_by_chars(&block.text, SEGMENT_TARGET_CHARS) {
+                segments.push(SegmentSpec {
+                    kind: SegmentKind::Translate,
+                    text: chunk,
+                });
+            }
+            continue;
+        }
+
+        // 合并后会超目标：先冲刷，再放入该块
+        let separator = if buffer.is_empty() { 0 } else { 2 };
+        if buffer_chars + separator + block_chars > SEGMENT_TARGET_CHARS {
+            flush(&mut buffer, &mut buffer_chars, &mut segments);
+        }
+
+        let separator = if buffer.is_empty() { 0 } else { 2 };
+        buffer_chars += separator + block_chars;
+        buffer.push(block);
+    }
+    flush(&mut buffer, &mut buffer_chars, &mut segments);
+
+    segments
+}
+
+/// 按 Unicode scalar 数把文本切成不超过 `max_chars` 的块。
+///
+/// 优先在换行处断开，让切分落在语义边界上；没有换行才硬切。
+/// 绝不在字符中间切断（按 `char` 迭代，天然安全）。
+pub fn split_by_chars(text: &str, max_chars: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut current_chars = 0usize;
+
+    for line in text.split_inclusive('\n') {
+        let line_chars = line.chars().count();
+        if current_chars + line_chars > max_chars && !current.is_empty() {
+            out.push(std::mem::take(&mut current));
+            current_chars = 0;
+        }
+        if line_chars > max_chars {
+            // 单行超长：按字符硬切
+            for ch in line.chars() {
+                if current_chars == max_chars {
+                    out.push(std::mem::take(&mut current));
+                    current_chars = 0;
+                }
+                current.push(ch);
+                current_chars += 1;
+            }
+        } else {
+            current.push_str(line);
+            current_chars += line_chars;
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+/// 解析文本为分段（按格式选择解析器）。
+///
+/// `extension` 是文件扩展名（小写、不含点）。未知格式按纯文本处理。
+pub fn segment_text(text: &str, extension: &str) -> Result<Vec<SegmentSpec>, SegmentError> {
+    let chars = text.chars().count();
+    if chars == 0 || text.trim().is_empty() {
+        return Err(SegmentError::EmptyDocument);
+    }
+    if chars > MAX_DOCUMENT_CHARS {
+        return Err(SegmentError::TooLarge { chars });
+    }
+
+    let blocks = match extension {
+        "md" | "markdown" => parse_markdown(text),
+        _ => parse_plain_text(text),
+    };
+    let segments = build_segments(&blocks);
+
+    // 没有任何可翻译段（例如整个文件都是代码围栏）
+    if !segments.iter().any(|s| s.kind == SegmentKind::Translate) {
+        return Err(SegmentError::EmptyDocument);
+    }
+    if segments.len() > MAX_SEGMENTS {
+        return Err(SegmentError::TooManySegments {
+            segments: segments.len(),
+        });
+    }
+    Ok(segments)
+}
+
+/// 一个文稿翻译任务。
+///
+/// `revision` 单调递增：每次状态变化都会 +1，所有对外事件都携带它，
+/// 前端据此丢弃过时事件。`segments` 的下标即稳定分段 id。
+#[derive(Debug, Clone)]
+pub struct DocumentJob {
+    pub id: String,
+    pub revision: u64,
+    pub state: JobState,
+    pub segments: Vec<Segment>,
+    /// 源文件名（不含路径；仅用于展示与导出命名）。
+    pub file_name: String,
+    /// 目标语言（应用内代码）。
+    pub target_lang: String,
+    /// 显式源语言（None = 自动检测）。
+    pub source_lang: Option<String>,
+}
+
+impl DocumentJob {
+    /// 由分段规格创建一个 Pending 任务。
+    pub fn new(
+        id: String,
+        file_name: String,
+        target_lang: String,
+        source_lang: Option<String>,
+        specs: Vec<SegmentSpec>,
+    ) -> Self {
+        Self {
+            id,
+            revision: 1,
+            state: JobState::Pending,
+            segments: specs.into_iter().map(Segment::new).collect(),
+            file_name,
+            target_lang,
+            source_lang,
+        }
+    }
+
+    /// 递增 revision（每次可观测状态变化都要调用）。
+    pub fn bump_revision(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    /// 总段数。
+    pub fn total_segments(&self) -> usize {
+        self.segments.len()
+    }
+
+    /// 需要翻译的段数（不含 Preserve）。
+    pub fn translatable_segments(&self) -> usize {
+        self.segments
+            .iter()
+            .filter(|s| s.spec.kind == SegmentKind::Translate)
+            .count()
+    }
+
+    /// 已完成段数（Done + Preserved）。
+    pub fn done_segments(&self) -> usize {
+        self.segments
+            .iter()
+            .filter(|s| s.status.counts_as_done())
+            .count()
+    }
+
+    /// 失败段数。
+    pub fn failed_segments(&self) -> usize {
+        self.segments
+            .iter()
+            .filter(|s| s.status == SegmentStatus::Failed)
+            .count()
+    }
+
+    /// 进度百分比（0..=100）。分母只算可翻译段，Preserve 段不计入分母。
+    pub fn progress_percent(&self) -> u32 {
+        let translatable = self.translatable_segments();
+        if translatable == 0 {
+            return 100;
+        }
+        let done = self
+            .segments
+            .iter()
+            .filter(|s| s.spec.kind == SegmentKind::Translate && s.status == SegmentStatus::Done)
+            .count();
+        ((done * 100) / translatable) as u32
+    }
+
+    /// 下一个待处理段的下标（Pending 或 Failed，用于续传/重试）。
+    pub fn next_pending_index(&self) -> Option<usize> {
+        self.segments
+            .iter()
+            .position(|s| matches!(s.status, SegmentStatus::Pending | SegmentStatus::Failed))
+    }
+
+    /// 是否还有待处理段。
+    pub fn has_pending(&self) -> bool {
+        self.next_pending_index().is_some()
+    }
+
+    /// 标记开始运行。
+    ///
+    /// 只允许从 Pending/Paused/Partial 进入 Running —— 已终态的任务不能
+    /// 复活（要重新翻译必须创建新任务）。
+    pub fn mark_running(&mut self) -> bool {
+        match self.state {
+            JobState::Pending | JobState::Paused | JobState::Partial => {
+                self.state = JobState::Running;
+                self.bump_revision();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// 标记某段开始处理。
+    pub fn mark_segment_running(&mut self, index: usize) -> bool {
+        let Some(seg) = self.segments.get_mut(index) else {
+            return false;
+        };
+        // Done/Preserved 段永不回退 —— 成功段不可重译是硬不变量
+        if seg.status.counts_as_done() {
+            return false;
+        }
+        seg.status = SegmentStatus::Running;
+        self.bump_revision();
+        true
+    }
+
+    /// 记录某段成功。返回 false 表示该段已终态、本次结果应丢弃。
+    pub fn mark_segment_done(
+        &mut self,
+        index: usize,
+        translated: String,
+        provider: Option<String>,
+    ) -> bool {
+        let Some(seg) = self.segments.get_mut(index) else {
+            return false;
+        };
+        if seg.status.counts_as_done() {
+            return false;
+        }
+        seg.status = SegmentStatus::Done;
+        seg.translated_text = Some(translated);
+        seg.error_code = None;
+        seg.provider = provider;
+        self.bump_revision();
+        true
+    }
+
+    /// 记录某段失败。
+    pub fn mark_segment_failed(&mut self, index: usize, code: String) -> bool {
+        let Some(seg) = self.segments.get_mut(index) else {
+            return false;
+        };
+        if seg.status.counts_as_done() {
+            return false;
+        }
+        seg.status = SegmentStatus::Failed;
+        seg.error_code = Some(code);
+        self.bump_revision();
+        true
+    }
+
+    /// 依据当前分段状态收束任务终态。
+    ///
+    /// - 全部成功 → Completed
+    /// - 有失败且有成功 → Partial
+    /// - 有失败且无成功 → Failed
+    pub fn settle(&mut self) {
+        if self.state == JobState::Cancelled {
+            return;
+        }
+        let failed = self.failed_segments();
+        let done = self
+            .segments
+            .iter()
+            .filter(|s| s.spec.kind == SegmentKind::Translate && s.status == SegmentStatus::Done)
+            .count();
+        let translatable = self.translatable_segments();
+
+        self.state = if failed == 0 && done == translatable {
+            JobState::Completed
+        } else if done > 0 {
+            JobState::Partial
+        } else {
+            JobState::Failed
+        };
+        self.bump_revision();
+    }
+
+    /// 标记暂停。只在 Running 时生效。
+    pub fn mark_paused(&mut self) -> bool {
+        if self.state == JobState::Running {
+            self.state = JobState::Paused;
+            self.bump_revision();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 标记取消（任何非终态都可取消）。
+    pub fn mark_cancelled(&mut self) -> bool {
+        if self.state.is_terminal() {
+            return false;
+        }
+        self.state = JobState::Cancelled;
+        self.bump_revision();
+        true
+    }
+
+    /// 导出前校验：只有 Completed/Partial 允许，且必须有内容。
+    pub fn ensure_exportable(&self) -> Result<(), SegmentError> {
+        if !self.state.allows_export() {
+            return Err(SegmentError::EmptyDocument);
+        }
+        Ok(())
+    }
+
+    /// 汇总为可导出的全文。
+    ///
+    /// Partial 状态下，未翻译段回填原文并附加显式标记，避免用户误以为
+    /// 那部分已经译好。
+    pub fn render_export(&self) -> String {
+        let mut out = String::new();
+        for (i, seg) in self.segments.iter().enumerate() {
+            if i > 0 {
+                out.push_str("\n\n");
+            }
+            match seg.status {
+                SegmentStatus::Done => {
+                    out.push_str(seg.translated_text.as_deref().unwrap_or(&seg.spec.text));
+                }
+                SegmentStatus::Preserved => {
+                    out.push_str(&seg.spec.text);
+                }
+                _ => {
+                    out.push_str("<!-- 未翻译 -->\n");
+                    out.push_str(&seg.spec.text);
+                }
+            }
+        }
+        out
+    }
+
+    /// 面向前端的事件快照。
+    pub fn snapshot(&self) -> JobSnapshot {
+        JobSnapshot {
+            job_id: self.id.clone(),
+            revision: self.revision,
+            state: self.state,
+            total: self.total_segments(),
+            translatable: self.translatable_segments(),
+            done: self.done_segments(),
+            failed: self.failed_segments(),
+            progress: self.progress_percent(),
+            file_name: self.file_name.clone(),
+            target_lang: self.target_lang.clone(),
+        }
+    }
+}
+
+/// 下发给前端的任务进度快照。
+#[derive(Debug, Clone, Serialize)]
+pub struct JobSnapshot {
+    pub job_id: String,
+    pub revision: u64,
+    pub state: JobState,
+    pub total: usize,
+    pub translatable: usize,
+    pub done: usize,
+    pub failed: usize,
+    pub progress: u32,
+    pub file_name: String,
+    pub target_lang: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn specs_for(text: &str, ext: &str) -> Vec<SegmentSpec> {
+        segment_text(text, ext).expect("应能分段")
+    }
+
+    // ── 纯文本分段 ──────────────────────────────────────────────────────
+
+    #[test]
+    fn blank_lines_split_paragraphs() {
+        let blocks = parse_plain_text("第一段\n\n第二段\n\n\n第三段");
+        assert_eq!(blocks.len(), 3);
+        assert!(blocks.iter().all(|b| b.kind == BlockKind::Paragraph));
+        assert_eq!(blocks[1].text, "第二段");
+    }
+
+    #[test]
+    fn soft_line_breaks_stay_in_one_paragraph() {
+        let blocks = parse_plain_text("句子跨行\n仍在同一段\n\n下一段");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].text, "句子跨行\n仍在同一段");
+    }
+
+    #[test]
+    fn empty_text_is_rejected() {
+        assert_eq!(segment_text("   \n\n ", "txt"), Err(SegmentError::EmptyDocument));
+    }
+
+    // ── Markdown 结构保护 ───────────────────────────────────────────────
+
+    #[test]
+    fn markdown_code_fence_is_preserved_verbatim() {
+        let md = "前文\n\n```rust\nfn main() {}\n```\n\n后文";
+        let specs = specs_for(md, "md");
+        let preserve: Vec<_> = specs
+            .iter()
+            .filter(|s| s.kind == SegmentKind::Preserve)
+            .collect();
+        assert_eq!(preserve.len(), 1);
+        assert!(preserve[0].text.contains("fn main()"));
+        assert!(preserve[0].text.starts_with("```rust"));
+    }
+
+    #[test]
+    fn markdown_frontmatter_is_preserved() {
+        let md = "---\ntitle: 测试\n---\n\n正文内容";
+        let specs = specs_for(md, "md");
+        assert!(specs.iter().any(|s| s.kind == SegmentKind::Preserve
+            && s.text.contains("title: 测试")));
+        assert!(specs
+            .iter()
+            .any(|s| s.kind == SegmentKind::Translate && s.text.contains("正文内容")));
+    }
+
+    #[test]
+    fn markdown_heading_and_list_are_recognized() {
+        let blocks = parse_markdown("# 标题\n\n- 项目一\n- 项目二\n\n1. 有序");
+        assert!(blocks.iter().any(|b| b.kind == BlockKind::Heading));
+        assert!(blocks.iter().any(|b| b.kind == BlockKind::ListItem));
+    }
+
+    #[test]
+    fn unclosed_frontmatter_is_treated_as_text() {
+        let md = "---\n这不是 frontmatter\n正文";
+        let specs = specs_for(md, "md");
+        assert!(specs.iter().any(|s| s.kind == SegmentKind::Translate
+            && s.text.contains("正文")));
+    }
+
+    #[test]
+    fn document_of_only_code_is_rejected_as_empty() {
+        let md = "```\ncode only\n```";
+        assert_eq!(segment_text(md, "md"), Err(SegmentError::EmptyDocument));
+    }
+
+    // ── 分段长度约束 ────────────────────────────────────────────────────
+
+    #[test]
+    fn segments_never_exceed_target() {
+        let text = (0..50)
+            .map(|i| format!("第{}段。{}", i, "内容".repeat(300)))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let specs = specs_for(&text, "txt");
+        for spec in &specs {
+            assert!(
+                spec.text.chars().count() <= SEGMENT_TARGET_CHARS,
+                "分段长度 {} 超过目标 {}",
+                spec.text.chars().count(),
+                SEGMENT_TARGET_CHARS
+            );
+        }
+    }
+
+    #[test]
+    fn segments_never_exceed_engine_limit() {
+        // 即使目标常量将来被调高，也绝不能越过引擎上限
+        assert!(SEGMENT_TARGET_CHARS <= MAX_TEXT_CHARS);
+    }
+
+    #[test]
+    fn oversized_single_block_is_split_without_losing_text() {
+        let long = "字".repeat(SEGMENT_TARGET_CHARS * 2 + 500);
+        let specs = specs_for(&long, "txt");
+        let total: usize = specs.iter().map(|s| s.text.chars().count()).sum();
+        assert_eq!(total, long.chars().count(), "切分不得丢字");
+        assert!(specs.len() >= 3);
+    }
+
+    #[test]
+    fn split_by_chars_respects_limit_and_preserves_content() {
+        let text = "abc\ndef\nghi";
+        let parts = split_by_chars(text, 4);
+        assert!(parts.iter().all(|p| p.chars().count() <= 4));
+        assert_eq!(parts.concat(), text);
+    }
+
+    #[test]
+    fn split_never_breaks_multibyte_chars() {
+        let text = "中文测试".repeat(100);
+        let parts = split_by_chars(&text, 7);
+        for p in &parts {
+            assert!(p.chars().all(|c| "中文测试".contains(c)));
+        }
+        assert_eq!(parts.concat(), text);
+    }
+
+    // ── 状态机不变量 ────────────────────────────────────────────────────
+
+    fn sample_job() -> DocumentJob {
+        let specs = vec![
+            SegmentSpec { kind: SegmentKind::Translate, text: "一".into() },
+            SegmentSpec { kind: SegmentKind::Translate, text: "二".into() },
+            SegmentSpec { kind: SegmentKind::Translate, text: "三".into() },
+        ];
+        DocumentJob::new("job-1".into(), "a.txt".into(), "en".into(), None, specs)
+    }
+
+    #[test]
+    fn revision_is_monotonic() {
+        let mut job = sample_job();
+        let start = job.revision;
+        job.mark_running();
+        assert!(job.revision > start);
+        let after = job.revision;
+        job.mark_segment_running(0);
+        assert!(job.revision > after);
+    }
+
+    #[test]
+    fn done_segment_never_returns_to_pending() {
+        let mut job = sample_job();
+        job.mark_running();
+        assert!(job.mark_segment_done(0, "译一".into(), Some("google".into())));
+        // 再次标 Running 必须被拒
+        assert!(!job.mark_segment_running(0));
+        // 再次标 Done 必须被拒（迟到结果丢弃）
+        assert!(!job.mark_segment_done(0, "覆盖".into(), None));
+        assert_eq!(job.segments[0].translated_text.as_deref(), Some("译一"));
+    }
+
+    #[test]
+    fn progress_only_counts_successful_segments() {
+        let mut job = sample_job();
+        job.mark_running();
+        assert_eq!(job.progress_percent(), 0);
+        job.mark_segment_done(0, "x".into(), None);
+        assert_eq!(job.progress_percent(), 33);
+        job.mark_segment_failed(1, "TIMEOUT".into());
+        assert_eq!(job.progress_percent(), 33, "失败段不计入进度");
+        job.mark_segment_done(2, "z".into(), None);
+        assert_eq!(job.progress_percent(), 66);
+    }
+
+    #[test]
+    fn repeated_events_do_not_inflate_progress() {
+        let mut job = sample_job();
+        job.mark_running();
+        job.mark_segment_done(0, "x".into(), None);
+        let p = job.progress_percent();
+        // 重复的成功事件被拒绝，进度不变
+        job.mark_segment_done(0, "x".into(), None);
+        job.mark_segment_done(0, "x".into(), None);
+        assert_eq!(job.progress_percent(), p);
+        assert_eq!(job.done_segments(), 1);
+    }
+
+    #[test]
+    fn settle_all_done_is_completed() {
+        let mut job = sample_job();
+        job.mark_running();
+        for i in 0..3 {
+            job.mark_segment_done(i, "x".into(), None);
+        }
+        job.settle();
+        assert_eq!(job.state, JobState::Completed);
+        assert!(job.state.allows_export());
+    }
+
+    #[test]
+    fn settle_mixed_is_partial() {
+        let mut job = sample_job();
+        job.mark_running();
+        job.mark_segment_done(0, "x".into(), None);
+        job.mark_segment_failed(1, "TIMEOUT".into());
+        job.mark_segment_failed(2, "TIMEOUT".into());
+        job.settle();
+        assert_eq!(job.state, JobState::Partial);
+        assert!(job.state.allows_export());
+    }
+
+    #[test]
+    fn settle_all_failed_is_failed() {
+        let mut job = sample_job();
+        job.mark_running();
+        for i in 0..3 {
+            job.mark_segment_failed(i, "TIMEOUT".into());
+        }
+        job.settle();
+        assert_eq!(job.state, JobState::Failed);
+        assert!(!job.state.allows_export());
+    }
+
+    #[test]
+    fn cancelled_job_cannot_be_settled_into_completed() {
+        let mut job = sample_job();
+        job.mark_running();
+        job.mark_segment_done(0, "x".into(), None);
+        job.mark_cancelled();
+        job.settle();
+        assert_eq!(job.state, JobState::Cancelled, "取消后不得被 settle 复活");
+    }
+
+    #[test]
+    fn terminal_job_cannot_restart() {
+        let mut job = sample_job();
+        job.mark_running();
+        for i in 0..3 {
+            job.mark_segment_done(i, "x".into(), None);
+        }
+        job.settle();
+        assert_eq!(job.state, JobState::Completed);
+        assert!(!job.mark_running(), "已完成任务不能重新运行");
+    }
+
+    #[test]
+    fn pause_resume_preserves_done_segments() {
+        let mut job = sample_job();
+        job.mark_running();
+        job.mark_segment_done(0, "x".into(), None);
+        assert!(job.mark_paused());
+        assert_eq!(job.state, JobState::Paused);
+        // 恢复时只处理未完成段
+        assert_eq!(job.next_pending_index(), Some(1));
+        assert!(job.mark_running());
+        assert_eq!(job.segments[0].status, SegmentStatus::Done, "成功段不得重译");
+    }
+
+    #[test]
+    fn next_pending_index_skips_done_and_preserved() {
+        let specs = vec![
+            SegmentSpec { kind: SegmentKind::Preserve, text: "```code```".into() },
+            SegmentSpec { kind: SegmentKind::Translate, text: "一".into() },
+            SegmentSpec { kind: SegmentKind::Translate, text: "二".into() },
+        ];
+        let mut job = DocumentJob::new("j".into(), "a.md".into(), "en".into(), None, specs);
+        // Preserve 段是终态，next 应指向第一个 Translate
+        assert_eq!(job.next_pending_index(), Some(1));
+        job.mark_running();
+        job.mark_segment_done(1, "x".into(), None);
+        assert_eq!(job.next_pending_index(), Some(2));
+    }
+
+    #[test]
+    fn preserved_segment_starts_as_terminal_with_original_text() {
+        let specs = vec![SegmentSpec { kind: SegmentKind::Preserve, text: "代码".into() }];
+        let job = DocumentJob::new("j".into(), "a.md".into(), "en".into(), None, specs);
+        assert_eq!(job.segments[0].status, SegmentStatus::Preserved);
+        assert_eq!(job.segments[0].display_text(), Some("代码"));
+    }
+
+    #[test]
+    fn export_marks_untranslated_segments_in_partial() {
+        let mut job = sample_job();
+        job.mark_running();
+        job.mark_segment_done(0, "译一".into(), None);
+        job.mark_segment_failed(1, "TIMEOUT".into());
+        job.mark_segment_done(2, "译三".into(), None);
+        job.settle();
+        let out = job.render_export();
+        assert!(out.contains("译一"));
+        assert!(out.contains("未翻译"), "部分结果必须标注未翻译内容");
+        assert!(out.contains("二"), "未翻译段应回填原文");
+        assert!(out.contains("译三"));
+    }
+
+    #[test]
+    fn export_is_refused_for_cancelled_job() {
+        let mut job = sample_job();
+        job.mark_running();
+        job.mark_cancelled();
+        assert!(job.ensure_exportable().is_err());
+    }
+
+    #[test]
+    fn snapshot_reports_consistent_numbers() {
+        let mut job = sample_job();
+        job.mark_running();
+        job.mark_segment_done(0, "x".into(), None);
+        let snap = job.snapshot();
+        assert_eq!(snap.total, 3);
+        assert_eq!(snap.translatable, 3);
+        assert_eq!(snap.done, 1);
+        assert_eq!(snap.progress, 33);
+        assert_eq!(snap.job_id, "job-1");
+    }
+}
