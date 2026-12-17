@@ -160,6 +160,14 @@ export async function connectTarget(wsUrl) {
       }
       throw new Error(`waitFor 超时（${timeoutMs}ms）: ${expression} → ${JSON.stringify(last)}`);
     },
+    /** 截取当前窗口画面，返回 PNG 的 Buffer。
+     *
+     *  存在的理由：断言「canvas 存在 / 可绘制」不能证明「人眼看得见」。
+     *  一次真实的像素级截图才是「撒花确实出现在屏幕上」的证据。 */
+    async screenshot() {
+      const r = await send("Page.captureScreenshot", { format: "png" });
+      return Buffer.from(r.data, "base64");
+    },
     close() {
       ws.close();
     },

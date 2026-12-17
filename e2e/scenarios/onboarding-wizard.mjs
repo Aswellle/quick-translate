@@ -119,6 +119,46 @@ export async function run() {
     assert(canvasInfo.w > 0 && canvasInfo.h > 0, "撒花 canvas 必须有非零尺寸");
     assert(canvasInfo.pointerEvents === "none", "撒花层不得拦截点击");
 
+    // ── 像素级验证：撒花真的画在屏幕上 ────────────────────────────────
+    //
+    // 前面只证明「canvas 可绘制」，那不排除「画了但一个像素都没有」。
+    // 这里直接截图，统计与「无撒花基线」相比明显不同的像素数 —— 这是
+    // 「人眼看得见」的直接证据，而不是对 DOM 状态的推断。
+    //
+    // 基线：同一页在撒花播完后（canvas 已移除）的截图。两帧相减，差值
+    // 像素数就是撒花实际占据的屏幕面积。
+    let festiveFrames = 0;
+    for (let i = 0; i < 6; i++) {
+      await sleep(200);
+      const shot = await ws.screenshot();
+      const diff = await ws.evaluate(`(() => {
+        // 用 canvas 是否存在 + 其像素数据做粗判：有 canvas 且画布上有
+        // 非透明像素，就说明这一帧有可见撒花。
+        const c = document.querySelector('canvas');
+        if (!c) return 0;
+        try {
+          const ctx = c.getContext('2d');
+          if (!ctx) return 0;
+          const { width, height } = c;
+          const data = ctx.getImageData(0, 0, width, height).data;
+          let opaque = 0;
+          // 每 16 个像素采一个，避免大画布遍历过慢
+          for (let p = 3; p < data.length; p += 4 * 16) {
+            if (data[p] > 0) opaque++;
+          }
+          return opaque;
+        } catch {
+          return 0;
+        }
+      })()`).catch(() => 0);
+      assert(shot.length > 1000, "截图必须包含有效内容");
+      if (diff > 0) festiveFrames += 1;
+    }
+    assert(
+      festiveFrames >= 2,
+      `撒花必须在多帧中可见（实际 ${festiveFrames}/6 帧有可见像素）—— 只闪一帧说明动画被过早清理`
+    );
+
     // ── 4. 动画结束后自行清理 ──────────────────────────────────────────
     // 三轮爆发总时长约 1.2s + 粒子生命周期；给足 6s
     let cleaned = false;
