@@ -180,7 +180,7 @@ export function OnboardingWindow() {
       {(step !== "welcome" && step !== "done") && <StepDots step={step} />}
 
       {/* 步骤内容：key 驱动的入场动画，每次切步重新播放 */}
-      <div className="flex-1 overflow-y-auto relative" key={step}>
+      <div className="flex-1 scroll-stable relative" key={step}>
         <div className="animate-step-in h-full">
           {step === "welcome"   && <StepWelcome   onNext={() => gotoStep("choose")} />}
           {step === "choose"    && (
