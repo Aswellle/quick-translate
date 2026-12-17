@@ -453,14 +453,22 @@ fn open_settings_at(app: &AppHandle, tab: Option<&str>) {
     }
 }
 
-/// 打开手动翻译小窗（计划 Task 09）。独立窗口而非复用 popup：popup 的
-/// 被动交互模型（无焦点、失焦即关）与文本输入天然冲突。窗口随关闭
-/// 隐藏而非销毁，上次的输入与结果保留 —— 连续翻译几段内容时不用重打。
+/// 打开翻译工作区（复用 `manual` 窗口身份与 `#manual` 路由）。
+///
+/// 独立窗口而非复用 popup：popup 的被动交互模型（无焦点、失焦即关）
+/// 与文本输入天然冲突。窗口随关闭隐藏而非销毁，上次的输入/结果/任务
+/// 保留 —— 连续处理几段内容时不用重来。
+///
+/// 定位：贴住当前显示器工作区的右边缘（`workspace_geometry`），而不是
+/// 居中。居中会把工作区甩到屏幕中间，打断用户正在看的右侧内容。
 pub(crate) fn open_manual_translate_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("manual") {
         super::window_util::show_and_focus(&window);
         return;
     }
+
+    let (x, y, w, h) = workspace_placement(app);
+
     let builder = match crate::isolated_webview_dir() {
         Some(dir) => {
             WebviewWindowBuilder::new(app, "manual", WebviewUrl::App("index.html#manual".into()))
@@ -471,22 +479,65 @@ pub(crate) fn open_manual_translate_window(app: &AppHandle) {
         }
     };
     match builder
-        .title("QuickTranslate 手动翻译")
+        .title("QuickTranslate 翻译工作区")
         .additional_browser_args(crate::system::BROWSER_ARGS)
-        .inner_size(440.0, 480.0)
-        .min_inner_size(380.0, 360.0)
+        .inner_size(w, h)
+        .min_inner_size(
+            crate::system::workspace_geometry::MIN_WIDTH.min(w),
+            crate::system::workspace_geometry::MIN_HEIGHT.min(h),
+        )
+        .position(x, y)
         .resizable(true)
-        .center()
         .build()
     {
-        Ok(w) => {
-            let _ = w.show();
-            let _ = w.set_focus();
+        Ok(window) => {
+            let _ = window.show();
+            let _ = window.set_focus();
         }
         Err(e) => {
-            tracing::error!("打开手动翻译窗口失败: {}", e);
+            tracing::error!("打开翻译工作区失败: {}", e);
         }
     }
+}
+
+/// 计算工作区窗口的落点：主显示器工作区 → 贴右边缘。
+///
+/// 取不到显示器信息时退回保守的 1920×1080 工作区 —— 宁可位置略偏，
+/// 也不要因为一次查询失败就打不开工作区。
+fn workspace_placement(app: &AppHandle) -> (f64, f64, f64, f64) {
+    use crate::system::popup_geometry::Rect;
+    use crate::system::workspace_geometry;
+
+    let area = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| {
+            let scale = m.scale_factor();
+            let wa = m.work_area();
+            Rect::new(
+                wa.position.x as f64 / scale,
+                wa.position.y as f64 / scale,
+                wa.size.width as f64 / scale,
+                wa.size.height as f64 / scale,
+            )
+        })
+        .unwrap_or_else(|| Rect::new(0.0, 0.0, 1920.0, 1080.0));
+
+    let (x, y, w, h) = workspace_geometry::place_workspace(area);
+    tracing::info!(
+        event = "workspace_placed",
+        "[workspace] 工作区 ({:.0},{:.0}) {:.0}x{:.0}，面板 ({:.0},{:.0}) {:.0}x{:.0}",
+        area.x,
+        area.y,
+        area.width,
+        area.height,
+        x,
+        y,
+        w,
+        h
+    );
+    (x, y, w, h)
 }
 
 fn open_history_window(app: &AppHandle) {
