@@ -13,6 +13,8 @@
 //   - 任务之间串行：全局一把 `run_lock`，避免多个文稿同时打满 provider；
 //   - 交互式单段翻译（剪贴板/手动）不经过这把锁，因此不会被文稿饿死。
 
+pub mod engine;
 pub mod manager;
 
+pub use engine::EngineSegmentTranslator;
 pub use manager::{DocumentJobManager, JobEvent, JobHandle, SegmentOutcome, SegmentTranslator};
