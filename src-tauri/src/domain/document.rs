@@ -714,6 +714,21 @@ impl DocumentJob {
         self.bump_revision();
     }
 
+    /// 为重试失败段重新打开任务。
+    ///
+    /// 只有 Partial/Failed 能被重开 —— 它们的失败段会被重置为 Pending，
+    /// 任务必须同时回到可运行态，否则 `mark_running` 会以「终态不可复活」
+    /// 拒绝启动，重试变成空操作。Completed/Cancelled 不可重开。
+    pub fn reopen_for_retry(&mut self) -> bool {
+        match self.state {
+            JobState::Partial | JobState::Failed => {
+                self.state = JobState::Pending;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// 标记暂停。只在 Running 时生效。
     pub fn mark_paused(&mut self) -> bool {
         if self.state == JobState::Running {
@@ -1038,6 +1053,34 @@ mod tests {
         job.settle();
         assert_eq!(job.state, JobState::Failed);
         assert!(!job.state.allows_export());
+    }
+
+    #[test]
+    fn reopen_for_retry_only_from_partial_or_failed() {
+        let mut job = sample_job();
+        job.mark_running();
+        for i in 0..3 {
+            job.mark_segment_failed(i, "TIMEOUT".into());
+        }
+        job.settle();
+        assert_eq!(job.state, JobState::Failed);
+        assert!(job.reopen_for_retry());
+        assert_eq!(job.state, JobState::Pending);
+
+        // Completed 不可重开
+        let mut done = sample_job();
+        done.mark_running();
+        for i in 0..3 {
+            done.mark_segment_done(i, "x".into(), None);
+        }
+        done.settle();
+        assert!(!done.reopen_for_retry());
+
+        // Cancelled 不可重开
+        let mut cancelled = sample_job();
+        cancelled.mark_running();
+        cancelled.mark_cancelled();
+        assert!(!cancelled.reopen_for_retry());
     }
 
     #[test]

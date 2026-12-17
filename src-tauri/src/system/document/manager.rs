@@ -398,12 +398,12 @@ impl DocumentJobManager {
     pub async fn retry_failed(&self, handle: &Arc<JobHandle>) -> bool {
         {
             let mut rt = handle.runtime.lock().await;
-            if rt.job.state.is_terminal() && rt.job.state != JobState::Partial {
-                // 只有 Partial（部分失败）允许重试；Completed/Cancelled/Failed 不允许
-                // Failed 任务也允许重试（全部失败时用户可能想再试一次）
-                if rt.job.state != JobState::Failed {
-                    return false;
-                }
+            // 允许重试的状态：Partial（部分失败）、Failed（全部失败）、
+            // Cancelled（用户取消后改主意）。Completed 是唯一不允许的终态 ——
+            // 全部成功时没有失败段可重试。
+            match rt.job.state {
+                JobState::Completed | JobState::Running | JobState::Paused => return false,
+                _ => {}
             }
             let mut any = false;
             for seg in rt.job.segments.iter_mut() {
@@ -417,6 +417,9 @@ impl DocumentJobManager {
                 return false;
             }
             rt.paused.store(false, Ordering::SeqCst);
+            // 任务本身也要回到可运行态：Failed/Partial 都是终态，不重置的话
+            // `mark_running` 会拒绝启动，重试就变成空操作。
+            rt.job.reopen_for_retry();
             rt.job.bump_revision();
         }
         true
@@ -754,6 +757,32 @@ mod tests {
             !handle.grant_override().await,
             "无敏感内容的任务不该有放行凭证"
         );
+    }
+
+    #[tokio::test]
+    async fn retry_works_after_full_failure() {
+        let (sink, _events) = collect_sink();
+        let mgr = DocumentJobManager::new(sink);
+        let handle = mgr.register(job_with(2)).await;
+        mgr.run_job(handle.clone(), Arc::new(FakeTranslator::failing_from(0)))
+            .await;
+        assert_eq!(handle.snapshot().await.state, JobState::Failed);
+        assert!(mgr.retry_failed(&handle).await, "全部失败后必须允许重试");
+        mgr.run_job(handle.clone(), Arc::new(FakeTranslator::ok()))
+            .await;
+        assert_eq!(handle.snapshot().await.state, JobState::Completed);
+    }
+
+    #[tokio::test]
+    async fn retry_is_refused_while_running() {
+        let (sink, _events) = collect_sink();
+        let mgr = DocumentJobManager::new(sink);
+        let handle = mgr.register(job_with(2)).await;
+        {
+            let mut rt = handle.runtime.lock().await;
+            rt.job.mark_running();
+        }
+        assert!(!mgr.retry_failed(&handle).await, "运行中不得重试");
     }
 
     #[tokio::test]
