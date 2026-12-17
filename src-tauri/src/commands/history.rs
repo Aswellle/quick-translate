@@ -128,17 +128,31 @@ pub async fn export_history_to_file(
     file_name: String,
     contents: String,
 ) -> Result<Option<String>, AppError> {
-    use tauri_plugin_dialog::DialogExt;
-
-    if contents.len() > EXPORT_MAX_BYTES {
-        return Err(AppError::ConfigError("导出内容超出大小上限".to_string()));
-    }
     let lower = file_name.to_lowercase();
     if !lower.ends_with(".json") && !lower.ends_with(".md") && !lower.ends_with(".html") {
         return Err(AppError::ConfigError(format!(
             "不支持的导出文件名: {}",
             file_name
         )));
+    }
+    write_export_file(&app, &state, file_name, contents).await
+}
+
+/// 导出写文件的唯一实现（历史与文稿共用）。
+///
+/// 路径防线只有这一份：大小上限 → 纯文件名 → 目录内落点校验 → 同名
+/// 自动加时间戳 → 绝不覆盖。任何新的导出命令都必须走这里，否则防线
+/// 会在第二处悄悄漏掉。
+pub(crate) async fn write_export_file(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    file_name: String,
+    contents: String,
+) -> Result<Option<String>, AppError> {
+    use tauri_plugin_dialog::DialogExt;
+
+    if contents.len() > EXPORT_MAX_BYTES {
+        return Err(AppError::ConfigError("导出内容超出大小上限".to_string()));
     }
     ensure_plain_file_name(&file_name)?;
 
@@ -156,7 +170,7 @@ pub async fn export_history_to_file(
         let dialog = app
             .dialog()
             .file()
-            .add_filter("导出文件", &["json", "md", "html"])
+            .add_filter("导出文件", &["json", "md", "html", "txt"])
             .set_file_name(&file_name);
         let picked = tauri::async_runtime::spawn_blocking(move || dialog.blocking_save_file())
             .await
@@ -183,7 +197,7 @@ pub async fn export_history_to_file(
         .map_err(|e| AppError::ConfigError(format!("写入导出文件失败: {}", e)))?;
 
     let written = target.to_string_lossy().to_string();
-    tracing::info!(event = "history_exported", "[history] 已导出到 {}", written);
+    tracing::info!(event = "export_written", "[export] 已导出到 {}", written);
     Ok(Some(written))
 }
 

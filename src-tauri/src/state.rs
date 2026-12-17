@@ -54,6 +54,9 @@ pub struct AppState {
     pub glossary: Arc<crate::domain::glossary::GlossaryRepository>,
     /// 语言对 → DeepL glossary_id 的同步映射（术语指纹失效后重建）。
     pub glossary_sync: Arc<crate::system::glossary_sync::GlossarySyncStore>,
+    /// 文稿翻译任务管理器。与剪贴板 coordinator 是两套语义（latest-wins
+    /// vs 持续推进），因此各有独立注册表；两者共用同一个 TranslationEngine。
+    pub documents: Arc<crate::system::document::DocumentJobManager>,
 }
 
 impl AppState {

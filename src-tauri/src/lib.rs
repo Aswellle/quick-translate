@@ -286,6 +286,8 @@ pub fn run() {
             let hotkeys = Arc::new(system::hotkeys::HotkeyManager::new());
             let glossary = Arc::new(domain::glossary::GlossaryRepository::new(db.clone()));
             let glossary_sync = Arc::new(system::glossary_sync::GlossarySyncStore::new(db.clone()));
+            // 文稿任务管理器：事件直接桥到 Tauri 事件总线（job_id + revision）
+            let documents = commands::document::build_manager(app_handle.clone());
 
             let app_state = AppState {
                 translator,
@@ -301,6 +303,7 @@ pub fn run() {
                 hotkeys: hotkeys.clone(),
                 glossary,
                 glossary_sync,
+                documents,
             };
             app.manage(app_state);
 
@@ -417,6 +420,19 @@ pub fn run() {
             commands::glossary::export_glossary_csv,
             commands::system::get_runtime_status,
             commands::system::get_runtime_diagnostics,
+            commands::document::import_document_from_path,
+            commands::document::create_text_document_job,
+            commands::document::start_document_job,
+            commands::document::pause_document_job,
+            commands::document::resume_document_job,
+            commands::document::cancel_document_job,
+            commands::document::retry_document_job,
+            commands::document::get_document_job,
+            commands::document::list_document_jobs,
+            commands::document::discard_document_job,
+            commands::document::get_document_segments,
+            commands::document::render_document_export,
+            commands::document::export_document_to_file,
         ])
         .build(tauri::generate_context!())
         .expect("QuickTranslate 启动失败")

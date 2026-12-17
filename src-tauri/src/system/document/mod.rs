@@ -17,4 +17,6 @@ pub mod engine;
 pub mod manager;
 
 pub use engine::EngineSegmentTranslator;
-pub use manager::{DocumentJobManager, JobEvent, JobHandle, SegmentOutcome, SegmentTranslator};
+pub use manager::{
+    DocumentJobManager, JobEvent, JobHandle, SegmentOutcome, SegmentTranslator, SegmentView,
+};
