@@ -617,6 +617,20 @@ html, body, #root {
   border-color: var(--system-blue);
   box-shadow: 0 0 0 3px var(--focus-ring);
 }
+
+/* 统一键盘焦点环。
+ *
+ * 此前只有交通灯按钮自带 focus-visible 规则，其余控件（模式标签、语言
+ * 选择、任务操作、导出/重试按钮）落到浏览器默认的 outline: auto ——
+ * 实测在 1.5x DPI 下只有 0.67px 宽，深色主题里几乎看不见。键盘用户因此
+ * 无法判断焦点在哪，WCAG 2.4.7 的「可见焦点」形同虚设。
+ *
+ * 用 :focus-visible 而非 :focus：鼠标点击后不该让焦点环常驻。输入框自己
+ * 的 :focus 规则（边框 + 光晕）优先级更高，不受这条影响。 */
+:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
 .input-field::placeholder { color: var(--text-placeholder); }
 
 /* macOS-style select */
