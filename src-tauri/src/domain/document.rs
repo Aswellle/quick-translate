@@ -20,6 +20,12 @@ use crate::system::translation::request::MAX_TEXT_CHARS;
 /// 上下文前缀等留出余量，同时保证任何一段都不会撞上引擎截断。
 pub const SEGMENT_TARGET_CHARS: usize = 3500;
 
+/// 编译期硬约束：分段目标绝不能超过引擎单段上限。
+///
+/// 这是整个分段策略的安全边界 —— 靠运行期断言意味着一条错误常量能
+/// 悄悄上线；`const` 断言让编译直接失败。
+const _: () = assert!(SEGMENT_TARGET_CHARS <= MAX_TEXT_CHARS);
+
 /// 单个文稿允许的最大字符数（解析后合计）。超出直接拒绝导入，
 /// 避免一次导入把内存和任务队列撑爆。
 pub const MAX_DOCUMENT_CHARS: usize = 2_000_000;

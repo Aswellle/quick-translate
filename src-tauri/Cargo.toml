@@ -42,6 +42,13 @@ time = { version = "0.3", features = ["local-offset"] }
 thiserror = "2"
 async-trait = "0.1"
 
+# 文稿导入：DOCX 是 zip 包 + XML，PDF 文本层是纯解析。
+# 这两个 crate 已在依赖树中（tauri-plugin-updater 传递依赖 zip，
+# plist 传递依赖 quick-xml），显式声明并只开启需要的特性，
+# 不引入新的 crate 版本或体积。
+zip = { version = "4", default-features = false, features = ["deflate"] }
+quick-xml = "0.38"
+
 arboard = "3"
 
 aes-gcm = "0.10"
