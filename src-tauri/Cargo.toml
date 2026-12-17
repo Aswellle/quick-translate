@@ -49,6 +49,11 @@ async-trait = "0.1"
 zip = { version = "4", default-features = false, features = ["deflate"] }
 quick-xml = "0.38"
 
+# 文稿任务的取消信号。CancellationToken 能中止正在进行的网络请求，
+# 且迟到结果天然被丢弃 —— 这是「取消后不得写入结果」不变量的一半。
+# tokio-util 已在依赖树中（reqwest 的 io 特性），这里只额外开 rt 特性。
+tokio-util = { version = "0.7", features = ["rt"] }
+
 arboard = "3"
 
 aes-gcm = "0.10"

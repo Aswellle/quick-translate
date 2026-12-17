@@ -1,4 +1,5 @@
 pub mod clipboard;
+pub mod document;
 pub mod glossary_sync;
 pub mod hotkeys;
 pub mod persistence;

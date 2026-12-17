@@ -240,7 +240,10 @@ pub fn parse_plain_text(text: &str) -> Vec<Block> {
     for line in text.lines() {
         if line.trim().is_empty() {
             if !current.trim().is_empty() {
-                blocks.push(Block::new(BlockKind::Paragraph, current.trim_end().to_string()));
+                blocks.push(Block::new(
+                    BlockKind::Paragraph,
+                    current.trim_end().to_string(),
+                ));
             }
             current.clear();
         } else {
@@ -251,7 +254,10 @@ pub fn parse_plain_text(text: &str) -> Vec<Block> {
         }
     }
     if !current.trim().is_empty() {
-        blocks.push(Block::new(BlockKind::Paragraph, current.trim_end().to_string()));
+        blocks.push(Block::new(
+            BlockKind::Paragraph,
+            current.trim_end().to_string(),
+        ));
     }
     blocks
 }
@@ -290,7 +296,10 @@ pub fn parse_markdown(text: &str) -> Vec<Block> {
                 }
             }
             if closed {
-                blocks.push(Block::new(BlockKind::FrontMatter, fm.trim_end().to_string()));
+                blocks.push(Block::new(
+                    BlockKind::FrontMatter,
+                    fm.trim_end().to_string(),
+                ));
             } else {
                 // 没有闭合：当成普通段落，避免吞掉正文
                 flush_paragraph(&mut fm, &mut blocks);
@@ -304,7 +313,11 @@ pub fn parse_markdown(text: &str) -> Vec<Block> {
         // 代码围栏：整块原样保留到闭合围栏
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
             flush_paragraph(&mut paragraph, &mut blocks);
-            let fence: &str = if trimmed.starts_with("```") { "```" } else { "~~~" };
+            let fence: &str = if trimmed.starts_with("```") {
+                "```"
+            } else {
+                "~~~"
+            };
             let mut code = String::new();
             code.push_str(line);
             code.push('\n');
@@ -315,7 +328,10 @@ pub fn parse_markdown(text: &str) -> Vec<Block> {
                     break;
                 }
             }
-            blocks.push(Block::new(BlockKind::CodeFence, code.trim_end().to_string()));
+            blocks.push(Block::new(
+                BlockKind::CodeFence,
+                code.trim_end().to_string(),
+            ));
             continue;
         }
 
@@ -380,22 +396,23 @@ pub fn build_segments(blocks: &[Block]) -> Vec<SegmentSpec> {
     let mut buffer: Vec<&Block> = Vec::new();
     let mut buffer_chars = 0usize;
 
-    let flush = |buffer: &mut Vec<&Block>, buffer_chars: &mut usize, segments: &mut Vec<SegmentSpec>| {
-        if buffer.is_empty() {
-            return;
-        }
-        let joined = buffer
-            .iter()
-            .map(|b| b.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        segments.push(SegmentSpec {
-            kind: SegmentKind::Translate,
-            text: joined,
-        });
-        buffer.clear();
-        *buffer_chars = 0;
-    };
+    let flush =
+        |buffer: &mut Vec<&Block>, buffer_chars: &mut usize, segments: &mut Vec<SegmentSpec>| {
+            if buffer.is_empty() {
+                return;
+            }
+            let joined = buffer
+                .iter()
+                .map(|b| b.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            segments.push(SegmentSpec {
+                kind: SegmentKind::Translate,
+                text: joined,
+            });
+            buffer.clear();
+            *buffer_chars = 0;
+        };
 
     for block in blocks {
         if !block.translatable() {
@@ -588,11 +605,15 @@ impl DocumentJob {
         ((done * 100) / translatable) as u32
     }
 
-    /// 下一个待处理段的下标（Pending 或 Failed，用于续传/重试）。
+    /// 下一个待处理段的下标（**只含 Pending**）。
+    ///
+    /// 刻意不包含 Failed：失败段属于终态，同一次运行里重试它会形成
+    /// 无限循环（失败 → 立刻再选中 → 再失败）。失败段只能由用户显式
+    /// 触发 `retry_failed`（把 Failed 重置为 Pending）后再被处理。
     pub fn next_pending_index(&self) -> Option<usize> {
         self.segments
             .iter()
-            .position(|s| matches!(s.status, SegmentStatus::Pending | SegmentStatus::Failed))
+            .position(|s| s.status == SegmentStatus::Pending)
     }
 
     /// 是否还有待处理段。
@@ -602,8 +623,9 @@ impl DocumentJob {
 
     /// 标记开始运行。
     ///
-    /// 只允许从 Pending/Paused/Partial 进入 Running —— 已终态的任务不能
-    /// 复活（要重新翻译必须创建新任务）。
+    /// 允许从 Pending/Paused/Partial 进入 Running；已在 Running 时幂等
+    /// 成功（`resume()` 会先置 Running，运行循环再次调用不能因此拒跑）。
+    /// 已终态的任务不能复活 —— 要重新翻译必须创建新任务。
     pub fn mark_running(&mut self) -> bool {
         match self.state {
             JobState::Pending | JobState::Paused | JobState::Partial => {
@@ -611,6 +633,7 @@ impl DocumentJob {
                 self.bump_revision();
                 true
             }
+            JobState::Running => true,
             _ => false,
         }
     }
@@ -805,7 +828,10 @@ mod tests {
 
     #[test]
     fn empty_text_is_rejected() {
-        assert_eq!(segment_text("   \n\n ", "txt"), Err(SegmentError::EmptyDocument));
+        assert_eq!(
+            segment_text("   \n\n ", "txt"),
+            Err(SegmentError::EmptyDocument)
+        );
     }
 
     // ── Markdown 结构保护 ───────────────────────────────────────────────
@@ -827,8 +853,9 @@ mod tests {
     fn markdown_frontmatter_is_preserved() {
         let md = "---\ntitle: 测试\n---\n\n正文内容";
         let specs = specs_for(md, "md");
-        assert!(specs.iter().any(|s| s.kind == SegmentKind::Preserve
-            && s.text.contains("title: 测试")));
+        assert!(specs
+            .iter()
+            .any(|s| s.kind == SegmentKind::Preserve && s.text.contains("title: 测试")));
         assert!(specs
             .iter()
             .any(|s| s.kind == SegmentKind::Translate && s.text.contains("正文内容")));
@@ -845,8 +872,9 @@ mod tests {
     fn unclosed_frontmatter_is_treated_as_text() {
         let md = "---\n这不是 frontmatter\n正文";
         let specs = specs_for(md, "md");
-        assert!(specs.iter().any(|s| s.kind == SegmentKind::Translate
-            && s.text.contains("正文")));
+        assert!(specs
+            .iter()
+            .any(|s| s.kind == SegmentKind::Translate && s.text.contains("正文")));
     }
 
     #[test]
@@ -911,9 +939,18 @@ mod tests {
 
     fn sample_job() -> DocumentJob {
         let specs = vec![
-            SegmentSpec { kind: SegmentKind::Translate, text: "一".into() },
-            SegmentSpec { kind: SegmentKind::Translate, text: "二".into() },
-            SegmentSpec { kind: SegmentKind::Translate, text: "三".into() },
+            SegmentSpec {
+                kind: SegmentKind::Translate,
+                text: "一".into(),
+            },
+            SegmentSpec {
+                kind: SegmentKind::Translate,
+                text: "二".into(),
+            },
+            SegmentSpec {
+                kind: SegmentKind::Translate,
+                text: "三".into(),
+            },
         ];
         DocumentJob::new("job-1".into(), "a.txt".into(), "en".into(), None, specs)
     }
@@ -1035,15 +1072,28 @@ mod tests {
         // 恢复时只处理未完成段
         assert_eq!(job.next_pending_index(), Some(1));
         assert!(job.mark_running());
-        assert_eq!(job.segments[0].status, SegmentStatus::Done, "成功段不得重译");
+        assert_eq!(
+            job.segments[0].status,
+            SegmentStatus::Done,
+            "成功段不得重译"
+        );
     }
 
     #[test]
     fn next_pending_index_skips_done_and_preserved() {
         let specs = vec![
-            SegmentSpec { kind: SegmentKind::Preserve, text: "```code```".into() },
-            SegmentSpec { kind: SegmentKind::Translate, text: "一".into() },
-            SegmentSpec { kind: SegmentKind::Translate, text: "二".into() },
+            SegmentSpec {
+                kind: SegmentKind::Preserve,
+                text: "```code```".into(),
+            },
+            SegmentSpec {
+                kind: SegmentKind::Translate,
+                text: "一".into(),
+            },
+            SegmentSpec {
+                kind: SegmentKind::Translate,
+                text: "二".into(),
+            },
         ];
         let mut job = DocumentJob::new("j".into(), "a.md".into(), "en".into(), None, specs);
         // Preserve 段是终态，next 应指向第一个 Translate
@@ -1053,9 +1103,32 @@ mod tests {
         assert_eq!(job.next_pending_index(), Some(2));
     }
 
+    /// 失败段不得被 `next_pending_index` 选中。
+    ///
+    /// 这是「无限重试」缺陷的回归测试：曾把 Failed 也当作待处理，运行
+    /// 循环会在同一段上反复失败、永不结束。
+    #[test]
+    fn failed_segment_is_not_pending() {
+        let mut job = sample_job();
+        job.mark_running();
+        job.mark_segment_failed(0, "TIMEOUT".into());
+        assert_eq!(
+            job.next_pending_index(),
+            Some(1),
+            "失败段是终态，下一个待办必须是 1 而不是 0"
+        );
+        // 全部失败后没有待办 → 运行循环正常收束
+        job.mark_segment_failed(1, "TIMEOUT".into());
+        job.mark_segment_failed(2, "TIMEOUT".into());
+        assert_eq!(job.next_pending_index(), None);
+    }
+
     #[test]
     fn preserved_segment_starts_as_terminal_with_original_text() {
-        let specs = vec![SegmentSpec { kind: SegmentKind::Preserve, text: "代码".into() }];
+        let specs = vec![SegmentSpec {
+            kind: SegmentKind::Preserve,
+            text: "代码".into(),
+        }];
         let job = DocumentJob::new("j".into(), "a.md".into(), "en".into(), None, specs);
         assert_eq!(job.segments[0].status, SegmentStatus::Preserved);
         assert_eq!(job.segments[0].display_text(), Some("代码"));
