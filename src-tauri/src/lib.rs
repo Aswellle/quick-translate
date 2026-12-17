@@ -443,11 +443,16 @@ pub fn run() {
             // worker 销毁，最后一次翻译的历史/缓存会丢。2s 超时由
             // PersistenceWriter::shutdown 内部兜底。
             if let tauri::RunEvent::Exit = event {
-                let persistence = app_handle
-                    .state::<crate::state::AppState>()
-                    .persistence
-                    .clone();
-                tauri::async_runtime::block_on(persistence.shutdown());
+                let state = app_handle.state::<crate::state::AppState>();
+                let persistence = state.persistence.clone();
+                // 文稿任务先取消：它们可能在等一个网络请求，不取消的话
+                // 退出会被拖到请求超时（最长 8s 预算）。取消是同步的
+                // （CancellationToken），不需要等待任务结束 —— 迟到结果
+                // 本来就会被丢弃。
+                tauri::async_runtime::block_on(async {
+                    state.documents.cancel_all().await;
+                    persistence.shutdown().await;
+                });
             }
         });
 }

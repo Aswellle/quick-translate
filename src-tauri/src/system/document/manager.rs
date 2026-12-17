@@ -228,6 +228,18 @@ impl DocumentJobManager {
         handle
     }
 
+    /// 取消所有任务（应用退出时调用，避免退出被在途网络请求拖住）。
+    ///
+    /// **async 而非 blocking_read**：退出回调在主线程，若某个任务正持有
+    /// 锁并处于 await，`blocking_read` 会永久卡死主线程。这里用 async
+    /// 版本，由调用方 `block_on` —— 锁只被短暂持有，不会跨 await。
+    pub async fn cancel_all(&self) {
+        let handles: Vec<_> = self.jobs.read().await.values().cloned().collect();
+        for handle in handles {
+            handle.runtime.lock().await.cancel.cancel();
+        }
+    }
+
     /// 按 id 取句柄。
     pub async fn get(&self, job_id: &str) -> Option<Arc<JobHandle>> {
         self.jobs.read().await.get(job_id).cloned()
@@ -742,6 +754,20 @@ mod tests {
             !handle.grant_override().await,
             "无敏感内容的任务不该有放行凭证"
         );
+    }
+
+    #[tokio::test]
+    async fn cancel_all_stops_every_job() {
+        let (sink, _events) = collect_sink();
+        let mgr = DocumentJobManager::new(sink);
+        let a = mgr.register(job_with_id("job-a", 3)).await;
+        let b = mgr.register(job_with_id("job-b", 3)).await;
+        mgr.cancel_all().await;
+        // 取消后运行不得推进
+        mgr.run_job(a.clone(), Arc::new(FakeTranslator::ok())).await;
+        mgr.run_job(b.clone(), Arc::new(FakeTranslator::ok())).await;
+        assert_eq!(a.snapshot().await.done, 0);
+        assert_eq!(b.snapshot().await.done, 0);
     }
 
     #[tokio::test]
