@@ -139,6 +139,21 @@ export async function run() {
       "每个语言选择器都必须有关联 label（可访问名称）"
     );
 
+    // 7. 键盘焦点可见：焦点环必须达到 2px（浏览器默认在 1.5x DPI 下只有 0.67px）
+    const focus = await ws.evaluate(`(() => {
+      const t = document.querySelectorAll('[role="tab"]')[0];
+      t.focus();
+      t.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+      const cs = getComputedStyle(t);
+      return {
+        style: cs.outlineStyle,
+        width: parseFloat(cs.outlineWidth),
+        offset: parseFloat(cs.outlineOffset),
+      };
+    })()`);
+    assert(focus.style !== "none", "键盘焦点必须有可见轮廓");
+    assert(focus.width >= 2, `焦点环宽度应 ≥2px，实际 ${focus.width}px`);
+
     ws.close();
   } finally {
     await shutdown(app);
