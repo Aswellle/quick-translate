@@ -34,6 +34,14 @@ logs/
 # Claude Code
 CLAUDE.md
 
+# Local development docs (untracked by design)
+docs/
+
+# Local audit records and agent handoff docs — machine-local, never published
+AUDIT.md
+DOCUMENT_WORKSPACE_AUDIT.md
+quick-translate-agent-dev-docs/
+
 # Tauri signing keys (NEVER commit private key)
 ~/.tauri/
 *.key
