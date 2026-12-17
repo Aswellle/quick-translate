@@ -104,6 +104,11 @@ objc2-app-kit = { version = "0.3", features = [
 ] }
 core-graphics = "0.25"
 
+[dev-dependencies]
+# 文稿导入测试现场构造 DOCX（zip 包）作为合成样本 —— 不引入任何真实
+# 用户文档。ZipWriter 需要写特性，故与正式依赖分开声明。
+zip = { version = "4", default-features = false, features = ["deflate"] }
+
 [profile.release]
 lto = true
 strip = true
