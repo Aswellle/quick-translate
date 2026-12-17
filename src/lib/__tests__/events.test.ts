@@ -19,6 +19,7 @@ const RUST_EMITS = [
   "theme-changed", // commands/config.rs emit_theme_changed
   "reduce-transparency-changed", // commands/config.rs
   "settings-navigate", // tray/system 打开设置到指定页签
+  "document-progress", // commands/document.rs job_event_sink
 ] as const;
 
 /** 前端实际监听的完整清单（含未收进 EVENTS 常量的散落字面量）。
@@ -34,6 +35,7 @@ const FRONTEND_LISTENS = [
   "theme-changed", // hooks/useTheme.ts
   "reduce-transparency-changed", // hooks/useTheme.ts
   "settings-navigate", // windows/settings/SettingsWindow.tsx
+  EVENTS.DOCUMENT_PROGRESS, // windows/manual/ManualTranslateWindow.tsx
 ] as const;
 
 describe("事件名契约（Rust emit ↔ 前端 listen）", () => {

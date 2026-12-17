@@ -420,6 +420,7 @@ pub fn run() {
             commands::glossary::export_glossary_csv,
             commands::system::get_runtime_status,
             commands::system::get_runtime_diagnostics,
+            commands::document::pick_document_file,
             commands::document::import_document_from_path,
             commands::document::create_text_document_job,
             commands::document::start_document_job,

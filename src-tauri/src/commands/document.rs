@@ -37,6 +37,30 @@ pub struct ImportedDocumentInfo {
 /// 文稿事件名。前端据此监听。
 pub const EVENT_DOCUMENT_PROGRESS: &str = "document-progress";
 
+/// 弹原生文件选择器，返回用户选中的文件路径（None = 取消）。
+///
+/// 前端没有 dialog 插件（它只注册给 Rust 侧用），因此文件选择必须由
+/// 后端发起 —— 这也正是「renderer 不得任意读路径」的落点：路径由系统
+/// 对话框产生，渲染进程只能拿到结果字符串。
+#[tauri::command]
+pub async fn pick_document_file(app: AppHandle) -> Result<Option<String>, AppError> {
+    use tauri_plugin_dialog::DialogExt;
+    let dialog = app
+        .dialog()
+        .file()
+        .add_filter("文档", &["txt", "md", "markdown", "docx", "pdf"]);
+    let picked = tauri::async_runtime::spawn_blocking(move || dialog.blocking_pick_file())
+        .await
+        .map_err(|e| AppError::ConfigError(format!("文件选择器任务失败: {}", e)))?;
+    match picked {
+        Some(path) => path
+            .into_path()
+            .map(|p| Some(p.to_string_lossy().to_string()))
+            .map_err(|e| AppError::ConfigError(format!("无法解析所选文件: {}", e))),
+        None => Ok(None),
+    }
+}
+
 /// 从绝对路径导入文档并创建任务。
 ///
 /// 路径由系统原生对话框或拖放事件提供；这里只信任「它指向一个常规文件」，

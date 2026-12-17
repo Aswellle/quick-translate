@@ -1,8 +1,9 @@
 // src/windows/manual/__tests__/ManualTranslateWindow.test.tsx
-// 手动翻译窗口的行为契约（计划 Task 09）：
-// - 与剪贴板路径共用同一翻译核心（经 translate_text 命令）
-// - 超长文本明确提示，不无反馈截断（前端拦截 + 后端 truncated 兜底）
+// 翻译工作区（`#manual`）的行为契约：
+// - 文本模式与剪贴板路径共用同一翻译核心（经 translate_text 命令）
+// - 超长文本不再禁用按钮，而是改走文稿分段任务（不静默截断）
 // - 空文本不发起请求
+// - 文稿进度事件按 job_id + revision 过滤过时事件
 
 // @vitest-environment jsdom
 import { describe, expect, it, vi, beforeEach } from "vitest";
@@ -17,21 +18,40 @@ vi.mock("@/lib/commands", async (importOriginal) => {
   return {
     ...actual,
     translateText: vi.fn(),
+    pickDocumentFile: vi.fn(),
+    importDocumentFromPath: vi.fn(),
+    createTextDocumentJob: vi.fn(),
+    startDocumentJob: vi.fn(),
+    pauseDocumentJob: vi.fn(),
+    resumeDocumentJob: vi.fn(),
+    cancelDocumentJob: vi.fn(),
+    retryDocumentJob: vi.fn(),
+    getDocumentJob: vi.fn(),
+    getDocumentSegments: vi.fn(async () => []),
+    listDocumentJobs: vi.fn(async () => []),
+    discardDocumentJob: vi.fn(),
+    exportDocumentToFile: vi.fn(),
   };
 });
 
-// 事件层 mock：捕获 config-changed 监听器，测试直接驱动它
-const listeners = new Map<string, (e: unknown) => void>();
+// 事件层 mock：捕获监听器，测试直接驱动它。
+// 用 vi.hoisted：vi.mock 的工厂会被提升到文件顶部执行，直接引用顶层 const
+// 会落进暂时性死区（TDZ）导致工厂抛错，Vitest 随即退回真实 listen —— 在
+// jsdom 里真实 listen 没有 __TAURI_INTERNALS__ 会抛错，监听器永不注册。
+const { listeners } = vi.hoisted(() => ({
+  listeners: new Map<string, (e: unknown) => void>(),
+}));
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn(async (event: string, cb: (e: unknown) => void) => {
+  listen: async (event: string, cb: (e: unknown) => void) => {
     listeners.set(event, cb);
     return () => {};
-  }),
+  },
 }));
 
-import { translateText } from "@/lib/commands";
+import { translateText, createTextDocumentJob } from "@/lib/commands";
 
 const mockedTranslate = vi.mocked(translateText);
+const mockedCreateJob = vi.mocked(createTextDocumentJob);
 
 function setInput(container: HTMLElement, value: string) {
   const textarea = container.querySelector("textarea")!;
@@ -45,8 +65,7 @@ function setInput(container: HTMLElement, value: string) {
   });
 }
 
-/** 按出现顺序选下拉框（0 = 源语言，1 = 目标语言）。
- *  jsdom 下用 id 选择器在本环境不可靠，tag + 序号更稳。 */
+/** 按出现顺序选下拉框（0 = 源语言，1 = 目标语言）。 */
 function setSelect(container: HTMLElement, index: number, value: string) {
   const selects = container.querySelectorAll("select");
   const select = selects[index] as HTMLSelectElement | undefined;
@@ -57,12 +76,14 @@ function setSelect(container: HTMLElement, index: number, value: string) {
   });
 }
 
+/** 底部主操作按钮：精确匹配「翻译」/「翻译中…」/「分段翻译」/「处理中…」。
+ *  不能只用 /翻译$/ —— 顶部两个模式标签「文本翻译」「文稿翻译」也以此结尾。 */
 function submitButton(container: HTMLElement): HTMLButtonElement {
-  const btn = Array.from(container.querySelectorAll("button")).find((b) =>
-    /翻译$|翻译中/.test(b.textContent ?? "")
+  const btn = Array.from(container.querySelectorAll("footer button")).find((b) =>
+    /^(翻译|翻译中…|分段翻译|处理中…)$/.test((b.textContent ?? "").trim())
   );
-  expect(btn, "翻译按钮必须存在").toBeTruthy();
-  return btn!;
+  expect(btn, "底部翻译按钮必须存在").toBeTruthy();
+  return btn as HTMLButtonElement;
 }
 
 describe("ManualTranslateWindow", () => {
@@ -90,8 +111,6 @@ describe("ManualTranslateWindow", () => {
     return (selects[1] as HTMLSelectElement).value;
   }
 
-  /** 配置晚于组件挂载到达（App.tsx 异步 getConfig 的真实时序）：
-   *  目标语言必须跟随 store，而不是被挂载瞬间的兜底值钉死。 */
   it("配置晚于挂载到达时，目标语言跟随配置更新", () => {
     render();
     expect(targetSelectValue(container)).toBe("zh");
@@ -103,7 +122,6 @@ describe("ManualTranslateWindow", () => {
     expect(targetSelectValue(container)).toBe("ja");
   });
 
-  /** 用户主动选择后跟随即停：store 后续刷新不得覆盖用户的选择。 */
   it("用户选择目标语言后，配置刷新不覆盖该选择", () => {
     render();
     setSelect(container, 1, "ja");
@@ -163,9 +181,8 @@ describe("ManualTranslateWindow", () => {
     expect(mockedTranslate).not.toHaveBeenCalled();
   });
 
-  /** config-changed 契约回归：manual 窗口 hide 而非销毁、store 只在挂载时
-   *  加载一次 —— 托盘切目标语言等带外写入若不被合并，「跟随配置」跟随的
-   *  是窗口首次加载时的旧值，翻译静默译向旧目标。 */
+  /** config-changed 契约回归：窗口 hide 而非销毁、store 只在挂载时加载
+   *  一次 —— 带外写入若不被合并，翻译会静默译向旧目标。 */
   it("config-changed 带外写入合并进 store，翻译目标随新值", async () => {
     mockedTranslate.mockResolvedValue({
       source_text: "hello",
@@ -177,10 +194,12 @@ describe("ManualTranslateWindow", () => {
       truncated: false,
     });
     render();
-    await act(async () => {}); // flush listen() 注册
-    // 真实时序：App.tsx 挂载即加载配置，事件到达时 store 已有基线
+    await act(async () => {});
     act(() => {
-      useConfigStore.setState({ config: { target_lang: "zh" } as AppConfig, isLoaded: true });
+      useConfigStore.setState({
+        config: { target_lang: "zh" } as AppConfig,
+        isLoaded: true,
+      });
     });
 
     const cfg = { target_lang: "ja" } as AppConfig;
@@ -198,16 +217,29 @@ describe("ManualTranslateWindow", () => {
     expect(mockedTranslate).toHaveBeenCalledWith("hello", "ja", undefined, undefined);
   });
 
-  it("超长文本禁用按钮并明确提示，不静默截断", async () => {
+  /** 长文本不再被截断或禁用：改走文稿分段任务。 */
+  it("超长文本改走文稿分段任务，不静默截断", async () => {
+    mockedCreateJob.mockResolvedValue({
+      job_id: "job-1",
+      file_name: "文本",
+      format: "text",
+      page_count: null,
+      total_segments: 3,
+      translatable_segments: 3,
+      total_chars: MANUAL_MAX_CHARS + 10,
+      lossy: false,
+    });
     render();
-    setInput(container, "a".repeat(MANUAL_MAX_CHARS + 1));
+    setInput(container, "a".repeat(MANUAL_MAX_CHARS + 10));
+
     const btn = submitButton(container);
-    expect(btn.disabled).toBe(true);
-    expect(container.textContent).toContain("超出上限");
+    expect(btn.textContent).toContain("分段翻译");
     await act(async () => {
       btn.click();
     });
+
     expect(mockedTranslate).not.toHaveBeenCalled();
+    expect(mockedCreateJob).toHaveBeenCalledTimes(1);
   });
 
   it("后端 truncated 标记转为可见提示", async () => {
@@ -255,5 +287,73 @@ describe("ManualTranslateWindow", () => {
       submitButton(container).click();
     });
     expect(container.textContent).toContain("本地缓存");
+  });
+
+  it("敏感内容拦截弹确认框，确认后带 force 重试", async () => {
+    mockedTranslate
+      .mockRejectedValueOnce({ code: "SENSITIVE_CONTENT_BLOCKED", message: "blocked" })
+      .mockResolvedValueOnce({
+        source_text: "token",
+        translated_text: "令牌",
+        detected_source_lang: "en",
+        target_lang: "zh",
+        provider: "deepl",
+        duration_ms: 5,
+        truncated: false,
+      });
+    render();
+    setInput(container, "token");
+    await act(async () => {
+      submitButton(container).click();
+    });
+    expect(container.textContent).toContain("疑似敏感内容");
+
+    const confirm = Array.from(container.querySelectorAll("button")).find((b) =>
+      /仍要翻译/.test(b.textContent ?? "")
+    );
+    expect(confirm, "确认按钮必须存在").toBeTruthy();
+    await act(async () => {
+      confirm!.click();
+    });
+    expect(mockedTranslate).toHaveBeenLastCalledWith("token", "zh", undefined, true);
+  });
+
+  it("过时的文稿进度事件被丢弃", async () => {
+    render();
+    await act(async () => {});
+
+    // 切到文稿模式看空状态
+    const docTab = Array.from(container.querySelectorAll('[role="tab"]')).find((b) =>
+      /文稿翻译/.test(b.textContent ?? "")
+    );
+    expect(docTab, "文稿模式标签必须存在").toBeTruthy();
+    act(() => {
+      (docTab as HTMLButtonElement).click();
+    });
+
+    const docHandler = listeners.get("document-progress");
+    expect(docHandler, "document-progress 监听器必须已注册").toBeTruthy();
+    // 没有当前任务时，任何事件都不应改变界面
+    act(() => {
+      docHandler!({
+        payload: {
+          job_id: "ghost",
+          revision: 5,
+          state: "running",
+          total: 2,
+          translatable: 2,
+          done: 1,
+          failed: 0,
+          progress: 50,
+          file_name: "x.txt",
+          target_lang: "zh",
+        },
+        event: "document-progress",
+        id: 0,
+        channel: null,
+      });
+    });
+    // 未建立任务 → 仍显示文稿空状态
+    expect(container.textContent).toContain("从本机导入文档开始翻译");
   });
 });
