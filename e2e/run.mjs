@@ -8,6 +8,7 @@ import { run as manualTranslate } from "./scenarios/manual-translate.mjs";
 import { run as glossaryCrud } from "./scenarios/glossary-crud.mjs";
 import { run as settingsApply } from "./scenarios/settings-apply.mjs";
 import { run as clipboardTranslate } from "./scenarios/clipboard-translate.mjs";
+import { run as documentWorkspace } from "./scenarios/document-workspace.mjs";
 
 const ALL = {
   smoke,
@@ -15,6 +16,7 @@ const ALL = {
   "glossary-crud": glossaryCrud,
   "settings-apply": settingsApply,
   "clipboard-translate": clipboardTranslate,
+  "document-workspace": documentWorkspace,
 };
 
 const requested = process.argv.slice(2);
