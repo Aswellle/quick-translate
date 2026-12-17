@@ -406,6 +406,7 @@ pub fn run() {
             commands::system::open_onboarding_window,
             commands::system::open_url,
             commands::system::open_settings_window,
+            commands::system::open_manual_window,
             commands::system::set_clipboard_monitor_enabled,
             commands::system::get_popup_geometry,
             commands::system::get_hotkey_status,

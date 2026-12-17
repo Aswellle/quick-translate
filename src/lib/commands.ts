@@ -656,3 +656,10 @@ export async function exportDocumentToFile(
 ): Promise<string | null> {
   return invoke("export_document_to_file", { jobId, fileName });
 }
+
+// ---- 窗口入口 ----
+
+/** 打开翻译工作区（贴右边缘的 manual 窗口）。 */
+export async function openManualWindow(): Promise<void> {
+  return invoke("open_manual_window");
+}

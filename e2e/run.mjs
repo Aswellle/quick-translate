@@ -9,6 +9,8 @@ import { run as glossaryCrud } from "./scenarios/glossary-crud.mjs";
 import { run as settingsApply } from "./scenarios/settings-apply.mjs";
 import { run as clipboardTranslate } from "./scenarios/clipboard-translate.mjs";
 import { run as documentWorkspace } from "./scenarios/document-workspace.mjs";
+import { run as workspaceDock } from "./scenarios/workspace-dock.mjs";
+import { run as onboardingWizard } from "./scenarios/onboarding-wizard.mjs";
 
 const ALL = {
   smoke,
@@ -17,6 +19,8 @@ const ALL = {
   "settings-apply": settingsApply,
   "clipboard-translate": clipboardTranslate,
   "document-workspace": documentWorkspace,
+  "workspace-dock": workspaceDock,
+  "onboarding-wizard": onboardingWizard,
 };
 
 const requested = process.argv.slice(2);
