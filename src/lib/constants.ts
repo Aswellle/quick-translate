@@ -6,6 +6,8 @@ export const EVENTS = {
   TRANSLATION_ERROR: "translation-error",
   /** 落盘 worker 成功写入一条历史记录后广播；历史窗口与设置仪表盘据此刷新 */
   HISTORY_CHANGED: "history-changed",
+  /** 文稿任务进度/终态；payload 携带 job_id 与 revision，前端丢弃过时事件 */
+  DOCUMENT_PROGRESS: "document-progress",
 } as const;
 
 export const SUPPORTED_LANGUAGES = [
