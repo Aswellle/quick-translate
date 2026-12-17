@@ -67,7 +67,6 @@ pub async fn pick_document_file(app: AppHandle) -> Result<Option<String>, AppErr
 /// 其余（扩展名、大小、内容）全部由后端重新校验。
 #[tauri::command]
 pub async fn import_document_from_path(
-    app: AppHandle,
     state: State<'_, AppState>,
     path: String,
     target_lang: Option<String>,
@@ -143,7 +142,6 @@ pub async fn import_document_from_path(
         total_chars,
         lossy: imported.format.is_lossy(),
     };
-    let _ = app;
     Ok(info)
 }
 
@@ -197,7 +195,6 @@ pub async fn create_text_document_job(
 /// 启动（或继续）一个任务。
 #[tauri::command]
 pub async fn start_document_job(
-    app: AppHandle,
     state: State<'_, AppState>,
     job_id: String,
 ) -> Result<(), AppError> {
@@ -219,13 +216,11 @@ pub async fn start_document_job(
         state: state.inner().clone(),
     });
     let manager = state.documents.clone();
-    let sink_app = app.clone();
 
     // 后台跑：命令立即返回，进度走事件。失败只记日志 —— 任务的失败
     // 状态会通过事件到达前端。
     tauri::async_runtime::spawn(async move {
         manager.run_job(handle, translator).await;
-        let _ = sink_app;
     });
     Ok(())
 }
@@ -235,7 +230,6 @@ pub async fn start_document_job(
 /// 凭证存在后端、绑定任务、5 分钟时效 —— 前端无法用布尔值伪造放行。
 #[tauri::command]
 pub async fn allow_document_sensitive(
-    app: AppHandle,
     state: State<'_, AppState>,
     job_id: String,
 ) -> Result<bool, AppError> {
@@ -254,7 +248,6 @@ pub async fn allow_document_sensitive(
     tauri::async_runtime::spawn(async move {
         manager.run_job(handle, translator).await;
     });
-    let _ = app;
     Ok(true)
 }
 
@@ -275,7 +268,6 @@ pub async fn pause_document_job(
 /// 继续任务。
 #[tauri::command]
 pub async fn resume_document_job(
-    app: AppHandle,
     state: State<'_, AppState>,
     job_id: String,
 ) -> Result<(), AppError> {
@@ -293,7 +285,6 @@ pub async fn resume_document_job(
     tauri::async_runtime::spawn(async move {
         manager.run_job(handle, translator).await;
     });
-    let _ = app;
     Ok(())
 }
 
@@ -315,7 +306,6 @@ pub async fn cancel_document_job(
 /// 重试失败段（只重置 Failed，成功段不重译）。
 #[tauri::command]
 pub async fn retry_document_job(
-    app: AppHandle,
     state: State<'_, AppState>,
     job_id: String,
 ) -> Result<bool, AppError> {
@@ -334,7 +324,6 @@ pub async fn retry_document_job(
     tauri::async_runtime::spawn(async move {
         manager.run_job(handle, translator).await;
     });
-    let _ = app;
     Ok(true)
 }
 
