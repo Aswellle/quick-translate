@@ -42,10 +42,13 @@ node e2e/run.mjs smoke        # 指定场景
 | `glossary-crud` | 术语表新增/列表/删除确认守卫/确认删除，真实 SQLite |
 | `settings-apply` | 开关即时持久化、就近状态提示、开关可访问名称定位 |
 | `clipboard-translate` | 剪贴板监控 → 浮窗 → 落历史（核心主链路） |
+| `document-workspace` | 长文本分段任务、真实译文、文稿不入历史、任务清除 |
+| `workspace-dock` | 工作区贴右边缘、尺寸区间、模式切换、滚动条稳定、控件可达 |
+| `onboarding-wizard` | 向导首屏与切步无滚动条抖动、撒花 canvas 可绘制且自行清理 |
 
 ## 已知边界
 
-- `manual-translate` 与 `clipboard-translate` 依赖 Google 免费源可达；
-  网络不可用时这两条会失败（环境问题，报告中单独标注）
+- `manual-translate`、`clipboard-translate` 与 `document-workspace` 依赖
+  Google 免费源可达；网络不可用时这几条会失败（环境问题，报告中单独标注）
 - 快捷键的 OS 级注册冲突提示、托盘菜单点击、更新器不在 e2e 范围
   （需要真实的系统级交互或签名凭证）

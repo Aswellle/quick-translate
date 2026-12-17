@@ -544,3 +544,122 @@ export async function completeOnboarding(): Promise<void> {
 export async function openOnboardingWindow(): Promise<void> {
   return invoke("open_onboarding_window");
 }
+
+// ---- 文稿翻译 ----
+
+/** 导入结果：前端据此展示文件卡片与分段数。 */
+export interface ImportedDocumentInfo {
+  job_id: string;
+  file_name: string;
+  format: string;
+  page_count: number | null;
+  total_segments: number;
+  translatable_segments: number;
+  total_chars: number;
+  /** DOCX/PDF 是有损导入，不保留原版式 */
+  lossy: boolean;
+}
+
+/** 任务进度快照。`revision` 单调递增，用于丢弃过时事件。 */
+export interface DocumentJobSnapshot {
+  job_id: string;
+  revision: number;
+  state: "pending" | "running" | "paused" | "completed" | "partial" | "cancelled" | "failed";
+  total: number;
+  translatable: number;
+  done: number;
+  failed: number;
+  progress: number;
+  file_name: string;
+  target_lang: string;
+}
+
+export interface DocumentSegmentView {
+  index: number;
+  status: "pending" | "running" | "done" | "failed" | "preserved";
+  source_text: string;
+  translated_text: string | null;
+  error_code: string | null;
+}
+
+/** 弹原生文件选择器（前端没有 dialog 插件，必须由后端发起）。 */
+export async function pickDocumentFile(): Promise<string | null> {
+  return invoke("pick_document_file");
+}
+
+/** 从系统对话框/拖放得到的绝对路径导入文档并建任务。 */
+export async function importDocumentFromPath(
+  path: string,
+  targetLang?: string,
+  sourceLang?: string
+): Promise<ImportedDocumentInfo> {
+  return invoke("import_document_from_path", { path, targetLang, sourceLang });
+}
+
+/** 用纯文本建任务（长文本路径，不受单次 5000 字符限制）。 */
+export async function createTextDocumentJob(
+  text: string,
+  targetLang?: string,
+  sourceLang?: string
+): Promise<ImportedDocumentInfo> {
+  return invoke("create_text_document_job", { text, targetLang, sourceLang });
+}
+
+export async function startDocumentJob(jobId: string): Promise<void> {
+  return invoke("start_document_job", { jobId });
+}
+
+/** 用户显式放行文稿中的敏感内容（后端一次性凭证，5 分钟时效）。 */
+export async function allowDocumentSensitive(jobId: string): Promise<boolean> {
+  return invoke("allow_document_sensitive", { jobId });
+}
+
+export async function pauseDocumentJob(jobId: string): Promise<boolean> {
+  return invoke("pause_document_job", { jobId });
+}
+
+export async function resumeDocumentJob(jobId: string): Promise<void> {
+  return invoke("resume_document_job", { jobId });
+}
+
+export async function cancelDocumentJob(jobId: string): Promise<void> {
+  return invoke("cancel_document_job", { jobId });
+}
+
+export async function retryDocumentJob(jobId: string): Promise<boolean> {
+  return invoke("retry_document_job", { jobId });
+}
+
+export async function getDocumentJob(jobId: string): Promise<DocumentJobSnapshot> {
+  return invoke("get_document_job", { jobId });
+}
+
+export async function listDocumentJobs(): Promise<DocumentJobSnapshot[]> {
+  return invoke("list_document_jobs");
+}
+
+export async function discardDocumentJob(jobId: string): Promise<boolean> {
+  return invoke("discard_document_job", { jobId });
+}
+
+export async function getDocumentSegments(jobId: string): Promise<DocumentSegmentView[]> {
+  return invoke("get_document_segments", { jobId });
+}
+
+export async function renderDocumentExport(jobId: string): Promise<string> {
+  return invoke("render_document_export", { jobId });
+}
+
+export async function exportDocumentToFile(
+  jobId: string,
+  fileName: string
+): Promise<string | null> {
+  return invoke("export_document_to_file", { jobId, fileName });
+}
+
+// ---- 窗口入口 ----
+
+/** 打开翻译工作区（贴右边缘的 manual 窗口）。 */
+export async function openManualWindow(): Promise<void> {
+  return invoke("open_manual_window");
+}

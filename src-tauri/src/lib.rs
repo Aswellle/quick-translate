@@ -286,6 +286,8 @@ pub fn run() {
             let hotkeys = Arc::new(system::hotkeys::HotkeyManager::new());
             let glossary = Arc::new(domain::glossary::GlossaryRepository::new(db.clone()));
             let glossary_sync = Arc::new(system::glossary_sync::GlossarySyncStore::new(db.clone()));
+            // 文稿任务管理器：事件直接桥到 Tauri 事件总线（job_id + revision）
+            let documents = commands::document::build_manager(app_handle.clone());
 
             let app_state = AppState {
                 translator,
@@ -301,6 +303,7 @@ pub fn run() {
                 hotkeys: hotkeys.clone(),
                 glossary,
                 glossary_sync,
+                documents,
             };
             app.manage(app_state);
 
@@ -403,6 +406,7 @@ pub fn run() {
             commands::system::open_onboarding_window,
             commands::system::open_url,
             commands::system::open_settings_window,
+            commands::system::open_manual_window,
             commands::system::set_clipboard_monitor_enabled,
             commands::system::get_popup_geometry,
             commands::system::get_hotkey_status,
@@ -417,6 +421,21 @@ pub fn run() {
             commands::glossary::export_glossary_csv,
             commands::system::get_runtime_status,
             commands::system::get_runtime_diagnostics,
+            commands::document::pick_document_file,
+            commands::document::import_document_from_path,
+            commands::document::create_text_document_job,
+            commands::document::start_document_job,
+            commands::document::allow_document_sensitive,
+            commands::document::pause_document_job,
+            commands::document::resume_document_job,
+            commands::document::cancel_document_job,
+            commands::document::retry_document_job,
+            commands::document::get_document_job,
+            commands::document::list_document_jobs,
+            commands::document::discard_document_job,
+            commands::document::get_document_segments,
+            commands::document::render_document_export,
+            commands::document::export_document_to_file,
         ])
         .build(tauri::generate_context!())
         .expect("QuickTranslate 启动失败")
@@ -425,11 +444,16 @@ pub fn run() {
             // worker 销毁，最后一次翻译的历史/缓存会丢。2s 超时由
             // PersistenceWriter::shutdown 内部兜底。
             if let tauri::RunEvent::Exit = event {
-                let persistence = app_handle
-                    .state::<crate::state::AppState>()
-                    .persistence
-                    .clone();
-                tauri::async_runtime::block_on(persistence.shutdown());
+                let state = app_handle.state::<crate::state::AppState>();
+                let persistence = state.persistence.clone();
+                // 文稿任务先取消：它们可能在等一个网络请求，不取消的话
+                // 退出会被拖到请求超时（最长 8s 预算）。取消是同步的
+                // （CancellationToken），不需要等待任务结束 —— 迟到结果
+                // 本来就会被丢弃。
+                tauri::async_runtime::block_on(async {
+                    state.documents.cancel_all().await;
+                    persistence.shutdown().await;
+                });
             }
         });
 }

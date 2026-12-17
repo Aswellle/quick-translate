@@ -714,6 +714,16 @@ pub async fn open_settings_window(app: AppHandle, tab: Option<String>) -> Result
     Ok(())
 }
 
+/// 打开翻译工作区（贴右边缘的 `manual` 窗口）。
+///
+/// 存在的理由与 open_settings_window 相同：让前端与 e2e 有一条**命令级**
+/// 入口，而不是只能靠托盘菜单点击 —— 托盘点击在 e2e 里不可达。
+#[tauri::command]
+pub async fn open_manual_window(app: AppHandle) -> Result<(), AppError> {
+    crate::system::tray::open_manual_translate_window(&app);
+    Ok(())
+}
+
 /// 打开居中的引导向导窗口（独立窗口，不复用 popup webview）
 #[tauri::command]
 pub async fn open_onboarding_window(app: AppHandle) -> Result<(), AppError> {

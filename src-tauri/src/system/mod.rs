@@ -1,4 +1,5 @@
 pub mod clipboard;
+pub mod document;
 pub mod glossary_sync;
 pub mod hotkeys;
 pub mod persistence;
@@ -9,6 +10,7 @@ pub mod translation_flow;
 pub mod tray;
 pub mod updater;
 pub mod window_util;
+pub mod workspace_geometry;
 
 /// WebView2 附加浏览器参数（所有窗口统一使用）。
 ///
