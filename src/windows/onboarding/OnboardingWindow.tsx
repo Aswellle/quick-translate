@@ -27,14 +27,6 @@ interface WizardState {
 /** 撒花用色：取自应用系统色板，与 UI 语言一致 */
 const CONFETTI_COLORS = ["#007AFF", "#5856D6", "#34C759", "#FFCC00", "#FF2D55", "#5AC8FA"];
 
-/** 完成庆祝：中央主爆发 + 左右礼炮 + 顶部缓落，总时长约 1.2s。
- *
- *  两处刻意的确定性（此前偶发「配好了却没有任何撒花」）：
- *  - 静态导入：撒花此前走动态 import 分包，包加载一旦失败整段庆祝静默
- *    消失；它只有 4KB(gzip)，直接并入主包换取必定可用。
- *  - 不按 prefers-reduced-motion 静默跳过：这是用户亲手配好密钥那一刻
- *    的一次性奖励动效，跳过会被当成「功能没生效」。1.2 秒、单次、由
- *    用户操作直接触发，不构成持续性动效负担。 */
 /** 撒花实例：**关闭 worker**。
  *
  *  canvas-confetti 的默认实例把 canvas transferControl 到 Web Worker 渲染。
@@ -44,32 +36,127 @@ const CONFETTI_COLORS = ["#007AFF", "#5856D6", "#34C759", "#FFCC00", "#FF2D55", 
  *
  *  实测证据（e2e 隔离实例）：完成页确实存在 480×600 的 canvas，但对它调用
  *  `getContext('2d')` 抛 `InvalidStateError`（已被转移），页面同时记录到
- *  CSP 违规 `worker-src | blob`。这就是「配好了却看不到撒花」的根因。
- *
- *  改为主线程绘制：单次约 235 个粒子、1.2 秒，代价可忽略。 */
+ *  CSP 违规 `worker-src | blob`。这就是「配好了却看不到撒花」的根因。 */
 const fireConfetti = confetti.create(undefined, {
   useWorker: false,
   resize: true,
   disableForReducedMotion: false,
 });
 
-function celebrate() {
+/** 一次庆祝的时长上限：清理定时器据此兜底，避免窗口隐藏后仍占着画布。 */
+const CELEBRATION_MS = 4200;
+
+/** 完成庆祝：四段式编排，总时长约 3.4s。
+ *
+ *  节奏设计（「有余韵」而不是「炸一下就没了」）：
+ *    0ms    中央主爆发 —— 视线焦点在标题上，从那里炸开
+ *    260ms  左右礼炮交叉 —— 拉开横向张力，制造「包围感」
+ *    700ms  两侧缓落彩带 —— 从顶部持续飘下，把庆祝拉长
+ *    1400ms 稀疏收尾 —— 最后几片，避免戛然而止
+ *
+ *  物理参数刻意偏「慢」：gravity 0.75–0.9、decay 0.92–0.94、ticks 拉长，
+ *  让粒子多飘一会儿。默认参数会在 1 秒内全部落完，看起来像闪了一下。
+ *
+ *  两处刻意的确定性（此前偶发「配好了却没有任何撒花」）：
+ *  - 静态导入：撒花此前走动态 import 分包，包加载一旦失败整段庆祝静默
+ *    消失；它只有 4KB(gzip)，直接并入主包换取必定可用。
+ *  - 不按 prefers-reduced-motion 静默跳过：这是用户亲手配好密钥那一刻
+ *    的一次性奖励动效，跳过会被当成「功能没生效」。单次、由用户操作
+ *    直接触发，不构成持续性动效负担。
+ *
+ *  返回清理函数：调用方在卸载时取消尚未触发的分段。 */
+function celebrate(): () => void {
   const base: confetti.Options = {
     colors: CONFETTI_COLORS,
     zIndex: 100,
+    // 关掉随机倾斜，彩带保持平面飘落（更接近真实纸屑）
+    flat: false,
   };
 
-  // 中央主爆发
-  fireConfetti({ ...base, particleCount: 90, spread: 75, startVelocity: 38, origin: { y: 0.62 } });
-  // 左右礼炮
-  setTimeout(() => {
-    fireConfetti({ ...base, particleCount: 45, angle: 60, spread: 60, origin: { x: 0, y: 0.75 } });
-    fireConfetti({ ...base, particleCount: 45, angle: 120, spread: 60, origin: { x: 1, y: 0.75 } });
-  }, 220);
-  // 顶部缓落补充
-  setTimeout(() => {
-    fireConfetti({ ...base, particleCount: 55, spread: 110, startVelocity: 26, scalar: 0.85, origin: { y: 0.45 } });
-  }, 480);
+  const timers: Array<ReturnType<typeof setTimeout>> = [];
+  const later = (ms: number, fn: () => void) => {
+    timers.push(setTimeout(fn, ms));
+  };
+
+  // 1. 中央主爆发：从标题下方炸开，初速中等、扩散较宽
+  fireConfetti({
+    ...base,
+    particleCount: 110,
+    spread: 78,
+    startVelocity: 42,
+    decay: 0.93,
+    gravity: 0.9,
+    ticks: 260,
+    scalar: 1.0,
+    origin: { y: 0.58 },
+  });
+
+  // 2. 左右礼炮：略微错开 80ms，避免两侧完全对称的机械感
+  later(260, () =>
+    fireConfetti({
+      ...base,
+      particleCount: 52,
+      angle: 58,
+      spread: 58,
+      startVelocity: 52,
+      decay: 0.92,
+      gravity: 0.85,
+      ticks: 280,
+      origin: { x: 0, y: 0.78 },
+    })
+  );
+  later(340, () =>
+    fireConfetti({
+      ...base,
+      particleCount: 52,
+      angle: 122,
+      spread: 58,
+      startVelocity: 52,
+      decay: 0.92,
+      gravity: 0.85,
+      ticks: 280,
+      origin: { x: 1, y: 0.78 },
+    })
+  );
+
+  // 3. 两侧缓落彩带：低速、低重力、小尺寸，模拟纸屑慢慢飘
+  later(700, () => {
+    for (const x of [0.08, 0.3, 0.7, 0.92]) {
+      fireConfetti({
+        ...base,
+        particleCount: 22,
+        spread: 55,
+        startVelocity: 14,
+        decay: 0.95,
+        gravity: 0.55,
+        drift: x < 0.5 ? 0.35 : -0.35,
+        ticks: 340,
+        scalar: 0.75,
+        origin: { x, y: 0.12 },
+      });
+    }
+  });
+
+  // 4. 稀疏收尾：少量高飘粒子，让画面淡出而不是突然清空
+  later(1400, () =>
+    fireConfetti({
+      ...base,
+      particleCount: 26,
+      spread: 120,
+      startVelocity: 22,
+      decay: 0.955,
+      gravity: 0.5,
+      ticks: 360,
+      scalar: 0.7,
+      origin: { y: 0.4 },
+    })
+  );
+
+  // 清理：取消未触发的分段，避免窗口关闭后仍在排队
+  return () => {
+    for (const t of timers) clearTimeout(t);
+    fireConfetti.reset();
+  };
 }
 
 export function OnboardingWindow() {
@@ -659,7 +746,18 @@ function StepDone({
   provider: (typeof PROVIDERS)[number];
   onFinish: () => void;
 }) {
-  // 进入完成页即撒花：只放一次
+  // 进入完成页即撒花。
+  //
+  // **不要在 effect 里 return 清理函数**：本应用入口包了 <React.StrictMode>，
+  // 开发模式下 React 会「挂载 → 立即卸载 → 再挂载」来暴露副作用泄漏。
+  // 若清理函数里调用 reset()，那次假卸载会把刚开始的粒子全部清掉；而
+  // celebrated ref 又让第二次挂载不再触发 —— 结果是撒花只闪一下就没。
+  //
+  // 生产构建不会双调用，所以 e2e（跑生产产物）看不出这个问题，而用户
+  // 在开发模式或热更新窗口里看到的就是「没有撒花」。
+  //
+  // 正确做法：不返回清理函数，让动画自然播完（canvas-confetti 播完会
+  // 自行移除画布）。窗口关闭时整个 webview 一起销毁，不存在泄漏。
   const celebrated = useRef(false);
   useEffect(() => {
     if (celebrated.current) return;
