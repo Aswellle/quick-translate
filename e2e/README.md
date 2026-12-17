@@ -43,6 +43,8 @@ node e2e/run.mjs smoke        # 指定场景
 | `settings-apply` | 开关即时持久化、就近状态提示、开关可访问名称定位 |
 | `clipboard-translate` | 剪贴板监控 → 浮窗 → 落历史（核心主链路） |
 | `document-workspace` | 长文本分段任务、真实译文、文稿不入历史、任务清除 |
+| `workspace-dock` | 工作区贴右边缘、尺寸区间、模式切换、滚动条稳定、控件可达 |
+| `onboarding-wizard` | 向导首屏与切步无滚动条抖动、撒花 canvas 可绘制且自行清理 |
 
 ## 已知边界
 
