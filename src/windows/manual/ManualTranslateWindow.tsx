@@ -23,6 +23,7 @@ import {
   resumeDocumentJob,
   cancelDocumentJob,
   retryDocumentJob,
+  allowDocumentSensitive,
   getDocumentJob,
   getDocumentSegments,
   listDocumentJobs,
@@ -93,6 +94,8 @@ export function ManualTranslateWindow() {
   const [importing, setImporting] = useState(false);
   const [docError, setDocError] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
+  /** 文稿被敏感门拦截，等待用户显式放行 */
+  const [docSensitive, setDocSensitive] = useState(false);
   /** 最近一次已应用的 revision：低于它的进度事件一律丢弃。 */
   const lastRevision = useRef(0);
 
@@ -201,6 +204,23 @@ export function ManualTranslateWindow() {
     [text, targetLang, sourceLang, busy]
   );
 
+  /** 启动任务；命中敏感门时改为弹确认，而不是报错。 */
+  const startJob = useCallback(async (jobId: string) => {
+    try {
+      await startDocumentJob(jobId);
+    } catch (err) {
+      const code =
+        typeof err === "object" && err && "code" in err
+          ? String((err as AppError).code)
+          : "UNKNOWN";
+      if (code === "SENSITIVE_CONTENT_BLOCKED") {
+        setDocSensitive(true);
+      } else {
+        setDocError(ERROR_MESSAGES[code] ?? ERROR_MESSAGES["UNKNOWN"]);
+      }
+    }
+  }, []);
+
   /** 长文本走文稿任务（不截断、分段处理）。 */
   const runLongText = useCallback(async () => {
     if (text.trim().length === 0 || importing) return;
@@ -226,7 +246,7 @@ export function ManualTranslateWindow() {
         file_name: info.file_name,
         target_lang: targetLang,
       });
-      await startDocumentJob(info.job_id);
+      await startJob(info.job_id);
       setMode("document");
     } catch (err) {
       const code =
@@ -237,7 +257,7 @@ export function ManualTranslateWindow() {
     } finally {
       setImporting(false);
     }
-  }, [text, targetLang, sourceLang, importing]);
+  }, [text, targetLang, sourceLang, importing, startJob]);
 
   const importFile = useCallback(async () => {
     setImporting(true);
@@ -265,7 +285,7 @@ export function ManualTranslateWindow() {
         file_name: info.file_name,
         target_lang: targetLang,
       });
-      await startDocumentJob(info.job_id);
+      await startJob(info.job_id);
     } catch (err) {
       const code =
         typeof err === "object" && err && "code" in err
@@ -275,7 +295,7 @@ export function ManualTranslateWindow() {
     } finally {
       setImporting(false);
     }
-  }, [targetLang, sourceLang]);
+  }, [targetLang, sourceLang, startJob]);
 
   const onPause = useCallback(async () => {
     if (!job) return;
@@ -510,6 +530,24 @@ export function ManualTranslateWindow() {
             {overLimit ? "长文本按段落处理，可暂停与续传" : "Ctrl+Enter 快速翻译"}
           </span>
         </footer>
+      )}
+
+      {docSensitive && job && (
+        <ConfirmDialog
+          title="文稿包含疑似敏感内容"
+          description="这份文稿可能包含密钥、令牌或鉴权头等敏感信息，尚未发送。仍要把它发送到翻译服务吗？"
+          confirmLabel="仍要翻译"
+          onConfirm={() => {
+            const jobId = job.job_id;
+            setDocSensitive(false);
+            void allowDocumentSensitive(jobId)
+              .then((ok) => {
+                if (!ok) toast("无法放行该文稿", "error");
+              })
+              .catch(() => toast("放行失败，请重试", "error"));
+          }}
+          onCancel={() => setDocSensitive(false)}
+        />
       )}
 
       {pendingSensitive && (

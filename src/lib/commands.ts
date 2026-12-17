@@ -609,6 +609,11 @@ export async function startDocumentJob(jobId: string): Promise<void> {
   return invoke("start_document_job", { jobId });
 }
 
+/** 用户显式放行文稿中的敏感内容（后端一次性凭证，5 分钟时效）。 */
+export async function allowDocumentSensitive(jobId: string): Promise<boolean> {
+  return invoke("allow_document_sensitive", { jobId });
+}
+
 export async function pauseDocumentJob(jobId: string): Promise<boolean> {
   return invoke("pause_document_job", { jobId });
 }

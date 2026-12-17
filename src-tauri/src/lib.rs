@@ -424,6 +424,7 @@ pub fn run() {
             commands::document::import_document_from_path,
             commands::document::create_text_document_job,
             commands::document::start_document_job,
+            commands::document::allow_document_sensitive,
             commands::document::pause_document_job,
             commands::document::resume_document_job,
             commands::document::cancel_document_job,

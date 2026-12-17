@@ -57,11 +57,25 @@ pub enum JobEvent {
 /// 事件接收器。生产实现 emit 到 Tauri；测试收集到 Vec。
 pub type JobEventSink = Arc<dyn Fn(JobEvent) + Send + Sync>;
 
+/// 一次性放行凭证的有效期。
+const OVERRIDE_TTL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
 /// 一个任务的可变运行时状态。
 struct JobRuntime {
     job: DocumentJob,
     cancel: CancellationToken,
     paused: AtomicBool,
+    /// 建任务时扫到的敏感规则代码（None = 未命中）。
+    ///
+    /// 在**创建任务时**扫描而不是每段翻译时扫描：文稿可能上千段，逐段
+    /// 判定会让同一份文档反复撞同一条规则；而且用户确认一次应当覆盖
+    /// 整份文档，而不是每段弹一次。
+    sensitive_rule: Option<String>,
+    /// 一次性放行凭证的过期时刻。None = 未放行。
+    ///
+    /// 这是「不得仅信任前端 force=true」的落点：凭证存在后端，绑定任务，
+    /// 消费一次即失效，且有 5 分钟时效。
+    override_until: Option<std::time::Instant>,
 }
 
 /// 任务句柄：注册表里存的就是它。
@@ -124,6 +138,29 @@ impl JobHandle {
             .map_err(|e| AppError::ConfigError(e.to_string()))?;
         Ok(rt.job.render_export())
     }
+
+    /// 该任务是否需要用户显式放行才能开始翻译。
+    ///
+    /// 返回 Some(规则代码) 表示建任务时扫到了敏感形态，且当前没有有效的
+    /// 放行凭证。调用方（启动命令）据此拒绝启动并让前端弹确认。
+    pub async fn blocked_rule(&self) -> Option<String> {
+        let rt = self.runtime.lock().await;
+        let rule = rt.sensitive_rule.as_ref()?;
+        match rt.override_until {
+            Some(until) if std::time::Instant::now() < until => None,
+            _ => Some(rule.clone()),
+        }
+    }
+
+    /// 用户显式放行：写入一次性凭证（绑定任务、5 分钟时效）。
+    pub async fn grant_override(&self) -> bool {
+        let mut rt = self.runtime.lock().await;
+        if rt.sensitive_rule.is_none() {
+            return false;
+        }
+        rt.override_until = Some(std::time::Instant::now() + OVERRIDE_TTL);
+        true
+    }
 }
 
 /// 一个分段的前端视图。
@@ -165,11 +202,25 @@ impl DocumentJobManager {
 
     /// 注册一个新任务，返回句柄。
     pub async fn register(&self, job: DocumentJob) -> Arc<JobHandle> {
+        self.register_with_sensitivity(job, None).await
+    }
+
+    /// 注册任务，并带上建任务时扫到的敏感规则。
+    ///
+    /// 敏感扫描在**导入时**做一次：文稿可能有上千段，逐段判定会让同一份
+    /// 文档反复撞同一条规则；而且用户确认一次应当覆盖整份文档。
+    pub async fn register_with_sensitivity(
+        &self,
+        job: DocumentJob,
+        sensitive_rule: Option<String>,
+    ) -> Arc<JobHandle> {
         let handle = Arc::new(JobHandle {
             runtime: Mutex::new(JobRuntime {
                 job,
                 cancel: CancellationToken::new(),
                 paused: AtomicBool::new(false),
+                sensitive_rule,
+                override_until: None,
             }),
         });
         let id = handle.id().await;
@@ -216,6 +267,21 @@ impl DocumentJobManager {
 
         {
             let mut rt = handle.runtime.lock().await;
+            // 敏感内容未获放行：拒绝启动，让前端弹确认（不发送任何请求）
+            if let Some(rule) = rt.sensitive_rule.clone() {
+                let allowed = matches!(
+                    rt.override_until,
+                    Some(until) if std::time::Instant::now() < until
+                );
+                if !allowed {
+                    tracing::info!(
+                        event = "document_sensitive_blocked",
+                        rule = rule.as_str(),
+                        "[document] 文稿命中敏感内容，等待用户显式放行"
+                    );
+                    return;
+                }
+            }
             if !rt.job.mark_running() {
                 // 已终态或无法运行：不发事件，直接返回
                 return;
@@ -623,6 +689,58 @@ mod tests {
             handle.snapshot().await.state,
             JobState::Completed,
             "已完成任务不得被取消改写"
+        );
+    }
+
+    // ── 敏感内容放行 ──────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn sensitive_job_refuses_to_run_without_override() {
+        let (sink, _events) = collect_sink();
+        let mgr = DocumentJobManager::new(sink);
+        let handle = mgr
+            .register_with_sensitivity(job_with(2), Some("SENSITIVE_JWT".to_string()))
+            .await;
+
+        assert_eq!(
+            handle.blocked_rule().await.as_deref(),
+            Some("SENSITIVE_JWT")
+        );
+
+        // 未放行就运行：不得发起任何分段翻译
+        let translator = Arc::new(FakeTranslator::ok());
+        mgr.run_job(handle.clone(), translator).await;
+
+        let snap = handle.snapshot().await;
+        assert_eq!(snap.state, JobState::Pending, "未放行的任务不得开始");
+        assert_eq!(snap.done, 0);
+    }
+
+    #[tokio::test]
+    async fn grant_override_unblocks_the_job() {
+        let (sink, _events) = collect_sink();
+        let mgr = DocumentJobManager::new(sink);
+        let handle = mgr
+            .register_with_sensitivity(job_with(2), Some("SENSITIVE_JWT".to_string()))
+            .await;
+
+        assert!(handle.grant_override().await);
+        assert_eq!(handle.blocked_rule().await, None, "放行后不得再拦截");
+
+        mgr.run_job(handle.clone(), Arc::new(FakeTranslator::ok()))
+            .await;
+        assert_eq!(handle.snapshot().await.state, JobState::Completed);
+    }
+
+    #[tokio::test]
+    async fn clean_job_needs_no_override() {
+        let (sink, _events) = collect_sink();
+        let mgr = DocumentJobManager::new(sink);
+        let handle = mgr.register(job_with(1)).await;
+        assert_eq!(handle.blocked_rule().await, None);
+        assert!(
+            !handle.grant_override().await,
+            "无敏感内容的任务不该有放行凭证"
         );
     }
 
