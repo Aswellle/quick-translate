@@ -1,0 +1,488 @@
+// src-tauri/src/commands/document.rs
+// 文稿翻译的 IPC 命令面。
+//
+// 安全边界：
+//   - 文件读取只发生在后端：前端传的是用户通过原生对话框/拖放选中的
+//     **绝对路径**，后端自己检查存在性、常规文件、扩展名与大小。渲染
+//     进程无法让后端读取任意路径之外的东西 —— 路径在这里被消费，
+//     不会回传给前端。
+//   - 文稿全文默认只留在进程内存（`DocumentJobManager`），不写历史、
+//     不写日志、不写缓存。用户要保存译文必须显式导出。
+//   - 导出写新文件、不覆盖源文件，复用与历史导出同一套路径防线。
+
+use std::sync::Arc;
+
+use tauri::{AppHandle, Emitter, State};
+
+use crate::domain::document::{segment_text, DocumentJob, JobSnapshot, JobState};
+use crate::domain::document_import::{import_document, DocFormat, ImportError, MAX_IMPORT_BYTES};
+use crate::error::AppError;
+use crate::state::AppState;
+use crate::system::document::{DocumentJobManager, EngineSegmentTranslator, JobEvent};
+
+/// 导入结果（前端据此展示文件卡片）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ImportedDocumentInfo {
+    pub job_id: String,
+    pub file_name: String,
+    pub format: String,
+    pub page_count: Option<usize>,
+    pub total_segments: usize,
+    pub translatable_segments: usize,
+    pub total_chars: usize,
+    /// 该格式是否为有损导入（DOCX/PDF 不保留原版式）
+    pub lossy: bool,
+}
+
+/// 文稿事件名。前端据此监听。
+pub const EVENT_DOCUMENT_PROGRESS: &str = "document-progress";
+
+/// 从绝对路径导入文档并创建任务。
+///
+/// 路径由系统原生对话框或拖放事件提供；这里只信任「它指向一个常规文件」，
+/// 其余（扩展名、大小、内容）全部由后端重新校验。
+#[tauri::command]
+pub async fn import_document_from_path(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+    target_lang: Option<String>,
+    source_lang: Option<String>,
+) -> Result<ImportedDocumentInfo, AppError> {
+    let path = std::path::PathBuf::from(path.trim());
+    if path.as_os_str().is_empty() {
+        return Err(AppError::ConfigError("未选择文件".to_string()));
+    }
+
+    let meta = std::fs::metadata(&path)
+        .map_err(|e| AppError::ConfigError(format!("无法读取文件: {}", e)))?;
+    if !meta.is_file() {
+        return Err(AppError::ConfigError("所选路径不是常规文件".to_string()));
+    }
+    if meta.len() > MAX_IMPORT_BYTES {
+        return Err(AppError::ConfigError(format!(
+            "文件过大（上限 {} MB）",
+            MAX_IMPORT_BYTES / (1024 * 1024)
+        )));
+    }
+
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .ok_or_else(|| AppError::ConfigError("无法解析文件名".to_string()))?;
+
+    let bytes =
+        std::fs::read(&path).map_err(|e| AppError::ConfigError(format!("读取文件失败: {}", e)))?;
+
+    let imported = import_document(&bytes, &file_name).map_err(import_error_to_app)?;
+
+    let ext = DocFormat::from_extension(
+        path.extension()
+            .map(|e| e.to_string_lossy().to_string())
+            .unwrap_or_default()
+            .as_str(),
+    )
+    .map(|f| f.segment_extension())
+    .unwrap_or("txt");
+
+    let specs =
+        segment_text(&imported.text, ext).map_err(|e| AppError::ConfigError(e.to_string()))?;
+
+    let target = resolve_target_lang(&state, target_lang).await?;
+    let source = resolve_source_lang(source_lang)?;
+
+    let job_id = uuid::Uuid::new_v4().to_string();
+    let job = DocumentJob::new(
+        job_id.clone(),
+        file_name.clone(),
+        target,
+        source,
+        specs.clone(),
+    );
+    let total_chars = imported.text.chars().count();
+
+    let manager = state.documents.clone();
+    manager.register(job).await;
+
+    let info = ImportedDocumentInfo {
+        job_id,
+        file_name,
+        format: format_name(imported.format),
+        page_count: imported.page_count,
+        total_segments: specs.len(),
+        translatable_segments: specs
+            .iter()
+            .filter(|s| s.kind == crate::domain::document::SegmentKind::Translate)
+            .count(),
+        total_chars,
+        lossy: imported.format.is_lossy(),
+    };
+    let _ = app;
+    Ok(info)
+}
+
+/// 用纯文本直接创建任务（文本模式的长文本路径）。
+///
+/// 与剪贴板/手动路径不同，这条路径**不**受 5000 字符限制 —— 它走分段
+/// 任务，因此能处理任意长度（受 MAX_DOCUMENT_CHARS 约束）。
+#[tauri::command]
+pub async fn create_text_document_job(
+    state: State<'_, AppState>,
+    text: String,
+    target_lang: Option<String>,
+    source_lang: Option<String>,
+) -> Result<ImportedDocumentInfo, AppError> {
+    let text = text.trim().to_string();
+    if text.is_empty() {
+        return Err(AppError::EmptyText);
+    }
+    let specs = segment_text(&text, "txt").map_err(|e| AppError::ConfigError(e.to_string()))?;
+
+    let target = resolve_target_lang(&state, target_lang).await?;
+    let source = resolve_source_lang(source_lang)?;
+
+    let job_id = uuid::Uuid::new_v4().to_string();
+    let job = DocumentJob::new(
+        job_id.clone(),
+        "文本".to_string(),
+        target,
+        source,
+        specs.clone(),
+    );
+    let total_chars = text.chars().count();
+    state.documents.register(job).await;
+
+    Ok(ImportedDocumentInfo {
+        job_id,
+        file_name: "文本".to_string(),
+        format: "text".to_string(),
+        page_count: None,
+        total_segments: specs.len(),
+        translatable_segments: specs
+            .iter()
+            .filter(|s| s.kind == crate::domain::document::SegmentKind::Translate)
+            .count(),
+        total_chars,
+        lossy: false,
+    })
+}
+
+/// 启动（或继续）一个任务。
+#[tauri::command]
+pub async fn start_document_job(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<(), AppError> {
+    let handle = state
+        .documents
+        .get(&job_id)
+        .await
+        .ok_or_else(|| AppError::ConfigError("任务不存在".to_string()))?;
+
+    let translator = Arc::new(EngineSegmentTranslator {
+        state: state.inner().clone(),
+    });
+    let manager = state.documents.clone();
+    let sink_app = app.clone();
+
+    // 后台跑：命令立即返回，进度走事件。失败只记日志 —— 任务的失败
+    // 状态会通过事件到达前端。
+    tauri::async_runtime::spawn(async move {
+        manager.run_job(handle, translator).await;
+        let _ = sink_app;
+    });
+    Ok(())
+}
+
+/// 暂停任务（分段边界生效）。
+#[tauri::command]
+pub async fn pause_document_job(
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<bool, AppError> {
+    let handle = state
+        .documents
+        .get(&job_id)
+        .await
+        .ok_or_else(|| AppError::ConfigError("任务不存在".to_string()))?;
+    Ok(handle.pause().await)
+}
+
+/// 继续任务。
+#[tauri::command]
+pub async fn resume_document_job(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<(), AppError> {
+    let handle = state
+        .documents
+        .get(&job_id)
+        .await
+        .ok_or_else(|| AppError::ConfigError("任务不存在".to_string()))?;
+    handle.resume().await;
+
+    let translator = Arc::new(EngineSegmentTranslator {
+        state: state.inner().clone(),
+    });
+    let manager = state.documents.clone();
+    tauri::async_runtime::spawn(async move {
+        manager.run_job(handle, translator).await;
+    });
+    let _ = app;
+    Ok(())
+}
+
+/// 取消任务。
+#[tauri::command]
+pub async fn cancel_document_job(
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<(), AppError> {
+    let handle = state
+        .documents
+        .get(&job_id)
+        .await
+        .ok_or_else(|| AppError::ConfigError("任务不存在".to_string()))?;
+    handle.cancel().await;
+    Ok(())
+}
+
+/// 重试失败段（只重置 Failed，成功段不重译）。
+#[tauri::command]
+pub async fn retry_document_job(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<bool, AppError> {
+    let handle = state
+        .documents
+        .get(&job_id)
+        .await
+        .ok_or_else(|| AppError::ConfigError("任务不存在".to_string()))?;
+    if !state.documents.retry_failed(&handle).await {
+        return Ok(false);
+    }
+    let translator = Arc::new(EngineSegmentTranslator {
+        state: state.inner().clone(),
+    });
+    let manager = state.documents.clone();
+    tauri::async_runtime::spawn(async move {
+        manager.run_job(handle, translator).await;
+    });
+    let _ = app;
+    Ok(true)
+}
+
+/// 取任务快照。
+#[tauri::command]
+pub async fn get_document_job(
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<JobSnapshot, AppError> {
+    let handle = state
+        .documents
+        .get(&job_id)
+        .await
+        .ok_or_else(|| AppError::ConfigError("任务不存在".to_string()))?;
+    Ok(handle.snapshot().await)
+}
+
+/// 列出所有任务快照（面板重开时恢复显示）。
+#[tauri::command]
+pub async fn list_document_jobs(state: State<'_, AppState>) -> Result<Vec<JobSnapshot>, AppError> {
+    Ok(state.documents.snapshots().await)
+}
+
+/// 移除任务（丢弃内存中的原文与译文）。
+#[tauri::command]
+pub async fn discard_document_job(
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<bool, AppError> {
+    Ok(state.documents.remove(&job_id).await)
+}
+
+/// 下发给前端的单个分段。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SegmentViewDto {
+    pub index: usize,
+    pub status: String,
+    pub source_text: String,
+    pub translated_text: Option<String>,
+    pub error_code: Option<String>,
+}
+
+/// 取全部分段视图。
+#[tauri::command]
+pub async fn get_document_segments(
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<Vec<SegmentViewDto>, AppError> {
+    let handle = state
+        .documents
+        .get(&job_id)
+        .await
+        .ok_or_else(|| AppError::ConfigError("任务不存在".to_string()))?;
+    let views = handle.segment_views().await;
+    Ok(views
+        .into_iter()
+        .enumerate()
+        .map(|(index, v)| SegmentViewDto {
+            index,
+            status: v.status,
+            source_text: v.source_text,
+            translated_text: v.translated_text,
+            error_code: v.error_code,
+        })
+        .collect())
+}
+
+/// 生成导出文本（不写文件）。前端确认后再调 `export_document_to_file`。
+#[tauri::command]
+pub async fn render_document_export(
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<String, AppError> {
+    let handle = state
+        .documents
+        .get(&job_id)
+        .await
+        .ok_or_else(|| AppError::ConfigError("任务不存在".to_string()))?;
+    handle.render_export().await
+}
+
+/// 导出译文到新文件。
+///
+/// 复用历史导出的路径防线：纯文件名、不覆盖源文件、目录内落点校验、
+/// 同名自动加时间戳。`file_name` 由前端生成（含目标扩展名）。
+#[tauri::command]
+pub async fn export_document_to_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    job_id: String,
+    file_name: String,
+) -> Result<Option<String>, AppError> {
+    let handle = state
+        .documents
+        .get(&job_id)
+        .await
+        .ok_or_else(|| AppError::ConfigError("任务不存在".to_string()))?;
+
+    let snapshot = handle.snapshot().await;
+    if !matches!(snapshot.state, JobState::Completed | JobState::Partial) {
+        return Err(AppError::ConfigError(
+            "只有已完成或部分完成的任务可以导出".to_string(),
+        ));
+    }
+
+    let contents = handle.render_export().await?;
+
+    // 与历史导出共用同一条写文件实现（路径防线只有一份）
+    crate::commands::history::write_export_file(&app, &state, file_name, contents).await
+}
+
+// ── 内部辅助 ────────────────────────────────────────────────────────────
+
+fn import_error_to_app(e: ImportError) -> AppError {
+    match e {
+        ImportError::UnsupportedFormat { .. }
+        | ImportError::TooLarge { .. }
+        | ImportError::ArchiveLimitExceeded
+        | ImportError::MalformedArchive(_)
+        | ImportError::NoTextLayer
+        | ImportError::ParseFailed(_)
+        | ImportError::Segment(_) => AppError::ConfigError(e.to_string()),
+    }
+}
+
+fn format_name(f: DocFormat) -> String {
+    match f {
+        DocFormat::PlainText => "txt",
+        DocFormat::Markdown => "md",
+        DocFormat::Docx => "docx",
+        DocFormat::Pdf => "pdf",
+    }
+    .to_string()
+}
+
+async fn resolve_target_lang(
+    state: &AppState,
+    target_lang: Option<String>,
+) -> Result<String, AppError> {
+    match target_lang {
+        Some(t) => {
+            let t = t.trim().to_string();
+            if t.is_empty() || t.len() > 12 || !crate::types::SUPPORTED_LANGS.contains(&t.as_str())
+            {
+                return Err(AppError::ConfigError(format!("目标语言不受支持: {}", t)));
+            }
+            Ok(t)
+        }
+        None => Ok(state
+            .config
+            .read()
+            .await
+            .get("target_lang")
+            .unwrap_or_else(|| "zh".to_string())),
+    }
+}
+
+fn resolve_source_lang(source_lang: Option<String>) -> Result<Option<String>, AppError> {
+    match source_lang {
+        Some(s) if !s.trim().is_empty() && s.trim() != "auto" => {
+            let s = s.trim().to_string();
+            if !crate::types::SUPPORTED_LANGS.contains(&s.as_str()) {
+                return Err(AppError::ConfigError(format!("源语言不受支持: {}", s)));
+            }
+            Ok(Some(s))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// 把任务事件桥接到 Tauri 事件总线。
+pub fn job_event_sink(app: AppHandle) -> crate::system::document::manager::JobEventSink {
+    Arc::new(move |event: JobEvent| {
+        let payload = match event {
+            JobEvent::Progress(snap) => snap,
+            JobEvent::Finished(snap) => snap,
+        };
+        let _ = app.emit(EVENT_DOCUMENT_PROGRESS, payload);
+    })
+}
+
+/// 供测试与启动装配使用：构造管理器。
+pub fn build_manager(app: AppHandle) -> Arc<DocumentJobManager> {
+    Arc::new(DocumentJobManager::new(job_event_sink(app)))
+}
+
+/// 纯函数：文本模式下的分段规格（测试用）。
+#[cfg(test)]
+pub(crate) fn text_segments(text: &str) -> Vec<crate::domain::document::SegmentSpec> {
+    segment_text(text, "txt").unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_lang_whitelist_is_enforced() {
+        assert!(resolve_source_lang(Some("en".into())).unwrap().is_some());
+        assert!(resolve_source_lang(Some("auto".into())).unwrap().is_none());
+        assert!(resolve_source_lang(Some("xx".into())).is_err());
+        assert!(resolve_source_lang(None).unwrap().is_none());
+    }
+
+    #[test]
+    fn text_segments_split_long_input() {
+        let long = "段落。\n\n".repeat(2000);
+        let segs = text_segments(&long);
+        assert!(segs.len() > 1, "长文本必须被切成多段");
+        assert!(segs
+            .iter()
+            .all(|s| s.text.chars().count() <= crate::domain::document::SEGMENT_TARGET_CHARS));
+    }
+}

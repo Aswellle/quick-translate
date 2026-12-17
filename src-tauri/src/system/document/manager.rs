@@ -100,6 +100,50 @@ impl JobHandle {
         rt.paused.store(false, Ordering::SeqCst);
         rt.job.mark_running()
     }
+
+    /// 分段视图：原文、译文、状态。前端据此渲染阅读/对照。
+    pub async fn segment_views(&self) -> Vec<SegmentView> {
+        let rt = self.runtime.lock().await;
+        rt.job
+            .segments
+            .iter()
+            .map(|seg| SegmentView {
+                status: status_name(seg.status),
+                source_text: seg.spec.text.clone(),
+                translated_text: seg.translated_text.clone(),
+                error_code: seg.error_code.clone(),
+            })
+            .collect()
+    }
+
+    /// 渲染导出文本；任务状态不允许导出时返回错误。
+    pub async fn render_export(&self) -> Result<String, AppError> {
+        let rt = self.runtime.lock().await;
+        rt.job
+            .ensure_exportable()
+            .map_err(|e| AppError::ConfigError(e.to_string()))?;
+        Ok(rt.job.render_export())
+    }
+}
+
+/// 一个分段的前端视图。
+#[derive(Debug, Clone)]
+pub struct SegmentView {
+    pub status: String,
+    pub source_text: String,
+    pub translated_text: Option<String>,
+    pub error_code: Option<String>,
+}
+
+fn status_name(s: SegmentStatus) -> String {
+    match s {
+        SegmentStatus::Pending => "pending",
+        SegmentStatus::Running => "running",
+        SegmentStatus::Done => "done",
+        SegmentStatus::Failed => "failed",
+        SegmentStatus::Preserved => "preserved",
+    }
+    .to_string()
 }
 
 /// 文稿任务管理器。
