@@ -425,7 +425,7 @@ export function ManualTranslateWindow() {
       </header>
 
       {/* ── 内容区：独立滚动 ── */}
-      <main className="flex-1 min-h-0 overflow-y-auto">
+      <main className="flex-1 min-h-0 scroll-stable">
         {mode === "text" ? (
           <section className="px-4 pt-3" aria-label="文本翻译">
             <textarea

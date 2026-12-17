@@ -531,7 +531,7 @@ export function SettingsWindow({
       </div>
 
       {/* ── 内容区（Tab 切换 150ms 淡入，消除硬切感）── */}
-      <div key={activeTab} className="flex-1 overflow-y-auto px-6 py-5 animate-fade-in">
+      <div key={activeTab} className="flex-1 scroll-stable px-6 py-5 animate-fade-in">
         {activeTab === "general" && (
           <GeneralTab
             draft={draft}

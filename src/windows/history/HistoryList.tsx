@@ -323,7 +323,7 @@ export function HistoryList({
   }
 
   return (
-    <div className="overflow-y-auto h-full px-5 py-3 space-y-2">
+    <div className="scroll-stable h-full px-5 py-3 space-y-2">
       {groups.map((group) => (
         <div key={group.label} className="space-y-2">
           <div className="flex items-center gap-2 pt-1 first:pt-0">

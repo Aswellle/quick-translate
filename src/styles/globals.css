@@ -198,6 +198,25 @@ html, body, #root {
 ::-webkit-scrollbar-thumb { background: var(--text-tertiary); border-radius: 3px; }
 ::-webkit-scrollbar-thumb:hover { background: var(--text-secondary); }
 
+/* 滚动容器：始终为滚动条预留空间。
+ *
+ * 不给容器留 gutter 时，内容「刚好超过一屏」会让滚动条在首帧后才出现，
+ * 容器可用宽度随之从 100% 掉到 100%-5px，整屏文字横向重排一次 —— 向导
+ * 首次打开与每次切步都能看到这层抖动。
+ *
+ * `stable` 让浏览器始终预留纵向滚动条的位置：滚动条出现/消失都不再改变
+ * 内容宽度。这比 `overflow-y: scroll` 更克制（无滚动需求时不会画出一条
+ * 禁用态轨道），也不会像 `hidden` 那样在内容变长时截断。
+ *
+ * 同时 `overflow-anchor: none`：入场动画的 translateY 会让内容短暂越过
+ * 容器底部，滚动锚定会把容器往上「补偿」一次，动画结束再弹回来 —— 这是
+ * 抖动的第二个来源。关掉锚定，位移只发生在动画层。 */
+.scroll-stable {
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  overflow-anchor: none;
+}
+
 /* ============================================================
    Popup Container — Liquid Glass
    ============================================================ */
@@ -754,9 +773,19 @@ select.input-field {
 .animate-refresh-bar { animation: refreshBar 900ms ease-in-out infinite; }
 
 /* 引导向导：步骤切换（fade + 上浮，略带弹性） */
+/* 向导/设置页的切步入场。
+ *
+ * 刻意**不含 translateY**：动画元素位于滚动容器内部，向下位移 14px 会让
+ * 内容在动画期间越过容器底部，scrollHeight 随之变大 → 滚动条出现 →
+ * 可用宽度少 5px → 整屏重排；动画结束再反向来一次。用户看到的就是
+ * 「打开向导时界面抖一下」。
+ *
+ * 只用 opacity + 轻微 scale：缩放不改变布局尺寸，容器高度恒定，滚动条
+ * 不会因为动画而出现。位移感由 scale 的收缩-展开承担，视觉上同样有
+ * 「内容浮现」的效果。 */
 @keyframes stepIn {
-  from { opacity: 0; transform: translateY(14px) scale(0.99); }
-  to   { opacity: 1; transform: translateY(0) scale(1); }
+  from { opacity: 0; transform: scale(0.985); }
+  to   { opacity: 1; transform: scale(1); }
 }
 .animate-step-in { animation: stepIn 260ms var(--ease-out-expo) both; }
 
