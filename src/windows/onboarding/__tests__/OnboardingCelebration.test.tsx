@@ -89,6 +89,13 @@ describe("完成页撒花", () => {
   let root: Root;
 
   beforeEach(() => {
+    // 撒花的后几段靠 setTimeout 错峰触发（260/340/700/1400ms），而
+    // StepDone 刻意不返回清理函数（见组件内注释：StrictMode 假卸载会
+    // reset 掉粒子）。若用真实定时器，上一用例遗留的分段定时器会在
+    // 下一用例清空 fired 之后、主爆发之前触发，导致 fired[0] 偶尔是
+    // 52 粒子的侧炮 —— 断言随机器负载抖动。这里只接管 setTimeout，
+    // 用例结束后统一清掉未触发的分段。
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     fired.length = 0;
     resets.count = 0;
     // **不要清 createCalls**：撒花实例在模块顶层就创建好了（`fireConfetti`），
@@ -100,6 +107,8 @@ describe("完成页撒花", () => {
 
   afterEach(() => {
     act(() => root.unmount());
+    vi.clearAllTimers();
+    vi.useRealTimers();
     container.remove();
   });
 
@@ -147,12 +156,19 @@ describe("完成页撒花", () => {
   /** 分段编排：应有多次 fire，而不是只炸一下。 */
   it("庆祝由多个分段组成，不是单次爆发", async () => {
     await reachDonePage();
-    // 同步触发的第一段（中央主爆发）必然存在
-    expect(fired.length).toBeGreaterThanOrEqual(1);
+    // 进入完成页当下只同步触发第一段（中央主爆发），错峰分段尚未开始
+    expect(fired.length).toBe(1);
     // 主爆发参数：粒子数与扩散角度都在「有存在感」的区间
     const main = fired[0];
     expect(Number(main.particleCount)).toBeGreaterThanOrEqual(80);
     expect(Number(main.spread)).toBeGreaterThanOrEqual(60);
+
+    // 走完 1.4s 的编排：左右礼炮 ×2、缓落彩带 ×4、稀疏收尾 ×1
+    await act(async () => {
+      vi.advanceTimersByTime(1500);
+    });
+    expect(fired.length).toBe(1 + 2 + 4 + 1);
+    expect(resets.count).toBe(0);
   });
 
   /** 撒花实例必须开启 resize：窗口尺寸变化时画布跟着变，否则粒子会被裁掉。 */
