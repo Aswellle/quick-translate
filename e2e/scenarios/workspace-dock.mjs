@@ -154,6 +154,53 @@ export async function run() {
     assert(focus.style !== "none", "键盘焦点必须有可见轮廓");
     assert(focus.width >= 2, `焦点环宽度应 ≥2px，实际 ${focus.width}px`);
 
+    // 8. 文本模式：字符计数带上限、输入后出现「清空」、清空后归零
+    await ws.evaluate(`(() => {
+      const ta = document.querySelector('textarea');
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+      setter.call(ta, 'hello workspace');
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await sleep(200);
+    const typed = await ws.evaluate(`(() => {
+      const text = document.body.textContent || '';
+      const clear = [...document.querySelectorAll('button')].find(b => (b.textContent || '').trim() === '清空');
+      return { counter: text.includes('/ 5000 字符'), hasClear: !!clear };
+    })()`);
+    assert(typed.counter, '字符计数应显示 "N / 5000 字符"');
+    assert(typed.hasClear, '输入后应出现「清空」按钮');
+
+    await ws.evaluate(`(() => {
+      [...document.querySelectorAll('button')].find(b => (b.textContent || '').trim() === '清空')?.click();
+    })()`);
+    await sleep(200);
+    const cleared = await ws.evaluate(`document.querySelector('textarea').value`);
+    assert(cleared === '', `清空后输入框应为空，实际 "${cleared}"`);
+
+    // 9. 语言交换：源 en / 目标 ja → 点击交换后互换
+    await ws.evaluate(`(() => {
+      const set = (sel, v) => {
+        const el = document.querySelector(sel);
+        el.value = v;
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      };
+      set('#workspace-source-lang', 'en');
+      set('#workspace-target-lang', 'ja');
+    })()`);
+    await sleep(200);
+    await ws.evaluate(`(() => {
+      document.querySelector('button[aria-label="交换源语言与目标语言"]')?.click();
+    })()`);
+    await sleep(200);
+    const swapped = await ws.evaluate(`(() => ({
+      src: document.querySelector('#workspace-source-lang').value,
+      tgt: document.querySelector('#workspace-target-lang').value,
+    }))()`);
+    assert(
+      swapped.src === 'ja' && swapped.tgt === 'en',
+      `交换语言后应互换源/目标，实际 ${JSON.stringify(swapped)}`
+    );
+
     ws.close();
   } finally {
     await shutdown(app);
