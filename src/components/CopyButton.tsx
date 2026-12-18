@@ -9,9 +9,16 @@ interface CopyButtonProps {
   text: string;
   className?: string;
   label?: string;
+  /** 只显示图标（用于段落级等紧凑场景）；可访问名称取自 label。 */
+  compact?: boolean;
 }
 
-export function CopyButton({ text, className = "", label = "复制" }: CopyButtonProps) {
+export function CopyButton({
+  text,
+  className = "",
+  label = "复制",
+  compact = false,
+}: CopyButtonProps) {
   const [copied, setCopied] = useState(false);
 
   const copiedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -35,12 +42,19 @@ export function CopyButton({ text, className = "", label = "复制" }: CopyButto
     }
   }, [text]);
 
+  // label 可能是动词短语（「复制译文」）或名词（「译文」）—— 标题统一成「复制…」
+  const actionLabel = label.startsWith("复制") ? label : `复制${label}`;
+  const title = copied ? "已复制" : actionLabel;
+
   return (
     <button
+      type="button"
       onClick={handleCopy}
-      title={copied ? "已复制" : `复制${label}`}
+      title={title}
+      aria-label={compact ? title : undefined}
       className={[
-        "inline-flex items-center gap-1 px-2 py-1 rounded-md text-[12.5px] font-medium",
+        "inline-flex items-center gap-1 rounded-md text-[12.5px] font-medium",
+        compact ? "p-1.5" : "px-2 py-1",
         "transition-all duration-150",
         "hover:bg-[var(--hover-bg)] active:bg-[var(--active-bg)]",
         "active:scale-95",
@@ -56,6 +70,7 @@ export function CopyButton({ text, className = "", label = "复制" }: CopyButto
             className="w-3.5 h-3.5 animate-checkmark"
             viewBox="0 0 16 16"
             fill="none"
+            aria-hidden="true"
           >
             <path
               d="M3 8.5l3.5 3.5 6.5-7"
@@ -65,7 +80,7 @@ export function CopyButton({ text, className = "", label = "复制" }: CopyButto
               strokeLinejoin="round"
             />
           </svg>
-          <span>已复制</span>
+          {!compact && <span>已复制</span>}
         </>
       ) : (
         <>
@@ -73,6 +88,7 @@ export function CopyButton({ text, className = "", label = "复制" }: CopyButto
             className="w-3.5 h-3.5"
             viewBox="0 0 16 16"
             fill="none"
+            aria-hidden="true"
           >
             <rect
               x="5"
@@ -90,7 +106,7 @@ export function CopyButton({ text, className = "", label = "复制" }: CopyButto
               strokeLinecap="round"
             />
           </svg>
-          <span>{label}</span>
+          {!compact && <span>{label}</span>}
         </>
       )}
     </button>
