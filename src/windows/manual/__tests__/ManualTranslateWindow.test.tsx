@@ -356,4 +356,57 @@ describe("ManualTranslateWindow", () => {
     // 未建立任务 → 仍显示文稿空状态
     expect(container.textContent).toContain("从本机导入文档开始翻译");
   });
+
+  it("清空按钮同时清掉输入、结果与错误状态", async () => {
+    mockedTranslate.mockResolvedValue({
+      source_text: "hello",
+      translated_text: "你好",
+      detected_source_lang: "en",
+      target_lang: "zh",
+      provider: "deepl",
+      duration_ms: 10,
+      truncated: false,
+    });
+    render();
+    setInput(container, "hello");
+    await act(async () => {
+      submitButton(container).click();
+    });
+    expect(container.textContent).toContain("你好");
+
+    const clear = Array.from(container.querySelectorAll("button")).find(
+      (b) => (b.textContent ?? "").trim() === "清空"
+    );
+    expect(clear, "有输入时清空按钮必须出现").toBeTruthy();
+    act(() => {
+      clear!.click();
+    });
+    expect((container.querySelector("textarea") as HTMLTextAreaElement).value).toBe("");
+    expect(container.textContent).not.toContain("你好");
+  });
+
+  it("交换源语言与目标语言，自动检测时禁用", async () => {
+    render();
+    const swap = () =>
+      container.querySelector(
+        'button[aria-label="交换源语言与目标语言"]'
+      ) as HTMLButtonElement | null;
+    expect(swap(), "交换按钮必须存在").toBeTruthy();
+    expect(swap()!.disabled, "源为自动检测时交换按钮应禁用").toBe(true);
+
+    setSelect(container, 0, "en");
+    setSelect(container, 1, "ja");
+    expect(swap()!.disabled).toBe(false);
+    act(() => {
+      swap()!.click();
+    });
+    expect((container.querySelectorAll("select")[0] as HTMLSelectElement).value).toBe("ja");
+    expect((container.querySelectorAll("select")[1] as HTMLSelectElement).value).toBe("en");
+  });
+
+  it("字符计数显示 N / 5000", () => {
+    render();
+    setInput(container, "abc");
+    expect(container.textContent).toContain("3 / 5000 字符");
+  });
 });

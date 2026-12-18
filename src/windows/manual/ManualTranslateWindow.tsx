@@ -11,8 +11,21 @@
 //
 // 隐私：文稿全文只留在后端内存（任务管理器），不写历史、不写日志。
 // 用户要保存译文必须显式导出。
+//
+// 布局约定：根是 `h-full` 的纵向 flex；`header` / `footer` 固定，
+// `main` 是唯一的滚动容器（scroll-stable：预留滚动条槽，切模式不抖动）。
+// 文本模式下书写区 `flex-1` 吃掉全部剩余高度，结果卡片跟在下方。
+// 文稿模式下文件卡片与任务操作 sticky 在 main 顶部（滚动长译文时进度、
+// 暂停/取消/导出与状态徽标始终可达），译文列表随 main 一起滚动。
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from "react";
 import {
   translateText,
   pickDocumentFile,
@@ -42,6 +55,8 @@ import {
   PROVIDER_LABELS,
   SUPPORTED_LANGUAGES,
 } from "@/lib/constants";
+import { isMacPlatform } from "@/lib/hotkeys";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { CopyButton } from "@/components/CopyButton";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useTauriEvent } from "@/hooks/useTauriEvent";
@@ -67,6 +82,102 @@ const STATE_LABELS: Record<DocumentJobSnapshot["state"], string> = {
   failed: "失败",
 };
 
+/** 状态徽标配色（浅色 / 深色成对）。 */
+const STATE_TONES: Record<DocumentJobSnapshot["state"], string> = {
+  pending: "bg-[var(--surface-tertiary)] text-[var(--text-secondary)]",
+  running: "bg-blue-500/10 text-blue-600 dark:text-blue-400",
+  paused: "bg-amber-500/10 text-amber-700 dark:text-amber-400",
+  completed: "bg-green-500/10 text-green-700 dark:text-green-400",
+  partial: "bg-orange-500/10 text-orange-700 dark:text-orange-400",
+  cancelled: "bg-[var(--surface-tertiary)] text-[var(--text-secondary)]",
+  failed: "bg-red-500/10 text-red-600 dark:text-red-400",
+};
+
+/** 工作区内的按钮样式（与设置窗口同一套圆角 / 过渡，只缩小尺寸）。 */
+const BTN_SECONDARY =
+  "inline-flex items-center justify-center h-7 px-2.5 rounded-md text-[11.5px] font-medium " +
+  "bg-[var(--surface-primary)] border border-[var(--border-primary)] " +
+  "hover:bg-[var(--hover-bg)] transition-colors active:scale-95";
+const BTN_PRIMARY =
+  "inline-flex items-center justify-center h-7 px-2.5 rounded-md text-[11.5px] font-medium " +
+  "bg-[var(--system-blue)] text-white hover:bg-[#0071E3] " +
+  "transition-colors active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed";
+const BTN_DANGER =
+  "inline-flex items-center justify-center h-7 px-2.5 rounded-md text-[11.5px] font-medium " +
+  "text-red-600 dark:text-red-400 hover:bg-[var(--hover-bg)] transition-colors active:scale-95";
+
+const KBD_CHIP =
+  "px-1.5 py-0.5 rounded-md border border-[var(--border-secondary)] " +
+  "bg-[var(--surface-secondary)] text-[10.5px] leading-none text-[var(--text-secondary)]";
+
+/** 从 IPC 错误对象里取稳定的错误码（不读上游原始 message）。 */
+function errorCode(err: unknown): string {
+  return typeof err === "object" && err && "code" in err
+    ? String((err as AppError).code)
+    : "UNKNOWN";
+}
+
+/** 错误码 → 用户可读文案。 */
+function errorText(err: unknown): string {
+  const code = errorCode(err);
+  return ERROR_MESSAGES[code] ?? ERROR_MESSAGES["UNKNOWN"];
+}
+
+/** tablist 的方向键 / Home / End 键盘导航（ARIA tabs 模式）。 */
+function onTablistKeyDown(
+  e: ReactKeyboardEvent<HTMLDivElement>,
+  index: number,
+  count: number,
+  select: (index: number) => void
+) {
+  let next = -1;
+  if (e.key === "ArrowRight" || e.key === "ArrowDown") next = (index + 1) % count;
+  else if (e.key === "ArrowLeft" || e.key === "ArrowUp")
+    next = (index - 1 + count) % count;
+  else if (e.key === "Home") next = 0;
+  else if (e.key === "End") next = count - 1;
+  if (next < 0) return;
+  e.preventDefault();
+  select(next);
+  const tabs = e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+  tabs[next]?.focus();
+}
+
+/** 错误告警条（文本 / 文稿共用同一套配色与结构）。 */
+function ErrorBanner({
+  message,
+  className = "",
+}: {
+  message: string;
+  className?: string;
+}) {
+  return (
+    <div
+      role="alert"
+      className={[
+        "flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2.5 text-[12.5px] leading-relaxed text-red-700 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-300",
+        className,
+      ].join(" ")}
+    >
+      <svg
+        className="mt-[2px] w-3.5 h-3.5 shrink-0"
+        viewBox="0 0 16 16"
+        fill="none"
+        aria-hidden="true"
+      >
+        <circle cx="8" cy="8" r="6.2" stroke="currentColor" strokeWidth="1.4" />
+        <path
+          d="M8 4.8v3.9M8 11.05v.15"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          strokeLinecap="round"
+        />
+      </svg>
+      <span>{message}</span>
+    </div>
+  );
+}
+
 export function ManualTranslateWindow() {
   const config = useConfigStore((s) => s.config);
   const [mode, setMode] = useState<Mode>("text");
@@ -85,6 +196,7 @@ export function ManualTranslateWindow() {
   // 敏感内容拦截待确认；ref 固定「用户看到并同意放行的那一版文本」
   const [pendingSensitive, setPendingSensitive] = useState(false);
   const pendingSensitiveText = useRef<string | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   // ── 文稿模式 ──
   const [doc, setDoc] = useState<ImportedDocumentInfo | null>(null);
@@ -98,10 +210,33 @@ export function ManualTranslateWindow() {
   const [docSensitive, setDocSensitive] = useState(false);
   /** 最近一次已应用的 revision：低于它的进度事件一律丢弃。 */
   const lastRevision = useRef(0);
+  /** 分段拉取请求序号：迟到的旧响应不得覆盖新状态。 */
+  const segmentsReq = useRef(0);
+  /** 文件拖入窗口时的落点高亮（原生拖放事件）。 */
+  const [dragActive, setDragActive] = useState(false);
+  /** 破坏性操作确认：清除当前任务 / 导入新文档替换当前任务。 */
+  const [confirm, setConfirm] = useState<
+    | null
+    | { kind: "discard" }
+    | { kind: "replace"; path: string | null }
+  >(null);
+
+  const isMac = useMemo(() => isMacPlatform(), []);
 
   const charCount = [...text].length;
   const overLimit = charCount > MANUAL_MAX_CHARS;
-  const canSubmit = text.trim().length > 0 && !busy;
+  const hasText = text.trim().length > 0;
+  const submitting = busy || importing;
+  const hasSomethingToClear = text.length > 0 || result !== null || error !== null;
+
+  const providerLabel = result
+    ? (PROVIDER_LABELS[result.provider] ?? result.provider)
+    : "";
+
+  // 切回文本模式时把焦点还给书写区（打开窗口即直接可输入）
+  useEffect(() => {
+    if (mode === "text") textareaRef.current?.focus();
+  }, [mode]);
 
   // config-changed：本窗口 hide 而非销毁、configStore 只在 App.tsx 挂载时
   // 加载一次 —— 不合并的话「目标语言跟随配置」会跟随首次加载的旧值。
@@ -123,15 +258,18 @@ export function ManualTranslateWindow() {
     });
   });
 
-  // 任务进入终态时拉一次分段（译文只在这时才是完整的）
+  // 分段视图：每完成一段就刷新一次（流式查看译文），终态再拉一次保证完整。
+  // 用请求序号挡住乱序响应：较早发出的请求晚到时不得覆盖更新的分段。
   useEffect(() => {
     if (!job || !doc) return;
     const terminal = ["completed", "partial", "cancelled", "failed"].includes(job.state);
-    if (!terminal) return;
+    if (!terminal && job.done === 0) return;
+    const req = ++segmentsReq.current;
     let cancelled = false;
     void getDocumentSegments(job.job_id)
       .then((views) => {
-        if (!cancelled) setSegments(views);
+        if (cancelled || req !== segmentsReq.current) return;
+        setSegments(views);
       })
       .catch(() => {
         /* 分段拉取失败不影响进度显示 */
@@ -139,7 +277,7 @@ export function ManualTranslateWindow() {
     return () => {
       cancelled = true;
     };
-  }, [job?.job_id, job?.state, doc]);
+  }, [job?.job_id, job?.state, job?.done, doc]);
 
   // 打开窗口时恢复未完成任务（窗口隐藏而非销毁，但重开也应能看到）
   useEffect(() => {
@@ -185,16 +323,13 @@ export function ManualTranslateWindow() {
         setPendingSensitive(false);
         pendingSensitiveText.current = null;
       } catch (err) {
-        const code =
-          typeof err === "object" && err && "code" in err
-            ? String((err as AppError).code)
-            : "UNKNOWN";
+        const code = errorCode(err);
         if (code === "SENSITIVE_CONTENT_BLOCKED" && !force) {
           pendingSensitiveText.current = text.trim();
           setPendingSensitive(true);
         } else {
           pendingSensitiveText.current = null;
-          setError(ERROR_MESSAGES[code] ?? ERROR_MESSAGES["UNKNOWN"]);
+          setError(errorText(err));
         }
         setResult(null);
       } finally {
@@ -209,14 +344,10 @@ export function ManualTranslateWindow() {
     try {
       await startDocumentJob(jobId);
     } catch (err) {
-      const code =
-        typeof err === "object" && err && "code" in err
-          ? String((err as AppError).code)
-          : "UNKNOWN";
-      if (code === "SENSITIVE_CONTENT_BLOCKED") {
+      if (errorCode(err) === "SENSITIVE_CONTENT_BLOCKED") {
         setDocSensitive(true);
       } else {
-        setDocError(ERROR_MESSAGES[code] ?? ERROR_MESSAGES["UNKNOWN"]);
+        setDocError(errorText(err));
       }
     }
   }, []);
@@ -234,6 +365,8 @@ export function ManualTranslateWindow() {
       );
       setDoc(info);
       lastRevision.current = 0;
+      segmentsReq.current += 1;
+      setSegments([]);
       setJob({
         job_id: info.job_id,
         revision: 1,
@@ -249,53 +382,65 @@ export function ManualTranslateWindow() {
       await startJob(info.job_id);
       setMode("document");
     } catch (err) {
-      const code =
-        typeof err === "object" && err && "code" in err
-          ? String((err as AppError).code)
-          : "UNKNOWN";
-      setDocError(ERROR_MESSAGES[code] ?? ERROR_MESSAGES["UNKNOWN"]);
+      setDocError(errorText(err));
     } finally {
       setImporting(false);
     }
   }, [text, targetLang, sourceLang, importing, startJob]);
 
-  const importFile = useCallback(async () => {
-    setImporting(true);
-    setDocError(null);
-    try {
-      const path = await pickDocumentFile();
-      if (!path) return;
-      const info = await importDocumentFromPath(
-        path,
-        targetLang,
-        sourceLang === "auto" ? undefined : sourceLang
-      );
-      setDoc(info);
-      lastRevision.current = 0;
-      setSegments([]);
-      setJob({
-        job_id: info.job_id,
-        revision: 1,
-        state: "pending",
-        total: info.total_segments,
-        translatable: info.translatable_segments,
-        done: 0,
-        failed: 0,
-        progress: 0,
-        file_name: info.file_name,
-        target_lang: targetLang,
-      });
-      await startJob(info.job_id);
-    } catch (err) {
-      const code =
-        typeof err === "object" && err && "code" in err
-          ? String((err as AppError).code)
-          : "UNKNOWN";
-      setDocError(ERROR_MESSAGES[code] ?? ERROR_MESSAGES["UNKNOWN"]);
-    } finally {
-      setImporting(false);
-    }
-  }, [targetLang, sourceLang, startJob]);
+  /**
+   * 导入文稿并启动任务。
+   * `path` 缺省时弹系统原生文件选择器；拖放路径由原生拖放事件传入。
+   */
+  const importFile = useCallback(
+    async (path?: string) => {
+      if (importing) return;
+      setImporting(true);
+      setDocError(null);
+      try {
+        const chosen = path ?? (await pickDocumentFile());
+        if (!chosen) return;
+        const info = await importDocumentFromPath(
+          chosen,
+          targetLang,
+          sourceLang === "auto" ? undefined : sourceLang
+        );
+        setDoc(info);
+        lastRevision.current = 0;
+        segmentsReq.current += 1;
+        setSegments([]);
+        setViewMode("translated");
+        setJob({
+          job_id: info.job_id,
+          revision: 1,
+          state: "pending",
+          total: info.total_segments,
+          translatable: info.translatable_segments,
+          done: 0,
+          failed: 0,
+          progress: 0,
+          file_name: info.file_name,
+          target_lang: targetLang,
+        });
+        await startJob(info.job_id);
+      } catch (err) {
+        setDocError(errorText(err));
+      } finally {
+        setImporting(false);
+      }
+    },
+    [importing, targetLang, sourceLang, startJob]
+  );
+
+  /** 丢弃当前文稿任务：后端取消并释放内存，前端清空显示。 */
+  const discardJob = useCallback(async () => {
+    if (job) await discardDocumentJob(job.job_id).catch(() => undefined);
+    segmentsReq.current += 1;
+    setJob(null);
+    setDoc(null);
+    setSegments([]);
+    lastRevision.current = 0;
+  }, [job]);
 
   const onPause = useCallback(async () => {
     if (!job) return;
@@ -327,37 +472,100 @@ export function ManualTranslateWindow() {
       const written = await exportDocumentToFile(job.job_id, fileName);
       if (written) toast(`已导出到 ${written}`, "success");
     } catch (err) {
-      const code =
-        typeof err === "object" && err && "code" in err
-          ? String((err as AppError).code)
-          : "UNKNOWN";
-      toast(ERROR_MESSAGES[code] ?? ERROR_MESSAGES["UNKNOWN"], "error");
+      toast(errorText(err), "error");
     } finally {
       setExporting(false);
     }
   }, [job, doc]);
 
-  const onDiscard = useCallback(async () => {
-    if (!job) return;
-    await discardDocumentJob(job.job_id).catch(() => undefined);
-    setJob(null);
-    setDoc(null);
-    setSegments([]);
-    lastRevision.current = 0;
-  }, [job]);
-
   const isTerminal = job
     ? ["completed", "partial", "cancelled", "failed"].includes(job.state)
     : false;
+  /** 当前任务是否已有值得确认的进展（非终态，或已产出译文）。 */
+  const jobHasWork = !!job && (!isTerminal || job.done > 0);
+
+  /** 清除当前任务：有进展时先确认，避免误触丢掉已完成的译文。 */
+  const requestDiscard = useCallback(() => {
+    if (jobHasWork) setConfirm({ kind: "discard" });
+    else void discardJob();
+  }, [jobHasWork, discardJob]);
+
+  /** 导入入口（按钮 / 拖放共用）：已有任务时先确认替换。 */
+  const requestImport = useCallback(
+    (path?: string) => {
+      if (importing) return;
+      if (jobHasWork) setConfirm({ kind: "replace", path: path ?? null });
+      else void importFile(path);
+    },
+    [importing, jobHasWork, importFile]
+  );
+
+  // 原生拖放：文件拖到窗口上即导入（走与「选择文件」相同的后端校验）。
+  // 非 Tauri 环境（浏览器预览 / jsdom 单测）没有拖放事件，静默跳过。
+  const requestImportRef = useRef(requestImport);
+  requestImportRef.current = requestImport;
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    void (async () => {
+      try {
+        const un = await getCurrentWebviewWindow().onDragDropEvent((event) => {
+          const p = event.payload;
+          if (p.type === "enter" || p.type === "over") {
+            setDragActive(true);
+          } else if (p.type === "leave") {
+            setDragActive(false);
+          } else if (p.type === "drop") {
+            setDragActive(false);
+            const path = p.paths.find(Boolean);
+            if (!path) return;
+            setMode("document");
+            requestImportRef.current(path);
+          }
+        });
+        if (cancelled) un();
+        else unlisten = un;
+      } catch {
+        /* 非 Tauri 环境：忽略拖放 */
+      }
+    })();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
+  /** 清空文本模式：输入、结果与错误一并清掉，焦点回到书写区。 */
+  const clearText = useCallback(() => {
+    setText("");
+    setResult(null);
+    setError(null);
+    pendingSensitiveText.current = null;
+    setPendingSensitive(false);
+    textareaRef.current?.focus();
+  }, []);
+
+  /** 交换源 / 目标语言。源为「自动检测」时无法交换（没有可交换的源语言）。 */
+  const swapLanguages = useCallback(() => {
+    if (sourceLang === "auto") return;
+    const prevSource = sourceLang;
+    setSourceLang(targetLang);
+    setTargetLangChoice(prevSource);
+  }, [sourceLang, targetLang]);
 
   return (
-    <div className="flex flex-col h-full bg-[var(--surface-primary)] text-[var(--text-primary)]">
+    <div className="relative overflow-hidden flex flex-col h-full bg-[var(--surface-primary)] text-[var(--text-primary)]">
       {/* ── 顶栏：模式切换 + 语言控制 ── */}
-      <header className="px-4 pt-3 pb-2 shrink-0 border-b border-[var(--border-secondary)]">
+      <header className="px-4 pt-3 pb-3 shrink-0 border-b border-[var(--border-secondary)]">
         <div
           role="tablist"
           aria-label="翻译模式"
           className="flex items-center gap-1 p-0.5 rounded-lg bg-[var(--surface-secondary)]"
+          onKeyDown={(e) =>
+            onTablistKeyDown(e, mode === "text" ? 0 : 1, 2, (i) =>
+              setMode(i === 0 ? "text" : "document")
+            )
+          }
         >
           {(
             [
@@ -367,8 +575,11 @@ export function ManualTranslateWindow() {
           ).map(([key, label]) => (
             <button
               key={key}
+              id={`workspace-mode-tab-${key}`}
               role="tab"
               aria-selected={mode === key}
+              aria-controls={`workspace-mode-panel-${key}`}
+              tabIndex={mode === key ? 0 : -1}
               type="button"
               onClick={() => setMode(key)}
               className={[
@@ -383,112 +594,172 @@ export function ManualTranslateWindow() {
           ))}
         </div>
 
-        <div className="mt-2 flex items-center gap-2">
-          <label
-            className="text-[12px] text-[var(--text-secondary)] shrink-0"
-            htmlFor="workspace-source-lang"
+        <div className="mt-3 grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-end gap-1.5">
+          <div className="min-w-0">
+            <label
+              htmlFor="workspace-source-lang"
+              className="block mb-1 px-0.5 text-[11px] font-medium text-[var(--text-tertiary)]"
+            >
+              源语言
+            </label>
+            <select
+              id="workspace-source-lang"
+              value={sourceLang}
+              onChange={(e) => setSourceLang(e.target.value)}
+              className="input-field workspace-select w-full"
+            >
+              <option value="auto">自动检测</option>
+              {SUPPORTED_LANGUAGES.map((lang) => (
+                <option key={lang.code} value={lang.code}>
+                  {lang.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <button
+            type="button"
+            onClick={swapLanguages}
+            disabled={sourceLang === "auto"}
+            aria-label="交换源语言与目标语言"
+            title={
+              sourceLang === "auto"
+                ? "先指定源语言后可交换"
+                : "交换源语言与目标语言"
+            }
+            className="mb-0.5 inline-flex items-center justify-center w-8 h-8 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--hover-bg)] hover:text-[var(--text-primary)] transition-colors disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-[var(--text-secondary)]"
           >
-            源语言
-          </label>
-          <select
-            id="workspace-source-lang"
-            value={sourceLang}
-            onChange={(e) => setSourceLang(e.target.value)}
-            className="input-field text-xs py-1.5 flex-1 min-w-0"
-          >
-            <option value="auto">自动检测</option>
-            {SUPPORTED_LANGUAGES.map((lang) => (
-              <option key={lang.code} value={lang.code}>
-                {lang.name}
-              </option>
-            ))}
-          </select>
-          <label
-            className="text-[12px] text-[var(--text-secondary)] shrink-0"
-            htmlFor="workspace-target-lang"
-          >
-            目标
-          </label>
-          <select
-            id="workspace-target-lang"
-            value={targetLang}
-            onChange={(e) => setTargetLangChoice(e.target.value)}
-            className="input-field text-xs py-1.5 flex-1 min-w-0"
-          >
-            {SUPPORTED_LANGUAGES.map((lang) => (
-              <option key={lang.code} value={lang.code}>
-                {lang.name}
-              </option>
-            ))}
-          </select>
+            <svg
+              className="w-4 h-4"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path
+                d="M2.5 5.5h10.5m0 0L10.2 2.7M13 5.5l-2.8 2.8M13.5 10.5H3m0 0l2.8-2.8M3 10.5l2.8 2.8"
+                stroke="currentColor"
+                strokeWidth="1.3"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </button>
+
+          <div className="min-w-0">
+            <label
+              htmlFor="workspace-target-lang"
+              className="block mb-1 px-0.5 text-[11px] font-medium text-[var(--text-tertiary)]"
+            >
+              目标语言
+            </label>
+            <select
+              id="workspace-target-lang"
+              value={targetLang}
+              onChange={(e) => setTargetLangChoice(e.target.value)}
+              className="input-field workspace-select w-full"
+            >
+              {SUPPORTED_LANGUAGES.map((lang) => (
+                <option key={lang.code} value={lang.code}>
+                  {lang.name}
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
       </header>
 
-      {/* ── 内容区：独立滚动 ── */}
+      {/* ── 内容区：唯一滚动容器（scroll-stable 预留滚动条槽，切模式不抖动） ── */}
       <main className="flex-1 min-h-0 scroll-stable">
         {mode === "text" ? (
-          <section className="px-4 pt-3" aria-label="文本翻译">
+          <section
+            id="workspace-mode-panel-text"
+            role="tabpanel"
+            aria-labelledby="workspace-mode-tab-text"
+            className="flex flex-col min-h-full gap-2 px-4 pt-3 pb-3"
+            aria-label="文本翻译"
+          >
             <textarea
+              ref={textareaRef}
               value={text}
               onChange={(e) => setText(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
                   e.preventDefault();
+                  if (submitting) return;
                   if (overLimit) void runLongText();
                   else void runText();
                 }
               }}
               aria-label="要翻译的文本"
-              placeholder="输入或粘贴要翻译的文本（Ctrl+Enter 翻译；超过 5000 字符会自动分段）"
-              rows={7}
-              className="input-field w-full font-normal text-[13px] leading-relaxed resize-none"
+              aria-describedby="workspace-char-count"
+              placeholder="输入或粘贴要翻译的文本…"
+              rows={3}
+              className="input-field workspace-input flex-1 min-h-[140px] w-full font-normal"
               spellCheck={false}
             />
-            <div className="pt-1 flex items-center justify-between">
+
+            <div className="flex items-center justify-between gap-2 px-0.5 min-h-[20px]">
               <span
+                id="workspace-char-count"
                 className={[
                   "text-[11px] tabular-nums",
                   overLimit
-                    ? "text-orange-500 dark:text-orange-400 font-medium"
+                    ? "text-orange-700 dark:text-orange-400 font-medium"
                     : "text-[var(--text-tertiary)]",
                 ].join(" ")}
               >
-                {charCount} 字符
+                {charCount} / {MANUAL_MAX_CHARS} 字符
                 {overLimit && " · 将按文稿分段处理"}
               </span>
+              {hasSomethingToClear && (
+                <button
+                  type="button"
+                  onClick={clearText}
+                  className="px-2 py-1 -mr-1.5 rounded-md text-[11px] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--hover-bg)] transition-colors"
+                >
+                  清空
+                </button>
+              )}
             </div>
 
-            {error && (
-              <p
-                role="alert"
-                className="mt-2 px-3 py-2.5 text-[13px] font-medium text-[var(--popup-text-primary)] leading-relaxed rounded-lg bg-[var(--surface-secondary)]"
+            {error && <ErrorBanner message={error} />}
+
+            {busy && !error && (
+              <div
+                role="status"
+                className="flex items-center gap-2 rounded-lg bg-[var(--surface-secondary)] px-3 py-2.5 text-[12.5px] text-[var(--text-secondary)]"
               >
-                {error}
-              </p>
+                <span
+                  className="w-3.5 h-3.5 rounded-full border-2 border-current border-t-transparent animate-spin"
+                  aria-hidden="true"
+                />
+                正在翻译…
+              </div>
             )}
 
-            {result && !error && (
-              <div className="mt-2">
-                <div className="px-1 pb-1.5 flex items-center gap-2">
-                  <span className="text-[11px] font-semibold text-[var(--text-secondary)] tracking-wide uppercase">
-                    {result.provider === "cache"
-                      ? "本地缓存"
-                      : `→ ${PROVIDER_LABELS[result.provider] ?? result.provider}`}
+            {!busy && result && !error && (
+              <div className="rounded-lg bg-[var(--surface-secondary)] overflow-hidden animate-fade-in shrink-0">
+                <div className="flex items-center gap-2 px-3 pt-2 pb-1">
+                  <span className="text-[11px] font-semibold tracking-wide text-[var(--text-secondary)]">
+                    译文
+                  </span>
+                  <span className="text-[11px] text-[var(--text-tertiary)]">
+                    → {providerLabel}
                   </span>
                   {result.truncated && (
-                    <span className="text-[10px] text-orange-500 dark:text-orange-400 bg-orange-50 dark:bg-orange-950/30 px-1.5 py-0.5 rounded-md font-medium">
+                    <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-md bg-orange-50 dark:bg-orange-950/30 text-orange-700 dark:text-orange-400">
                       超出部分未翻译
                     </span>
                   )}
+                  <div className="-mr-1 ml-auto">
+                    <CopyButton text={result.translated_text} label="复制译文" />
+                  </div>
                 </div>
                 <div
                   role="status"
-                  className="px-3 py-2.5 text-[13.5px] font-medium leading-[1.8] text-[var(--popup-text-primary)] rounded-lg bg-[var(--surface-secondary)] whitespace-pre-wrap break-words selectable"
+                  className="px-3 pb-3 text-[13.5px] leading-[1.8] text-[var(--text-primary)] whitespace-pre-wrap break-words selectable"
                 >
                   {result.translated_text}
-                </div>
-                <div className="pt-1.5 flex justify-end">
-                  <CopyButton text={result.translated_text} label="复制译文" />
                 </div>
               </div>
             )}
@@ -504,32 +775,105 @@ export function ManualTranslateWindow() {
             exporting={exporting}
             error={docError}
             isTerminal={isTerminal}
-            onImport={importFile}
+            dragActive={dragActive}
+            onImport={() => requestImport()}
             onPause={onPause}
             onResume={onResume}
             onCancel={onCancel}
             onRetry={onRetry}
             onExport={onExport}
-            onDiscard={onDiscard}
+            onDiscard={requestDiscard}
           />
         )}
       </main>
 
       {/* ── 底部主操作（文本模式）── */}
       {mode === "text" && (
-        <footer className="px-4 pb-4 pt-2 flex items-center gap-3 shrink-0 border-t border-[var(--border-secondary)]">
+        <footer className="px-4 py-3 flex items-center gap-3 shrink-0 border-t border-[var(--border-secondary)]">
           <button
             type="button"
-            onClick={() => (overLimit ? void runLongText() : void runText())}
-            disabled={!canSubmit || importing}
-            className="px-4 py-1.5 rounded-lg text-[12.5px] font-medium bg-[var(--system-blue)] text-white transition-all active:scale-95 shadow-sm disabled:opacity-40 disabled:cursor-not-allowed disabled:active:scale-100"
+            onClick={() => {
+              // 忙时由 aria-disabled 提示并忽略重复点击（保留焦点与标签宽度）
+              if (submitting) return;
+              if (overLimit) void runLongText();
+              else void runText();
+            }}
+            disabled={!hasText}
+            aria-disabled={submitting || undefined}
+            className={[
+              "inline-flex items-center justify-center h-9 px-5 rounded-lg text-[13px] font-medium bg-[var(--system-blue)] text-white shadow-sm transition-all hover:bg-[#0071E3] active:scale-95",
+              "disabled:opacity-40 disabled:cursor-not-allowed disabled:active:scale-100",
+              submitting ? "opacity-70 cursor-progress active:scale-100" : "",
+            ].join(" ")}
           >
-            {busy || importing ? "处理中…" : overLimit ? "分段翻译" : "翻译"}
+            {submitting && (
+              <span
+                className="w-3.5 h-3.5 mr-1.5 rounded-full border-2 border-white/40 border-t-white animate-spin"
+                aria-hidden="true"
+              />
+            )}
+            {submitting ? "处理中…" : overLimit ? "分段翻译" : "翻译"}
           </button>
-          <span className="text-[11px] text-[var(--text-tertiary)]">
-            {overLimit ? "长文本按段落处理，可暂停与续传" : "Ctrl+Enter 快速翻译"}
+          <span className="flex items-center gap-1 text-[11px] text-[var(--text-tertiary)]">
+            <kbd className={KBD_CHIP}>{isMac ? "⌘" : "Ctrl"}</kbd>
+            {!isMac && <span className="opacity-60">+</span>}
+            <kbd className={KBD_CHIP}>{isMac ? "↵" : "Enter"}</kbd>
+            <span className="ml-1">
+              {overLimit ? "分段翻译长文本" : "快速翻译"}
+            </span>
           </span>
         </footer>
+      )}
+
+      {/* 拖放落点高亮：原生拖放事件进入窗口时显示 */}
+      {dragActive && (
+        <div
+          role="status"
+          className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center bg-[var(--surface-primary)]/85 p-4"
+        >
+          <div className="w-full h-full rounded-xl border-2 border-dashed border-[var(--system-blue)] flex flex-col items-center justify-center gap-2 text-[var(--system-blue)]">
+            <svg
+              className="w-6 h-6"
+              viewBox="0 0 24 24"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path
+                d="M12 16V5m0 0L8 9m4-4 4 4M5 19h14"
+                stroke="currentColor"
+                strokeWidth="1.6"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+            <p className="text-[13px] font-medium">松开以导入文档</p>
+          </div>
+        </div>
+      )}
+
+      {confirm && (
+        <ConfirmDialog
+          title={
+            confirm.kind === "discard" ? "清除当前文稿任务？" : "导入新文档会替换当前任务"
+          }
+          description={
+            confirm.kind === "discard"
+              ? isTerminal
+                ? "当前已完成的译文将被丢弃，无法恢复。"
+                : "正在进行的翻译会被停止，已完成的译文不会保留。"
+              : "当前文稿任务将被停止并丢弃，已完成的译文不会保留。"
+          }
+          confirmLabel={confirm.kind === "discard" ? "清除任务" : "丢弃并导入"}
+          onConfirm={() => {
+            const c = confirm;
+            setConfirm(null);
+            void (async () => {
+              await discardJob();
+              if (c.kind === "replace") await importFile(c.path ?? undefined);
+            })();
+          }}
+          onCancel={() => setConfirm(null)}
+        />
       )}
 
       {docSensitive && job && (
@@ -585,6 +929,7 @@ interface DocumentPanelProps {
   exporting: boolean;
   error: string | null;
   isTerminal: boolean;
+  dragActive: boolean;
   onImport: () => void;
   onPause: () => void;
   onResume: () => void;
@@ -605,6 +950,7 @@ function DocumentPanel({
   exporting,
   error,
   isTerminal,
+  dragActive,
   onImport,
   onPause,
   onResume,
@@ -615,29 +961,85 @@ function DocumentPanel({
 }: DocumentPanelProps) {
   if (!job) {
     return (
-      <section className="px-4 pt-4" aria-label="文稿翻译">
-        <div className="rounded-xl border border-dashed border-[var(--border-primary)] px-4 py-10 text-center">
-          <p className="text-[13px] text-[var(--text-secondary)]">
-            从本机导入文档开始翻译
-          </p>
-          <p className="mt-1.5 text-[11.5px] text-[var(--text-tertiary)] leading-relaxed">
-            支持 TXT、Markdown、DOCX 与带文本层的 PDF
-            <br />
-            扫描件暂不支持 OCR；DOCX/PDF 不保留原版式
-          </p>
-          <button
-            type="button"
-            onClick={onImport}
-            disabled={importing}
-            className="mt-4 px-4 py-1.5 rounded-lg text-[12.5px] font-medium bg-[var(--system-blue)] text-white transition-all active:scale-95 shadow-sm disabled:opacity-40"
-          >
-            {importing ? "导入中…" : "选择文件…"}
-          </button>
-          {error && (
-            <p role="alert" className="mt-3 text-[12px] text-[var(--system-red)]">
-              {error}
+      <section
+        id="workspace-mode-panel-document"
+        role="tabpanel"
+        aria-labelledby="workspace-mode-tab-document"
+        className="flex flex-col min-h-full px-4 py-4"
+        aria-label="文稿翻译"
+      >
+        <div
+          className={[
+            "flex-1 min-h-[240px] flex flex-col items-center justify-center rounded-xl border border-dashed px-5 py-8 text-center transition-colors duration-200",
+            dragActive
+              ? "border-[var(--system-blue)] bg-[var(--surface-secondary)]"
+              : "border-[var(--border-primary)]",
+          ].join(" ")}
+        >
+            <div className="w-11 h-11 rounded-full bg-[var(--surface-secondary)] flex items-center justify-center text-[var(--text-secondary)]">
+              <svg
+                className="w-5 h-5"
+                viewBox="0 0 20 20"
+                fill="none"
+                aria-hidden="true"
+              >
+                <path
+                  d="M5 2.5h6.5L15 6v11.5H5V2.5Z"
+                  stroke="currentColor"
+                  strokeWidth="1.4"
+                  strokeLinejoin="round"
+                />
+                <path
+                  d="M11.5 2.5V6H15"
+                  stroke="currentColor"
+                  strokeWidth="1.4"
+                  strokeLinejoin="round"
+                />
+                <path
+                  d="M7.5 10.5h5M7.5 13h3.5"
+                  stroke="currentColor"
+                  strokeWidth="1.4"
+                  strokeLinecap="round"
+                />
+              </svg>
+            </div>
+            <p className="mt-3 text-[13px] font-medium text-[var(--text-primary)]">
+              从本机导入文档开始翻译
             </p>
-          )}
+            <p className="mt-1.5 text-[11.5px] text-[var(--text-tertiary)] leading-relaxed">
+              支持 TXT、Markdown、DOCX 与带文本层的 PDF（≤ 32 MB）
+              <br />
+              或将文件拖放到此窗口
+            </p>
+            <button
+              type="button"
+              onClick={onImport}
+              disabled={importing}
+              aria-busy={importing || undefined}
+              className="mt-4 h-8 px-4 rounded-lg text-[12.5px] font-medium bg-[var(--system-blue)] text-white shadow-sm transition-all hover:bg-[#0071E3] active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              {importing ? "导入中…" : "选择文件…"}
+            </button>
+            {importing && (
+              <p
+                role="status"
+                className="mt-3 flex items-center gap-2 text-[12px] text-[var(--text-secondary)]"
+              >
+                <span
+                  className="w-3.5 h-3.5 rounded-full border-2 border-current border-t-transparent animate-spin"
+                  aria-hidden="true"
+                />
+                正在读取并解析文档…
+              </p>
+            )}
+            <p className="mt-3 text-[11px] text-[var(--text-tertiary)]">
+              扫描件暂不支持 OCR；DOCX/PDF 不保留原版式
+            </p>
+            {error && (
+              <div className="mt-3 w-full max-w-[360px] text-left">
+                <ErrorBanner message={error} />
+              </div>
+            )}
         </div>
       </section>
     );
@@ -645,143 +1047,213 @@ function DocumentPanel({
 
   const stateLabel = STATE_LABELS[job.state];
   const canExport = job.state === "completed" || job.state === "partial";
+  const metaParts = [
+    doc?.total_chars ? `${doc.total_chars.toLocaleString("en-US")} 字符` : null,
+    `${job.translatable} 段待翻译`,
+    doc?.page_count ? `${doc.page_count} 页` : null,
+    doc?.lossy ? "不保留原版式" : null,
+  ].filter(Boolean);
 
   return (
-    <section className="px-4 pt-3 pb-4" aria-label="文稿翻译">
-      {/* 文件卡片 */}
-      <div className="rounded-lg bg-[var(--surface-secondary)] px-3 py-2.5">
-        <div className="flex items-start justify-between gap-2">
-          <div className="min-w-0">
-            <p className="text-[13px] font-medium truncate" title={job.file_name}>
+    <section
+      id="workspace-mode-panel-document"
+      role="tabpanel"
+      aria-labelledby="workspace-mode-tab-document"
+      className="px-4 pt-3 pb-4"
+      aria-label="文稿翻译"
+    >
+      {/* 固定区：文件卡片 + 任务操作。sticky 贴在滚动容器顶部 —— 阅读长译文时
+          进度、暂停/取消/导出与状态徽标始终可见，不用滚回顶部。 */}
+      <div className="sticky top-0 z-10 -mx-4 px-4 pt-3 pb-2 bg-[var(--surface-primary)]">
+        <div className="rounded-xl border border-[var(--border-secondary)] bg-[var(--surface-secondary)] p-3">
+          <div className="flex items-center gap-2">
+            <svg
+              className="w-4 h-4 shrink-0 text-[var(--text-tertiary)]"
+              viewBox="0 0 20 20"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path
+                d="M5 2.5h6.5L15 6v11.5H5V2.5Z"
+                stroke="currentColor"
+                strokeWidth="1.4"
+                strokeLinejoin="round"
+              />
+              <path
+                d="M11.5 2.5V6H15"
+                stroke="currentColor"
+                strokeWidth="1.4"
+                strokeLinejoin="round"
+              />
+            </svg>
+            <p
+              className="min-w-0 flex-1 truncate text-[13px] font-medium"
+              title={job.file_name}
+            >
               {job.file_name}
             </p>
-            <p className="mt-0.5 text-[11px] text-[var(--text-tertiary)]">
-              {doc?.page_count ? `${doc.page_count} 页 · ` : ""}
-              {job.translatable} 段待翻译 · {stateLabel}
-              {doc?.lossy && " · 不保留原版式"}
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={onDiscard}
-            className="shrink-0 px-2 py-1 rounded-md text-[11.5px] text-[var(--text-secondary)] hover:bg-[var(--hover-bg)] transition-colors"
-          >
-            清除
-          </button>
-        </div>
-
-        {/* 进度 */}
-        <div className="mt-2">
-          <div className="flex items-center justify-between text-[11px] text-[var(--text-tertiary)]">
-            <span>
-              {job.done} / {job.translatable} 段
-              {job.failed > 0 && ` · ${job.failed} 段失败`}
+            <span
+              role="status"
+              className={[
+                "inline-flex items-center gap-1.5 shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium",
+                STATE_TONES[job.state],
+              ].join(" ")}
+            >
+              {job.state === "running" && (
+                <span
+                  className="w-1.5 h-1.5 rounded-full bg-current animate-pulse"
+                  aria-hidden="true"
+                />
+              )}
+              {stateLabel}
             </span>
-            <span className="tabular-nums">{job.progress}%</span>
+            <button
+              type="button"
+              onClick={onDiscard}
+              title="清除任务并丢弃译文"
+              className="shrink-0 px-2 py-1 -mr-1 rounded-md text-[11.5px] text-[var(--text-secondary)] hover:bg-[var(--hover-bg)] hover:text-[var(--text-primary)] transition-colors"
+            >
+              清除
+            </button>
           </div>
-          <div
-            role="progressbar"
-            aria-valuenow={job.progress}
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-label="翻译进度"
-            className="mt-1 h-1.5 rounded-full bg-[var(--bg-tertiary)] overflow-hidden"
-          >
-            <div
-              className="h-full bg-[var(--system-blue)] transition-[width] duration-200"
-              style={{ width: `${job.progress}%` }}
-            />
-          </div>
-        </div>
 
-        {/* 任务操作 */}
-        <div className="mt-2.5 flex flex-wrap items-center gap-2">
-          {job.state === "running" && (
-            <button
-              type="button"
-              onClick={onPause}
-              className="px-2.5 py-1 rounded-md text-[11.5px] font-medium bg-[var(--surface-primary)] border border-[var(--border-primary)] hover:bg-[var(--hover-bg)] transition-colors"
+          <p className="mt-1.5 text-[11px] text-[var(--text-tertiary)]">
+            {metaParts.join(" · ")}
+          </p>
+
+          {/* 进度 */}
+          <div className="mt-2.5">
+            <div className="flex items-center justify-between text-[11px] text-[var(--text-tertiary)]">
+              <span className="tabular-nums">
+                {job.done} / {job.translatable} 段
+                {job.failed > 0 && ` · ${job.failed} 段失败`}
+              </span>
+              <span className="tabular-nums font-medium text-[var(--text-secondary)]">
+                {job.progress}%
+              </span>
+            </div>
+            <div
+              role="progressbar"
+              aria-valuenow={job.progress}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuetext={`已完成 ${job.done} / ${job.translatable} 段`}
+              aria-label="翻译进度"
+              className="mt-1.5 h-1.5 rounded-full bg-[var(--bg-tertiary)] overflow-hidden"
             >
-              暂停
-            </button>
-          )}
+              <div
+                className="h-full rounded-full bg-[var(--system-blue)] transition-[width] duration-200"
+                style={{ width: `${job.progress}%` }}
+              />
+            </div>
+          </div>
+
+          {/* 任务操作 */}
+          <div className="mt-2.5 flex flex-wrap items-center gap-2">
+            {job.state === "running" && (
+              <button type="button" onClick={onPause} className={BTN_SECONDARY}>
+                暂停
+              </button>
+            )}
+            {job.state === "paused" && (
+              <button type="button" onClick={onResume} className={BTN_PRIMARY}>
+                继续
+              </button>
+            )}
+            {!isTerminal && (
+              <button type="button" onClick={onCancel} className={BTN_DANGER}>
+                取消
+              </button>
+            )}
+            {job.failed > 0 && (
+              <button type="button" onClick={onRetry} className={BTN_SECONDARY}>
+                重试失败段
+              </button>
+            )}
+            {canExport && (
+              <button
+                type="button"
+                onClick={onExport}
+                disabled={exporting}
+                aria-busy={exporting || undefined}
+                className={BTN_PRIMARY}
+              >
+                {exporting ? "导出中…" : "导出译文"}
+              </button>
+            )}
+          </div>
           {job.state === "paused" && (
-            <button
-              type="button"
-              onClick={onResume}
-              className="px-2.5 py-1 rounded-md text-[11.5px] font-medium bg-[var(--system-blue)] text-white"
-            >
-              继续
-            </button>
+            <p className="mt-2 text-[11px] text-[var(--text-secondary)]">
+              已暂停；继续后从下一段接着翻译，已完成的段落不会重译。
+            </p>
           )}
-          {!isTerminal && (
-            <button
-              type="button"
-              onClick={onCancel}
-              className="px-2.5 py-1 rounded-md text-[11.5px] font-medium text-[var(--system-red)] hover:bg-[var(--hover-bg)] transition-colors"
-            >
-              取消
-            </button>
+          {job.state === "cancelled" && (
+            <p className="mt-2 text-[11px] text-[var(--text-secondary)]">
+              已取消；已完成的段落仍可查看。
+            </p>
           )}
-          {job.failed > 0 && (
-            <button
-              type="button"
-              onClick={onRetry}
-              className="px-2.5 py-1 rounded-md text-[11.5px] font-medium bg-[var(--surface-primary)] border border-[var(--border-primary)] hover:bg-[var(--hover-bg)] transition-colors"
-            >
-              重试失败段
-            </button>
+          {job.state === "failed" && job.failed === 0 && (
+            <p className="mt-2 text-[11px] text-red-600 dark:text-red-400">
+              任务未能完成，可清除后重新导入。
+            </p>
           )}
-          {canExport && (
-            <button
-              type="button"
-              onClick={onExport}
-              disabled={exporting}
-              className="px-2.5 py-1 rounded-md text-[11.5px] font-medium bg-[var(--system-blue)] text-white disabled:opacity-40"
-            >
-              {exporting ? "导出中…" : "导出译文"}
-            </button>
+          {job.state === "partial" && (
+            <p className="mt-2 text-[11px] text-orange-700 dark:text-orange-400">
+              部分段落未翻译成功，导出的译文会标注这些段落
+            </p>
           )}
         </div>
-        {job.state === "partial" && (
-          <p className="mt-1.5 text-[11px] text-orange-600 dark:text-orange-400">
-            部分段落未翻译成功，导出的译文会标注这些段落
-          </p>
-        )}
+        {error && <ErrorBanner message={error} className="mt-2" />}
       </div>
 
-      {/* 阅读区：译文 / 原文 / 对照 */}
+      {/* 阅读区：译文 / 原文 / 对照（随 main 滚动，上方文件卡片 sticky 固定） */}
       {segments.length > 0 && (
-        <div className="mt-3">
-          <div
-            role="tablist"
-            aria-label="阅读方式"
-            className="flex items-center gap-1 mb-2"
-          >
-            {(
-              [
-                ["translated", "译文"],
-                ["source", "原文"],
-                ["compare", "对照"],
-              ] as const
-            ).map(([key, label]) => (
-              <button
-                key={key}
-                role="tab"
-                aria-selected={viewMode === key}
-                type="button"
-                onClick={() => setViewMode(key)}
-                className={[
-                  "px-2.5 py-1 rounded-md text-[11.5px] font-medium transition-colors",
-                  viewMode === key
-                    ? "bg-[var(--surface-tertiary)] text-[var(--text-primary)]"
-                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]",
-                ].join(" ")}
-              >
-                {label}
-              </button>
-            ))}
-            <div className="ml-auto">
+        <div className="mt-2 border-t border-[var(--border-secondary)]">
+          <div className="pt-2.5 pb-2 flex items-center gap-2">
+            <div
+              role="tablist"
+              aria-label="阅读方式"
+              className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-[var(--surface-secondary)]"
+              onKeyDown={(e) =>
+                onTablistKeyDown(
+                  e,
+                  viewMode === "translated" ? 0 : viewMode === "source" ? 1 : 2,
+                  3,
+                  (i) => setViewMode(i === 0 ? "translated" : i === 1 ? "source" : "compare")
+                )
+              }
+            >
+              {(
+                [
+                  ["translated", "译文"],
+                  ["source", "原文"],
+                  ["compare", "对照"],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  id={`workspace-view-tab-${key}`}
+                  role="tab"
+                  aria-selected={viewMode === key}
+                  aria-controls="workspace-view-panel"
+                  tabIndex={viewMode === key ? 0 : -1}
+                  type="button"
+                  onClick={() => setViewMode(key)}
+                  className={[
+                    "px-2.5 py-1 rounded-md text-[11.5px] font-medium transition-colors",
+                    viewMode === key
+                      ? "bg-[var(--surface-primary)] text-[var(--text-primary)] shadow-sm"
+                      : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]",
+                  ].join(" ")}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <span className="text-[11px] tabular-nums text-[var(--text-tertiary)]">
+              {segments.length} 段
+            </span>
+            <div className="-mr-1 ml-auto">
               <CopyButton
                 text={segments
                   .map((s) => s.translated_text ?? s.source_text)
@@ -791,49 +1263,70 @@ function DocumentPanel({
             </div>
           </div>
 
-          <div className="space-y-2">
-            {segments.map((seg) => (
-              <article
-                key={seg.index}
-                className="rounded-lg bg-[var(--surface-secondary)] px-3 py-2"
-              >
-                {seg.status === "failed" && (
-                  <p className="mb-1 text-[10.5px] text-[var(--system-red)]">
-                    此段翻译失败{seg.error_code ? `（${seg.error_code}）` : ""}
-                  </p>
-                )}
-                {viewMode !== "source" && seg.translated_text && (
-                  <p className="text-[13px] leading-[1.8] whitespace-pre-wrap break-words selectable">
-                    {seg.translated_text}
-                  </p>
-                )}
-                {viewMode === "translated" && !seg.translated_text && (
-                  <p className="text-[12px] text-[var(--text-tertiary)]">
-                    {seg.status === "preserved" ? "（结构标记，保留原文）" : "（待翻译）"}
-                  </p>
-                )}
-                {(viewMode === "source" || viewMode === "compare") && (
-                  <p
-                    className={[
-                      "text-[12.5px] leading-[1.75] whitespace-pre-wrap break-words selectable",
-                      viewMode === "compare"
-                        ? "mt-1.5 pt-1.5 border-t border-[var(--border-tertiary)] text-[var(--text-secondary)]"
-                        : "",
-                    ].join(" ")}
-                  >
-                    {seg.source_text}
-                  </p>
-                )}
-              </article>
-            ))}
+          <div
+            id="workspace-view-panel"
+            role="tabpanel"
+            aria-labelledby={`workspace-view-tab-${viewMode}`}
+            className="space-y-2"
+          >
+            {segments.map((seg) => {
+              const copyText =
+                viewMode === "source" ? seg.source_text : seg.translated_text;
+              return (
+                <article
+                  key={seg.index}
+                  className="rounded-lg bg-[var(--surface-secondary)] px-3 py-2.5"
+                >
+                  <div className="flex items-start gap-1.5">
+                    <div className="min-w-0 flex-1">
+                      {seg.status === "failed" && (
+                        <p className="mb-1 text-[10.5px] font-medium text-red-600 dark:text-red-400">
+                          此段翻译失败{seg.error_code ? `（${seg.error_code}）` : ""}
+                        </p>
+                      )}
+                      {viewMode !== "source" && seg.translated_text && (
+                        <p className="text-[13px] leading-[1.8] text-[var(--text-primary)] whitespace-pre-wrap break-words selectable">
+                          {seg.translated_text}
+                        </p>
+                      )}
+                      {viewMode === "translated" && !seg.translated_text && (
+                        <p className="text-[12px] text-[var(--text-tertiary)]">
+                          {seg.status === "preserved"
+                            ? "（结构标记，保留原文）"
+                            : seg.status === "failed"
+                              ? "（未翻译）"
+                              : "（待翻译）"}
+                        </p>
+                      )}
+                      {(viewMode === "source" || viewMode === "compare") && (
+                        <p
+                          className={[
+                            "text-[12.5px] leading-[1.75] whitespace-pre-wrap break-words selectable",
+                            viewMode === "compare"
+                              ? "mt-1.5 pt-1.5 border-t border-[var(--border-tertiary)] text-[var(--text-secondary)]"
+                              : "text-[var(--text-primary)]",
+                          ].join(" ")}
+                        >
+                          {seg.source_text}
+                        </p>
+                      )}
+                    </div>
+                    {copyText && (
+                      <CopyButton
+                        compact
+                        text={copyText}
+                        label={`第 ${seg.index + 1} 段${
+                          viewMode === "source" ? "原文" : "译文"
+                        }`}
+                        className="-mr-1 -mt-1 shrink-0"
+                      />
+                    )}
+                  </div>
+                </article>
+              );
+            })}
           </div>
         </div>
-      )}
-
-      {error && (
-        <p role="alert" className="mt-2 text-[12px] text-[var(--system-red)]">
-          {error}
-        </p>
       )}
     </section>
   );
