@@ -6,6 +6,18 @@
 # 与 release.yml 的分工：
 #   - ci.yml：快速反馈，验证代码质量与可构建性（无产物发布）
 #   - release.yml：仅在 v* tag 触发，构建签名安装包并发布到 GitHub Releases
+#
+# ── 关于 macOS runner 名额 ──────────────────────────────────────────────────
+# GitHub 托管的 macOS arm64 runner 容量紧张，排队中的 job 会因多次分配失败被
+# 直接取消（annotation: "The job was not acquired by Runner of type hosted even
+# after multiple attempts"）。这类 job 一个 step 都没跑过，代码实际未被检查，
+# 但整个运行仍被判失败。
+#
+# 因此本工作流只在真正需要 macOS 的地方申请 macOS runner：
+#   - 与平台无关的检查（前端构建、cargo fmt）不跑 macOS；
+#   - macOS 侧的 clippy、单元测试与 release 构建合并进一个 job，一次运行只占
+#     一个 macOS 名额，而不是三个。
+# 残余的抢不到 runner 的情况由 ci-retry.yml 自动重跑兜底。
 
 name: CI
 
@@ -25,13 +37,16 @@ permissions:
 
 jobs:
   # ── 前端检查 ─────────────────────────────────────────────────────────────
+  # 前端工具链（Node / TypeScript / Vite / Vitest）与操作系统无关：
+  # ubuntu 的大小写敏感文件系统能捕获导入路径大小写错误，
+  # Windows 覆盖路径分隔符与 CRLF 差异。macOS 前端构建不提供额外信号。
   frontend:
     name: Frontend (type-check + build)
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
 
     steps:
       - name: Checkout
@@ -56,14 +71,11 @@ jobs:
         run: npm run build
 
   # ── Rust 格式检查 ─────────────────────────────────────────────────────────
-  # cargo fmt --check 是纯格式检查，不需要编译，任何平台都能秒级完成。
+  # cargo fmt --check 是纯格式检查，不编译、不依赖平台，rustfmt 输出在各平台
+  # 完全一致，因此只跑一次 ubuntu。
   rust-fmt:
     name: Rust fmt
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout
@@ -77,20 +89,11 @@ jobs:
       - name: Check formatting
         run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
 
-  # ── Rust lint ─────────────────────────────────────────────────────────────
-  # cargo clippy 需要完整编译。本项目支持 Windows 与 macOS 双平台，
-  # 因此 clippy 在两个目标平台上各跑一次，确保平台特定代码路径都能通过。
-  rust-clippy:
-    name: Rust clippy (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-          - os: macos-latest
-            target: aarch64-apple-darwin
+  # ── Windows：clippy / 单测 / release 构建 ─────────────────────────────────
+  # Windows runner 供给充足，保持拆分成独立 job 以并行缩短反馈时间。
+  rust-windows:
+    name: Rust clippy (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
 
     steps:
       - name: Checkout
@@ -99,7 +102,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@1.99.0
         with:
-          targets: ${{ matrix.target }}
+          targets: x86_64-pc-windows-msvc
           components: clippy
 
       - name: Cache Cargo
@@ -111,33 +114,18 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             src-tauri/target/
-          key: ${{ matrix.os }}-clippy-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
+          key: windows-clippy-x86_64-pc-windows-msvc-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ matrix.os }}-clippy-${{ matrix.target }}-
+            windows-clippy-x86_64-pc-windows-msvc-
 
       - name: Clippy lint
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }} -- -D warnings
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc -- -D warnings
 
-  # ── Rust 测试 ─────────────────────────────────────────────────────────────
-  # cargo test 此前不在任何 workflow 里 —— 203 个单元测试从未被 CI 把关，
-  # flaky 的落盘测试因此长期隐身。
-  #
-  # 无需 npm 步骤：已实测删掉 dist/ 后 cargo test --lib 仍编译通过，
-  # generate_context! 不依赖已构建的前端产物。
-  #
-  # 目标平台各跑一次：Windows 特有路径（剪贴板序列号、弹窗几何）需要在
-  # 真平台上有覆盖。
-  rust-test:
-    name: Rust tests (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-          - os: macos-latest
-            target: aarch64-apple-darwin
+  rust-test-windows:
+    name: Rust tests (x86_64-pc-windows-msvc)
+    # 无需 npm 步骤：已实测删掉 dist/ 后 cargo test --lib 仍编译通过，
+    # generate_context! 不依赖已构建的前端产物。
+    runs-on: windows-latest
 
     steps:
       - name: Checkout
@@ -155,28 +143,19 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             src-tauri/target/
-          key: ${{ matrix.os }}-test-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
+          key: windows-test-x86_64-pc-windows-msvc-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ matrix.os }}-test-${{ matrix.target }}-
+            windows-test-x86_64-pc-windows-msvc-
 
       - name: Run unit tests
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib
 
-  # ── 构建验证 ─────────────────────────────────────────────────────────────
-  build-verify:
-    name: Build verification (${{ matrix.target }})
+  build-verify-windows:
+    name: Build verification (x86_64-pc-windows-msvc)
     # PR 也运行完整构建：release 模式（panic="abort" + LTO + codegen-units=1）
     # 与 debug 模式的代码生成差异只有 cargo build --release 能暴露，
-    # 此前 PR 只跑快速检查，破坏 release 构建的改动可以直接合进 main
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-          - os: macos-latest
-            target: aarch64-apple-darwin
+    # 此前 PR 只跑快速检查，破坏 release 构建的改动可以直接合进 main。
+    runs-on: windows-latest
 
     steps:
       - name: Checkout
@@ -191,7 +170,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@1.99.0
         with:
-          targets: ${{ matrix.target }}
+          targets: x86_64-pc-windows-msvc
 
       - name: Cache Cargo
         uses: actions/cache@v6
@@ -202,9 +181,9 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             src-tauri/target/
-          key: ${{ matrix.os }}-build-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
+          key: windows-build-x86_64-pc-windows-msvc-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ matrix.os }}-build-${{ matrix.target }}-
+            windows-build-x86_64-pc-windows-msvc-
 
       - name: Install frontend dependencies
         run: npm ci
@@ -222,4 +201,71 @@ jobs:
           fi
 
       - name: Build Tauri app (verify only)
-        run: cd src-tauri && cargo build --release --target ${{ matrix.target }}
+        run: cd src-tauri && cargo build --release --target x86_64-pc-windows-msvc
+
+  # ── macOS：clippy / 单测 / release 构建合并为一个 job ─────────────────────
+  # 三个检查合并的原因见文件头：macOS arm64 runner 名额紧张，每次运行只申请一个，
+  # 抢不到的概率随之大幅下降。步骤仍然分开，失败时能看出是哪一项没过。
+  #
+  # macOS 特有路径（剪贴板序列号、光标坐标、弹窗几何、原生外链打开）必须在
+  # 真 macOS 上编译并运行，不能只靠 Windows 的 cfg 分支覆盖。
+  macos:
+    name: macOS checks (aarch64-apple-darwin)
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.99.0
+        with:
+          targets: aarch64-apple-darwin
+          components: clippy
+
+      - name: Cache Cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            src-tauri/target/
+          key: macos-rust-aarch64-apple-darwin-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            macos-rust-aarch64-apple-darwin-
+
+      # clippy 与单测使用同一个 --target，产物落在同一目录，第二次编译几乎全命中缓存。
+      # 两步都加 success() || failure()：lint 与测试互相独立，一次运行应同时给出两个结论，
+      # 而不是前一步失败就把后一步跳掉、等下一轮才发现。
+      - name: Clippy lint
+        if: success() || failure()
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --target aarch64-apple-darwin -- -D warnings
+
+      - name: Run unit tests
+        if: success() || failure()
+        run: cargo test --manifest-path src-tauri/Cargo.toml --target aarch64-apple-darwin --lib
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Verify version sync
+        run: |
+          PKG_VER=$(node -p "require('./package.json').version")
+          TAURI_VER=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          CARGO_VER=$(grep '^version' src-tauri/Cargo.toml | head -1 | sed 's/version = "\(.*\)"/\1/')
+          echo "package.json: $PKG_VER | tauri.conf.json: $TAURI_VER | Cargo.toml: $CARGO_VER"
+          if [ "$PKG_VER" != "$TAURI_VER" ] || [ "$PKG_VER" != "$CARGO_VER" ]; then
+            echo "ERROR: Version mismatch — all three files must agree"
+            exit 1
+          fi
+
+      - name: Build Tauri app (verify only)
+        run: cd src-tauri && cargo build --release --target aarch64-apple-darwin
