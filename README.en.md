@@ -151,7 +151,7 @@ QuickTranslate is built to the standard of **long-running resident software**: f
 | Rapid consecutive copies | Only the last copy is ever shown — a late stale result can never overwrite fresh content |
 | Long-running sessions | Stable memory and resource footprint; bounded write queues that don't grow with uptime |
 
-**Engineering assurance**: core fault paths are covered by 220+ unit tests; CI runs frontend builds, Rust tests and static checks (`clippy -D warnings`) on Linux / Windows / macOS; release artifacts are built and signed automatically by GitHub Actions, with the update manifest generated as part of the pipeline.
+**Engineering assurance**: core fault paths are covered by 220+ unit tests; CI runs frontend builds, Rust tests and static checks (`clippy -D warnings`) on Linux / Windows / macOS, with platform-independent checks kept off the capacity-constrained macOS runners; release artifacts are built and signed automatically by GitHub Actions, with the update manifest generated as part of the pipeline.
 
 ---
 

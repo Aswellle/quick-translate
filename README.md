@@ -151,7 +151,7 @@ QuickTranslate 按**长期常驻软件**的标准设计：外部服务、网络�
 | 连续快速复制多段 | 永远只显示最后一次的结果，迟到的旧译文不会覆盖新内容 |
 | 长时间挂机 | 内存与资源占用稳定，写入队列有界，不随使用时长膨胀 |
 
-**工程保障**：核心故障路径由 220+ 单元测试覆盖；CI 在 Linux / Windows / macOS 三平台跑前端构建、Rust 测试与静态检查（`clippy -D warnings`）；发布产物由 GitHub Actions 自动构建并签名，更新清单自动生成。
+**工程保障**：核心故障路径由 220+ 单元测试覆盖；CI 在 Linux / Windows / macOS 三平台跑前端构建、Rust 测试与静态检查（`clippy -D warnings`），其中与平台无关的检查不占用 macOS 名额；发布产物由 GitHub Actions 自动构建并签名，更新清单自动生成。
 
 ---
 

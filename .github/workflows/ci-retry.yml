@@ -1,0 +1,71 @@
+# .github/workflows/ci-retry.yml
+# GitHub 托管 macOS arm64 runner 容量紧张时，排队中的 job 会因多次分配失败被直接取消：
+#
+#   The job was not acquired by Runner of type hosted even after multiple attempts
+#   Due to capacity constraints, jobs targeting macOS arm64 runners may experience
+#   longer queue times.
+#
+# 这类 job 的 runner_name 为空、steps 为空 —— 一个 step 都没跑过，代码实际未被检查，
+# 但整个 CI 运行仍被判失败（2026-12-14、2026-12-17、2026-12-18 的 main 运行均如此）。
+#
+# 本工作流监听 CI 完成事件，只在「所有未成功的 job 都从未分配到 runner」时重跑，
+# 最多重跑 2 次。任何一个真正跑过并失败的 job 都视为代码/测试失败，保持红色。
+
+name: CI retry
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+
+# 同一个 CI 运行只允许一个重跑任务，避免重复触发
+concurrency:
+  group: ci-retry-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  rerun-infra-cancelled:
+    name: Rerun jobs cancelled before runner acquisition
+    if: github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Rerun when no runner was ever acquired
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+
+          attempt=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq '.run_attempt')
+          echo "run $RUN_ID attempt $attempt"
+          if [ "$attempt" -ge 3 ]; then
+            echo "已达最大重跑次数（2 次），不再自动重跑"
+            exit 0
+          fi
+
+          jobs=$(gh api --paginate "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?per_page=100")
+
+          # 从未分配到 runner 的 job：runner_name 为空，且没有任何 step 记录。
+          # 只要存在一个真正执行过并失败的 job，就是真实失败，不重跑。
+          acquired=$(printf '%s' "$jobs" | jq -s '[.[].jobs[] | select(.conclusion != "success") | select((.runner_name // "") != "" or ((.steps // []) | length) > 0)] | length')
+          not_acquired=$(printf '%s' "$jobs" | jq -s '[.[].jobs[] | select(.conclusion != "success") | select((.runner_name // "") == "" and ((.steps // []) | length) == 0)] | length')
+
+          echo "未分配 runner 的失败 job：$not_acquired 个；真实失败 job：$acquired 个"
+          if [ "$acquired" -ne 0 ]; then
+            echo "存在真实失败的 job，保留失败状态，不自动重跑"
+            exit 0
+          fi
+          if [ "$not_acquired" -eq 0 ]; then
+            echo "没有需要重跑的 job"
+            exit 0
+          fi
+
+          gh run rerun "$RUN_ID" --failed
+          echo "已提交重跑"
