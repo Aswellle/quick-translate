@@ -643,6 +643,43 @@ select.input-field {
   cursor: pointer;
 }
 
+/* ── 翻译工作区（#manual）专用控件 ──
+   工作区是 520px 宽的窄面板，通用 input-field 的 14px 字号 / 0.4rem 内边距
+   在语言选择行里偏挤。这里另立两条更紧凑的规则（不复用 .input-field 的
+   尺寸），视觉上把「选择器」降为轻量 chip、把 textarea 抬为整块书写面。 */
+textarea.workspace-input {
+  padding: 0.75rem 0.875rem;
+  font-size: 13px;
+  line-height: 1.75;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-secondary);
+  background-color: var(--surface-secondary);
+  resize: none;
+}
+textarea.workspace-input:focus {
+  outline: none;
+  background-color: var(--surface-primary);
+  border-color: var(--system-blue);
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+select.workspace-select {
+  height: 2rem;
+  padding: 0 1.9rem 0 0.625rem;
+  font-size: 12.5px;
+  line-height: 1.2;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background-color: var(--surface-secondary);
+  transition: border-color 150ms, background-color 150ms, box-shadow 150ms;
+}
+select.workspace-select:hover { border-color: var(--border-primary); }
+select.workspace-select:focus {
+  outline: none;
+  background-color: var(--surface-primary);
+  border-color: var(--system-blue);
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
 /* ============================================================
    Buttons
    ============================================================ */
