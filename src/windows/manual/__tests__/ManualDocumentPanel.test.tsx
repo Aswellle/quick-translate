@@ -1,0 +1,302 @@
+// src/windows/manual/__tests__/ManualDocumentPanel.test.tsx
+// 文稿工作区面板的交互契约：
+// - 模式标签 / 阅读方式标签支持方向键切换（ARIA tabs）
+// - 空状态给出格式与拖放提示
+// - 导入后展示文件卡片（文件名 / 字符数 / 段数 / 页数 / 状态）
+// - 进度事件驱动分段流式刷新；每段有独立的复制按钮
+// - 清除有进展的任务前必须确认
+// - 原生拖放事件导入文档并切到文稿模式
+
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createRoot, type Root } from "react-dom/client";
+import { act } from "react";
+import { ManualTranslateWindow } from "../ManualTranslateWindow";
+import { useConfigStore } from "@/stores/configStore";
+import type {
+  DocumentJobSnapshot,
+  DocumentSegmentView,
+  ImportedDocumentInfo,
+} from "@/lib/commands";
+
+vi.mock("@/lib/commands", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/commands")>();
+  return {
+    ...actual,
+    translateText: vi.fn(),
+    pickDocumentFile: vi.fn(),
+    importDocumentFromPath: vi.fn(),
+    createTextDocumentJob: vi.fn(),
+    startDocumentJob: vi.fn(async () => undefined),
+    pauseDocumentJob: vi.fn(async () => true),
+    resumeDocumentJob: vi.fn(async () => undefined),
+    cancelDocumentJob: vi.fn(async () => undefined),
+    retryDocumentJob: vi.fn(async () => true),
+    getDocumentJob: vi.fn(),
+    getDocumentSegments: vi.fn(async () => []),
+    listDocumentJobs: vi.fn(async () => []),
+    discardDocumentJob: vi.fn(async () => true),
+    exportDocumentToFile: vi.fn(),
+    copyToClipboard: vi.fn(async () => undefined),
+  };
+});
+
+// vi.hoisted：vi.mock 工厂提升到文件顶部，直接引用顶层 const 会落进 TDZ
+const { listeners, dragHandlers } = vi.hoisted(() => ({
+  listeners: new Map<string, (e: unknown) => void>(),
+  dragHandlers: [] as Array<(e: unknown) => void>,
+}));
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: async (event: string, cb: (e: unknown) => void) => {
+    listeners.set(event, cb);
+    return () => {};
+  },
+}));
+
+vi.mock("@tauri-apps/api/webviewWindow", () => ({
+  getCurrentWebviewWindow: () => ({
+    onDragDropEvent: async (cb: (e: unknown) => void) => {
+      dragHandlers.push(cb);
+      return () => {};
+    },
+  }),
+}));
+
+import {
+  pickDocumentFile,
+  importDocumentFromPath,
+  getDocumentSegments,
+  discardDocumentJob,
+  copyToClipboard,
+} from "@/lib/commands";
+
+const mockedPick = vi.mocked(pickDocumentFile);
+const mockedImport = vi.mocked(importDocumentFromPath);
+const mockedSegments = vi.mocked(getDocumentSegments);
+const mockedDiscard = vi.mocked(discardDocumentJob);
+const mockedCopy = vi.mocked(copyToClipboard);
+
+const INFO: ImportedDocumentInfo = {
+  job_id: "job-1",
+  file_name: "report.docx",
+  format: "docx",
+  page_count: 3,
+  total_segments: 4,
+  translatable_segments: 3,
+  total_chars: 1234,
+  lossy: true,
+};
+
+function snap(over: Partial<DocumentJobSnapshot> = {}): DocumentJobSnapshot {
+  return {
+    job_id: "job-1",
+    revision: 1,
+    state: "pending",
+    total: 4,
+    translatable: 3,
+    done: 0,
+    failed: 0,
+    progress: 0,
+    file_name: "report.docx",
+    target_lang: "zh",
+    ...over,
+  };
+}
+
+/** 冲刷微任务与 setTimeout(0)：动态 import 与 IPC Promise 都靠它落定。 */
+async function flush() {
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 0));
+  });
+}
+
+function clickByText(container: HTMLElement, text: string) {
+  const button = Array.from(container.querySelectorAll("button")).find(
+    (b) => (b.textContent ?? "").trim() === text
+  );
+  expect(button, `按钮「${text}」必须存在`).toBeTruthy();
+  act(() => {
+    button!.click();
+  });
+}
+
+describe("ManualTranslateWindow 文稿面板", () => {
+  let container: HTMLElement;
+  let root: Root;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    listeners.clear();
+    dragHandlers.length = 0;
+    useConfigStore.setState({ config: null, isLoaded: false });
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    // 卸载并移出容器：多个用例共用 document 时，残留的同名 id 会让
+    // querySelector("#id") 命中旧节点而返回 null。
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+  });
+
+  function render() {
+    act(() => {
+      root.render(<ManualTranslateWindow />);
+    });
+  }
+
+  function openDocumentTab() {
+    const tab = container.querySelector("#workspace-mode-tab-document") as
+      | HTMLButtonElement
+      | null;
+    expect(tab, "文稿模式标签必须存在").toBeTruthy();
+    act(() => {
+      tab!.click();
+    });
+  }
+
+  function emitProgress(payload: DocumentJobSnapshot) {
+    const handler = listeners.get("document-progress");
+    expect(handler, "document-progress 监听器必须已注册").toBeTruthy();
+    act(() => {
+      handler!({ payload, event: "document-progress", id: 0, channel: null });
+    });
+  }
+
+  it("模式标签支持方向键切换并维护 aria-selected / tabIndex", () => {
+    render();
+    const textTab = container.querySelector("#workspace-mode-tab-text") as HTMLButtonElement;
+    expect(textTab.getAttribute("aria-selected")).toBe("true");
+    expect(textTab.tabIndex).toBe(0);
+
+    act(() => {
+      textTab.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true })
+      );
+    });
+    const docTab = container.querySelector("#workspace-mode-tab-document") as HTMLButtonElement;
+    expect(docTab.getAttribute("aria-selected")).toBe("true");
+    expect(docTab.tabIndex).toBe(0);
+    expect(textTab.tabIndex).toBe(-1);
+    expect(document.activeElement).toBe(docTab);
+  });
+
+  it("空状态展示格式、大小与拖放提示", () => {
+    render();
+    openDocumentTab();
+    expect(container.textContent).toContain("或将文件拖放到此窗口");
+    expect(container.textContent).toContain("≤ 32 MB");
+    expect(container.textContent).toContain("扫描件暂不支持 OCR");
+    expect(container.textContent).toContain("选择文件…");
+  });
+
+  it("选择文件后展示文件卡片：字符数、段数、页数与状态", async () => {
+    mockedPick.mockResolvedValue("C:/docs/report.docx");
+    mockedImport.mockResolvedValue(INFO);
+    render();
+    openDocumentTab();
+    clickByText(container, "选择文件…");
+    await flush();
+
+    expect(mockedImport).toHaveBeenCalledWith("C:/docs/report.docx", "zh", undefined);
+    expect(container.textContent).toContain("report.docx");
+    expect(container.textContent).toContain("1,234 字符");
+    expect(container.textContent).toContain("3 段待翻译");
+    expect(container.textContent).toContain("3 页");
+    expect(container.textContent).toContain("不保留原版式");
+    expect(container.textContent).toContain("待开始");
+  });
+
+  it("进度事件驱动分段流式刷新，每段有独立复制按钮", async () => {
+    mockedPick.mockResolvedValue("C:/docs/report.docx");
+    mockedImport.mockResolvedValue(INFO);
+    const views: DocumentSegmentView[] = [
+      {
+        index: 0,
+        status: "done",
+        source_text: "Hello",
+        translated_text: "你好",
+        error_code: null,
+      },
+      {
+        index: 1,
+        status: "pending",
+        source_text: "World",
+        translated_text: null,
+        error_code: null,
+      },
+    ];
+    mockedSegments.mockResolvedValue(views);
+
+    render();
+    openDocumentTab();
+    clickByText(container, "选择文件…");
+    await flush();
+
+    emitProgress(snap({ revision: 2, state: "running", done: 1, progress: 33 }));
+    await flush();
+
+    expect(mockedSegments).toHaveBeenCalledWith("job-1");
+    expect(container.textContent).toContain("你好");
+    expect(container.textContent).toContain("33%");
+
+    const segCopy = container.querySelector('button[aria-label="复制第 1 段译文"]');
+    expect(segCopy, "第 1 段复制按钮必须存在").toBeTruthy();
+    await act(async () => {
+      (segCopy as HTMLButtonElement).click();
+    });
+    expect(mockedCopy).toHaveBeenCalledWith("你好");
+  });
+
+  it("清除有进展的任务前弹出确认，确认后丢弃并回到空状态", async () => {
+    mockedPick.mockResolvedValue("C:/docs/report.docx");
+    mockedImport.mockResolvedValue(INFO);
+    render();
+    openDocumentTab();
+    clickByText(container, "选择文件…");
+    await flush();
+
+    emitProgress(snap({ revision: 2, state: "running", done: 1, progress: 33 }));
+    await flush();
+
+    clickByText(container, "清除");
+    expect(mockedDiscard).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("清除当前文稿任务？");
+
+    clickByText(container, "清除任务");
+    await flush();
+    expect(mockedDiscard).toHaveBeenCalledWith("job-1");
+    expect(container.textContent).toContain("从本机导入文档开始翻译");
+  });
+
+  it("拖放文件：悬停显示落点提示，松开即导入并切到文稿模式", async () => {
+    mockedImport.mockResolvedValue(INFO);
+    render();
+    await flush();
+    expect(dragHandlers.length).toBeGreaterThan(0);
+    const onDrag = dragHandlers[dragHandlers.length - 1];
+
+    act(() => {
+      onDrag({
+        payload: { type: "enter", paths: ["C:/docs/a.txt"], position: { x: 0, y: 0 } },
+      });
+    });
+    expect(container.textContent).toContain("松开以导入文档");
+
+    act(() => {
+      onDrag({
+        payload: { type: "drop", paths: ["C:/docs/a.txt"], position: { x: 0, y: 0 } },
+      });
+    });
+    await flush();
+
+    expect(mockedImport).toHaveBeenCalledWith("C:/docs/a.txt", "zh", undefined);
+    expect(container.textContent).toContain("report.docx");
+    expect(container.querySelector("#workspace-mode-tab-document")!.getAttribute("aria-selected")).toBe("true");
+  });
+});
