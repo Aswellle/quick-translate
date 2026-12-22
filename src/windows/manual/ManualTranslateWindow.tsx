@@ -1056,6 +1056,28 @@ function DocumentPanel({
     doc?.lossy ? "不保留原版式" : null,
   ].filter(Boolean);
 
+  // 「复制全部」必须与当前阅读方式一致：译文视图只复制已翻译的段落
+  // （不把未翻译的原文混进去），原文视图复制全部原文，对照视图按
+  // 屏幕顺序复制「译文 + 原文」。
+  const copyAll = (() => {
+    if (viewMode === "source") {
+      return {
+        text: segments.map((s) => s.source_text).join("\n\n"),
+        label: "复制全部原文",
+      };
+    }
+    if (viewMode === "translated") {
+      const parts = segments
+        .map((s) => s.translated_text)
+        .filter((t): t is string => Boolean(t));
+      return { text: parts.join("\n\n"), label: "复制全部译文" };
+    }
+    const parts = segments.map((s) =>
+      [s.translated_text, s.source_text].filter(Boolean).join("\n")
+    );
+    return { text: parts.join("\n\n"), label: "复制全部对照" };
+  })();
+
   return (
     <section
       id="workspace-mode-panel-document"
@@ -1256,12 +1278,13 @@ function DocumentPanel({
               {segments.length} 段
             </span>
             <div className="-mr-1 ml-auto">
-              <CopyButton
-                text={segments
-                  .map((s) => s.translated_text ?? s.source_text)
-                  .join("\n\n")}
-                label="复制全部"
-              />
+              {copyAll.text && (
+                <CopyButton
+                  key={viewMode}
+                  text={copyAll.text}
+                  label={copyAll.label}
+                />
+              )}
             </div>
           </div>
 

@@ -253,6 +253,49 @@ describe("ManualTranslateWindow 文稿面板", () => {
     expect(mockedCopy).toHaveBeenCalledWith("你好");
   });
 
+  it("复制全部随阅读方式切换：译文视图不混入未翻译的原文", async () => {
+    mockedPick.mockResolvedValue("C:/docs/report.docx");
+    mockedImport.mockResolvedValue(INFO);
+    const views: DocumentSegmentView[] = [
+      {
+        index: 0,
+        status: "done",
+        source_text: "Hello",
+        translated_text: "你好",
+        error_code: null,
+      },
+      {
+        index: 1,
+        status: "pending",
+        source_text: "World",
+        translated_text: null,
+        error_code: null,
+      },
+    ];
+    mockedSegments.mockResolvedValue(views);
+
+    render();
+    openDocumentTab();
+    clickByText(container, "选择文件…");
+    await flush();
+    emitProgress(snap({ revision: 2, state: "running", done: 1, progress: 33 }));
+    await flush();
+
+    clickByText(container, "复制全部译文");
+    await flush();
+    expect(mockedCopy).toHaveBeenLastCalledWith("你好");
+
+    clickByText(container, "原文");
+    clickByText(container, "复制全部原文");
+    await flush();
+    expect(mockedCopy).toHaveBeenLastCalledWith("Hello\n\nWorld");
+
+    clickByText(container, "对照");
+    clickByText(container, "复制全部对照");
+    await flush();
+    expect(mockedCopy).toHaveBeenLastCalledWith("你好\nHello\n\nWorld");
+  });
+
   it("清除有进展的任务前弹出确认，确认后丢弃并回到空状态", async () => {
     mockedPick.mockResolvedValue("C:/docs/report.docx");
     mockedImport.mockResolvedValue(INFO);
