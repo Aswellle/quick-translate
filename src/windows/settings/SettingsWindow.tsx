@@ -57,6 +57,29 @@ export { ToggleRow } from "./SettingsControls";
 
 type TabId = "general" | "provider" | "glossary" | "about";
 
+const SETTINGS_TABS: TabId[] = ["general", "provider", "glossary", "about"];
+
+/** 复合控件（tablist / radiogroup）的方向键移动：返回下一个应聚焦的项，
+ *  非导航键返回 null。Tab 键仍然离开整个复合控件。 */
+function nextInGroup<T>(items: readonly T[], current: T, key: string): T | null {
+  const idx = items.indexOf(current);
+  if (idx < 0) return null;
+  switch (key) {
+    case "ArrowRight":
+    case "ArrowDown":
+      return items[(idx + 1) % items.length];
+    case "ArrowLeft":
+    case "ArrowUp":
+      return items[(idx - 1 + items.length) % items.length];
+    case "Home":
+      return items[0];
+    case "End":
+      return items[items.length - 1];
+    default:
+      return null;
+  }
+}
+
 export function SettingsWindow({
   initialTab,
 }: {
@@ -456,6 +479,14 @@ export function SettingsWindow({
     }
   }, []);
 
+  const handleTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, tab: TabId) => {
+    const next = nextInGroup(SETTINGS_TABS, tab, e.key);
+    if (next === null) return;
+    e.preventDefault();
+    setActiveTab(next);
+    document.getElementById(`settings-tab-${next}`)?.focus();
+  };
+
   if (loadError) {
     return (
       <div className="flex flex-col items-center justify-center h-full gap-3 text-[var(--text-secondary)]">
@@ -505,12 +536,17 @@ export function SettingsWindow({
           role="tablist"
           aria-label="设置分组"
         >
-          {(["general", "provider", "glossary", "about"] as TabId[]).map((tab) => (
+          {SETTINGS_TABS.map((tab) => (
             <button
               key={tab}
+              id={`settings-tab-${tab}`}
+              type="button"
               role="tab"
               aria-selected={activeTab === tab}
+              aria-controls={`settings-tabpanel-${tab}`}
+              tabIndex={activeTab === tab ? 0 : -1}
               onClick={() => setActiveTab(tab)}
+              onKeyDown={(e) => handleTabKeyDown(e, tab)}
               className={[
                 "px-4 py-1.5 text-[12.5px] font-medium rounded-[7px] transition-colors duration-150",
                 activeTab === tab
@@ -531,7 +567,13 @@ export function SettingsWindow({
       </div>
 
       {/* ── 内容区（Tab 切换 150ms 淡入，消除硬切感）── */}
-      <div key={activeTab} className="flex-1 scroll-stable px-6 py-5 animate-fade-in">
+      <div
+        key={activeTab}
+        id={`settings-tabpanel-${activeTab}`}
+        role="tabpanel"
+        aria-labelledby={`settings-tab-${activeTab}`}
+        className="flex-1 scroll-stable px-6 py-5 animate-fade-in"
+      >
         {activeTab === "general" && (
           <GeneralTab
             draft={draft}
@@ -1048,6 +1090,12 @@ type TrendMode = "d7" | "d30" | "custom";
  * 自定义档位按所选日期区间向后端单独请求。此前图表写死「近 7 天」，
  * 更长时间尺度的使用趋势无处可看。
  */
+const TREND_MODES: Array<[TrendMode, string]> = [
+  ["d7", "近 7 天"],
+  ["d30", "近 30 天"],
+  ["custom", "自定义"],
+];
+
 function TrendCard({ daily30 }: { daily30: StatsResult["daily"] }) {
   const [mode, setMode] = useState<TrendMode>("d7");
   const [from, setFrom] = useState("");
@@ -1101,6 +1149,14 @@ function TrendCard({ daily30 }: { daily30: StatsResult["daily"] }) {
     };
   }, [mode, from, to]);
 
+  const handleModeKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, m: TrendMode) => {
+    const next = nextInGroup(TREND_MODES.map(([id]) => id), m, e.key);
+    if (next === null) return;
+    e.preventDefault();
+    setMode(next);
+    document.getElementById(`trend-tab-${next}`)?.focus();
+  };
+
   const daily =
     mode === "d7" ? daily30.slice(-7) : mode === "d30" ? daily30 : customDaily ?? [];
   const title =
@@ -1117,18 +1173,17 @@ function TrendCard({ daily30 }: { daily30: StatsResult["daily"] }) {
           role="tablist"
           aria-label="统计时间范围"
         >
-          {(
-            [
-              ["d7", "近 7 天"],
-              ["d30", "近 30 天"],
-              ["custom", "自定义"],
-            ] as Array<[TrendMode, string]>
-          ).map(([m, label]) => (
+          {TREND_MODES.map(([m, label]) => (
             <button
               key={m}
+              id={`trend-tab-${m}`}
+              type="button"
               role="tab"
               aria-selected={mode === m}
+              aria-controls="trend-panel"
+              tabIndex={mode === m ? 0 : -1}
               onClick={() => setMode(m)}
+              onKeyDown={(e) => handleModeKeyDown(e, m)}
               className={[
                 "px-2.5 py-1 text-[11px] font-medium rounded-md transition-colors duration-150",
                 mode === m
@@ -1142,6 +1197,7 @@ function TrendCard({ daily30 }: { daily30: StatsResult["daily"] }) {
         </div>
       </div>
 
+      <div id="trend-panel" role="tabpanel" aria-labelledby={`trend-tab-${mode}`}>
       {mode === "custom" && (
         <div className="flex items-center gap-2">
           <input
@@ -1171,6 +1227,7 @@ function TrendCard({ daily30 }: { daily30: StatsResult["daily"] }) {
       ) : (
         <TrendChart daily={daily} />
       )}
+      </div>
     </div>
   );
 }
