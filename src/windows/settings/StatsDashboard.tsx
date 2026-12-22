@@ -162,7 +162,7 @@ function TrendTooltip({ active, payload, rangeTotal }: {
   const pct = rangeTotal > 0 ? Math.round((d.count / rangeTotal) * 100) : 0;
   return (
     <div className="rounded-xl bg-[var(--surface-primary)] dark:bg-[var(--surface-secondary)] border border-[var(--border-secondary)] shadow-[var(--card-shadow)] px-3 py-2 min-w-[132px]">
-      <p className="text-[11px] font-semibold text-[var(--text-primary)]">
+      <p className="text-[12px] font-semibold text-[var(--text-primary)]">
         {fullDate(d.date_ms)}
         <span className="text-[var(--text-tertiary)] font-normal ml-1.5">{d.label}</span>
       </p>
@@ -175,7 +175,7 @@ function TrendTooltip({ active, payload, rangeTotal }: {
           <span>字符</span>
           <span className="font-medium text-[var(--text-primary)] tabular-nums">{d.chars.toLocaleString()}</span>
         </p>
-        <p className="text-[11px] text-[var(--text-tertiary)] flex justify-between gap-3 pt-0.5 border-t border-[var(--border-secondary)] mt-1">
+        <p className="text-[12px] text-[var(--text-tertiary)] flex justify-between gap-3 pt-0.5 border-t border-[var(--border-secondary)] mt-1">
           <span>占当前区间</span>
           <span className="tabular-nums">{pct}%</span>
         </p>
@@ -267,7 +267,7 @@ function ProviderTooltip({ active, payload, total }: {
   const pct = total > 0 ? Math.round((d.count / total) * 100) : 0;
   return (
     <div className="rounded-xl bg-[var(--surface-primary)] dark:bg-[var(--surface-secondary)] border border-[var(--border-secondary)] shadow-[var(--card-shadow)] px-3 py-2">
-      <p className="text-[11px] font-semibold text-[var(--text-primary)]">{d.name}</p>
+      <p className="text-[12px] font-semibold text-[var(--text-primary)]">{d.name}</p>
       <p className="text-[12px] text-[var(--text-secondary)] mt-0.5 tabular-nums">
         <span className="font-semibold text-[var(--text-primary)]">{d.count}</span> 次
         <span className="text-[var(--text-tertiary)] ml-1.5">· {pct}%</span>

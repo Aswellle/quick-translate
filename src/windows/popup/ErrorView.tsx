@@ -61,14 +61,14 @@ export function ErrorView({ code, message }: ErrorViewProps) {
             前往设置
           </button>
         )}
-        <span className="text-[11.5px] text-[var(--text-secondary)]">
+        <span className="text-[12px] text-[var(--text-secondary)]">
           {settingsFix ? "在设置中修复后再复制文字" : "重新复制文字即可重试"}
         </span>
       </div>
 
       {/* 错误码（开发模式） */}
       {import.meta.env.DEV && (
-        <span className="text-[10px] font-mono text-[var(--text-tertiary)] bg-[var(--surface-tertiary)] px-2 py-0.5 rounded">
+        <span className="text-[12px] font-mono text-[var(--text-tertiary)] bg-[var(--surface-tertiary)] px-2 py-0.5 rounded">
           {code}
         </span>
       )}

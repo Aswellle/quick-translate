@@ -39,7 +39,7 @@ export class ErrorBoundary extends Component<Props, State> {
             </svg>
           </div>
           <p className="text-[13px] font-medium text-[var(--text-secondary)]">渲染出错</p>
-          <p className="text-[11px] text-[var(--text-tertiary)] break-words px-4">
+          <p className="text-[12px] text-[var(--text-tertiary)] break-words px-4">
             {this.state.errorMessage}
           </p>
           <button

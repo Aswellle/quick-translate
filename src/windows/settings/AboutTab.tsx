@@ -136,7 +136,7 @@ export function AboutTab() {
         <p className="text-[12px] text-[var(--text-secondary)] tabular-nums">
           {version ? `版本 ${version}` : ""}
         </p>
-        <p className="text-[11.5px] text-[var(--text-secondary)]">
+        <p className="text-[12px] text-[var(--text-secondary)]">
           复制即翻译的桌面翻译工具 · 数据全程本地处理
         </p>
       </div>
@@ -169,7 +169,7 @@ export function AboutTab() {
                   style={{ width: `${progress ?? 4}%` }}
                 />
               </div>
-              <p className="text-[11px] text-[var(--text-secondary)] tabular-nums text-right">
+              <p className="text-[12px] text-[var(--text-secondary)] tabular-nums text-right">
                 {fmtBytes(phase.received)}
                 {phase.total ? ` / ${fmtBytes(phase.total)}` : ""}
               </p>
@@ -184,7 +184,7 @@ export function AboutTab() {
           <p className="text-[12.5px] font-medium text-[var(--text-primary)]">
             QuickTranslate 是开源软件
           </p>
-          <p className="text-[11.5px] text-[var(--text-secondary)] mt-0.5 leading-snug">
+          <p className="text-[12px] text-[var(--text-secondary)] mt-0.5 leading-snug">
             基于 MIT 许可证发布。如果它对你有帮助，欢迎到项目仓库点一个 Star
             —— 这是开源作者最实在的鼓励，也能让更多人发现这个工具。
           </p>
@@ -207,7 +207,7 @@ export function AboutTab() {
 }
 
 function StatusLine({ phase }: { phase: UpdatePhase }) {
-  const base = "text-[11.5px] mt-0.5 leading-snug";
+  const base = "text-[12px] mt-0.5 leading-snug";
   switch (phase.state) {
     case "idle":
       return <p className={`${base} text-[var(--text-secondary)]`}>检查是否有可用的新版本</p>;

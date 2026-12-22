@@ -23,7 +23,7 @@ export function ResultView({ result, showKeyboardHint = false }: ResultViewProps
           11px 是 PRD 规格，但颜色用 secondary 而非 tertiary —— 方向标签
           是理解「译成了什么语言」的关键信息，不是装饰 */}
       <div className="px-4 pt-1 pb-2.5 flex items-center gap-2">
-        <span className="text-[11px] font-semibold text-[var(--text-secondary)] tracking-wide uppercase">
+        <span className="text-[12px] font-semibold text-[var(--text-secondary)] tracking-wide uppercase">
           {sourceLang}
         </span>
         <svg
@@ -39,11 +39,11 @@ export function ResultView({ result, showKeyboardHint = false }: ResultViewProps
             strokeLinejoin="round"
           />
         </svg>
-        <span className="text-[11px] font-semibold text-[var(--text-secondary)] tracking-wide uppercase">
+        <span className="text-[12px] font-semibold text-[var(--text-secondary)] tracking-wide uppercase">
           {targetLang}
         </span>
         {result.truncated && (
-          <span className="ml-auto text-[10px] text-[var(--warning-badge-text)] bg-[var(--warning-badge-bg)] px-1.5 py-0.5 rounded-md font-medium">
+          <span className="ml-auto text-[12px] text-[var(--warning-badge-text)] bg-[var(--warning-badge-bg)] px-1.5 py-0.5 rounded-md font-medium">
             已截断
           </span>
         )}
@@ -93,7 +93,7 @@ export function ResultView({ result, showKeyboardHint = false }: ResultViewProps
               "点击浮窗后按空格关闭"告知正确的两步操作。
               不加响应式前缀 —— sm: 断点是 640px，浮窗视口仅 280–520px，
               `hidden sm:flex` 会让本提示永不渲染（F7） */}
-          <span className="flex items-center gap-1 text-[10.5px] text-[var(--text-secondary)]">
+          <span className="flex items-center gap-1 text-[12px] text-[var(--text-secondary)]">
             {showKeyboardHint ? (
               <>
                 <kbd className="kbd-hint">空格</kbd>
@@ -104,11 +104,11 @@ export function ResultView({ result, showKeyboardHint = false }: ResultViewProps
             )}
           </span>
           {import.meta.env.DEV && (
-            <span className="text-[10.5px] text-[var(--text-tertiary)] tabular-nums">
+            <span className="text-[12px] text-[var(--text-tertiary)] tabular-nums">
               {result.duration_ms}ms
             </span>
           )}
-          <span className="text-[10.5px] text-[var(--text-secondary)] font-semibold tracking-wide">
+          <span className="text-[12px] text-[var(--text-secondary)] font-semibold tracking-wide">
             {providerLabel}
           </span>
         </div>

@@ -87,7 +87,7 @@ export function ExportDialog({
           </div>
           <div>
             <p className="text-[13.5px] font-semibold text-[var(--text-primary)]">导出翻译历史</p>
-            <p className="text-[11.5px] text-[var(--text-secondary)] mt-0.5">
+            <p className="text-[12px] text-[var(--text-secondary)] mt-0.5">
               将导出 {count} 条记录
             </p>
           </div>
@@ -131,7 +131,7 @@ export function ExportDialog({
                   {row.label}
                   <span className="text-[var(--text-tertiary)] font-normal ml-1">{row.ext}</span>
                 </span>
-                <span className="block text-[11.5px] text-[var(--text-secondary)] leading-snug mt-0.5">
+                <span className="block text-[12px] text-[var(--text-secondary)] leading-snug mt-0.5">
                   {row.note}
                 </span>
               </span>
@@ -141,11 +141,11 @@ export function ExportDialog({
 
         {/* 去向说明：export_dir 已设置 = 直写该目录；未设置 = 保存对话框 */}
         <div className="mt-3.5 px-3 py-2 rounded-lg bg-[var(--surface-tertiary)] dark:bg-[var(--surface-secondary)]/60 border border-[var(--border-secondary)]">
-          <p className="text-[11.5px] text-[var(--text-secondary)] leading-snug">
+          <p className="text-[12px] text-[var(--text-secondary)] leading-snug">
             <span className="font-medium text-[var(--text-primary)]">保存位置：</span>
             {destination}
           </p>
-          <p className="text-[11px] text-[var(--text-tertiary)] mt-1 font-mono break-all">
+          <p className="text-[12px] text-[var(--text-tertiary)] mt-1 font-mono break-all">
             {fileName.replace(/\.(md|html|json)$/, "")}
             <span className="text-[var(--link-text)]">{activeExt}</span>
           </p>

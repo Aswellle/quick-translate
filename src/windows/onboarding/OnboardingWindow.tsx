@@ -363,7 +363,7 @@ function StepDots({ step }: { step: Step }) {
               <div
                 aria-hidden="true"
                 className={[
-                  "w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-bold transition-all duration-300",
+                  "w-5 h-5 rounded-full flex items-center justify-center text-[12px] font-bold transition-all duration-300",
                   done
                     ? "bg-[var(--success-fill)] text-white"
                     : active
@@ -380,7 +380,7 @@ function StepDots({ step }: { step: Step }) {
                 )}
               </div>
               <span className={[
-                "text-[11px] transition-colors duration-300",
+                "text-[12px] transition-colors duration-300",
                 active ? "text-[var(--text-primary)] font-medium" : "text-[var(--text-secondary)]",
               ].join(" ")}>
                 {s.label}
@@ -489,7 +489,7 @@ function StepWelcome({ onNext }: { onNext: () => void }) {
         <button onClick={onNext} className="btn-primary w-full text-[14px] py-2.5">
           开始配置
         </button>
-        <p className="text-[11.5px] text-[var(--text-secondary)]">
+        <p className="text-[12px] text-[var(--text-secondary)]">
           约 1 分钟 · 可随时跳过，稍后在设置中配置
         </p>
       </div>
@@ -564,13 +564,13 @@ function StepChoose({
                   />
                   <span className="text-[13.5px] font-medium text-[var(--text-primary)] truncate">{p.name}</span>
                   {p.id === "google" && (
-                    <span className="text-[10.5px] font-medium bg-[var(--system-green)]/10 text-[var(--status-success-text)] px-1.5 py-px rounded-full shrink-0">
+                    <span className="text-[12px] font-medium bg-[var(--system-green)]/10 text-[var(--status-success-text)] px-1.5 py-px rounded-full shrink-0">
                       免配置
                     </span>
                   )}
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
-                  <span className="text-[11.5px] text-[var(--text-secondary)]">{p.freeQuota}</span>
+                  <span className="text-[12px] text-[var(--text-secondary)]">{p.freeQuota}</span>
                   {/* 选中对勾 */}
                   <span
                     aria-hidden="true"
@@ -637,7 +637,7 @@ function StepConfigure({
 
       {provider.setupSteps.length > 0 && (
         <div className="bg-[var(--surface-tertiary)] dark:bg-[var(--surface-secondary)] rounded-xl p-3.5 space-y-2">
-          <p className="text-[11.5px] font-semibold text-[var(--text-secondary)] flex items-center gap-1.5">
+          <p className="text-[12px] font-semibold text-[var(--text-secondary)] flex items-center gap-1.5">
             <svg className="w-3.5 h-3.5 text-[var(--system-blue)]" viewBox="0 0 16 16" fill="none">
               <rect x="2" y="2" width="12" height="12" rx="2" stroke="currentColor" strokeWidth="1.3" />
               <path d="M5 8h6M5 5.5h4" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
@@ -647,7 +647,7 @@ function StepConfigure({
           <ol className="space-y-1.5">
             {provider.setupSteps.map((step, i) => (
               <li key={i} className="text-[12px] text-[var(--text-secondary)] flex gap-2 leading-relaxed">
-                <span className="shrink-0 w-5 h-5 rounded-full bg-[var(--system-blue)]/10 text-[var(--link-text)] text-[11px] font-bold flex items-center justify-center mt-0.5">
+                <span className="shrink-0 w-5 h-5 rounded-full bg-[var(--system-blue)]/10 text-[var(--link-text)] text-[12px] font-bold flex items-center justify-center mt-0.5">
                   {i + 1}
                 </span>
                 {step}
@@ -694,7 +694,7 @@ function StepConfigure({
       {/* 禁用原因用行内文字说明：native tooltip 在 disabled 按钮上多数
           平台根本不弹出，首跑用户会面对一个不响应的主按钮且无处获知原因 */}
       {!allFilled && (
-        <p className="text-[11.5px] text-[var(--text-tertiary)] text-right -mt-2">
+        <p className="text-[12px] text-[var(--text-tertiary)] text-right -mt-2">
           请先填写全部密钥字段
         </p>
       )}
@@ -874,7 +874,7 @@ function StepDone({
           { n: 3, text: "译文浮窗在光标旁弹出" },
         ].map(({ n, text }) => (
           <div key={n} className="flex items-center gap-3 text-[12.5px] text-[var(--text-secondary)]">
-            <div className="w-6 h-6 rounded-full bg-[var(--system-blue)]/10 text-[var(--link-text)] text-[11px] font-bold flex items-center justify-center shrink-0">
+            <div className="w-6 h-6 rounded-full bg-[var(--system-blue)]/10 text-[var(--link-text)] text-[12px] font-bold flex items-center justify-center shrink-0">
               {n}
             </div>
             {text}

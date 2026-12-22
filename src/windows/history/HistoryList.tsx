@@ -188,19 +188,19 @@ const RecordCard = memo(function RecordCard({
         </span>
         {/* 元信息行 */}
         <span className="flex items-center gap-2 mt-2">
-          <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+          <span className="text-[12px] font-medium text-[var(--text-secondary)]">
             {getLangName(record.source_lang)} → {getLangName(record.target_lang)}
           </span>
-          <span className="text-[11px] font-medium text-[var(--text-secondary)] bg-[var(--surface-tertiary)] dark:bg-[var(--surface-secondary)] px-1.5 py-px rounded-full">
+          <span className="text-[12px] font-medium text-[var(--text-secondary)] bg-[var(--surface-tertiary)] dark:bg-[var(--surface-secondary)] px-1.5 py-px rounded-full">
             {PROVIDER_LABELS[record.provider] ?? record.provider}
           </span>
           {record.duration_ms != null && (
-            <span className="text-[11px] text-[var(--text-tertiary)] tabular-nums">
+            <span className="text-[12px] text-[var(--text-tertiary)] tabular-nums">
               {record.duration_ms}ms
             </span>
           )}
           <span
-            className="text-[11px] text-[var(--text-secondary)] ml-auto tabular-nums"
+            className="text-[12px] text-[var(--text-secondary)] ml-auto tabular-nums"
             title={new Date(record.created_at).toLocaleString("zh-CN")}
           >
             {formatRelative(record.created_at)}
@@ -215,7 +215,7 @@ const RecordCard = memo(function RecordCard({
           className="border-t border-[var(--border-secondary)] px-4 py-3.5 space-y-3"
         >
           <div>
-            <p className="text-[11.5px] font-semibold text-[var(--text-secondary)] tracking-wide mb-1">
+            <p className="text-[12px] font-semibold text-[var(--text-secondary)] tracking-wide mb-1">
               原文
             </p>
             <p className="selectable text-[12.5px] text-[var(--text-secondary)] leading-relaxed whitespace-pre-wrap break-words font-mono">
@@ -223,7 +223,7 @@ const RecordCard = memo(function RecordCard({
             </p>
           </div>
           <div>
-            <p className="text-[11.5px] font-semibold text-[var(--text-secondary)] tracking-wide mb-1">
+            <p className="text-[12px] font-semibold text-[var(--text-secondary)] tracking-wide mb-1">
               译文
             </p>
             <p className="selectable text-[13px] text-[var(--text-primary)] leading-relaxed whitespace-pre-wrap break-words">
@@ -262,7 +262,7 @@ const RecordCard = memo(function RecordCard({
               </button>
             </div>
             {record.duration_ms != null && (
-              <span className="text-[11px] text-[var(--text-secondary)] tabular-nums">
+              <span className="text-[12px] text-[var(--text-secondary)] tabular-nums">
                 {record.duration_ms}ms
               </span>
             )}
@@ -338,11 +338,11 @@ export function HistoryList({
       {groups.map((group) => (
         <div key={group.label} className="space-y-2">
           <div className="flex items-center gap-2 pt-1 first:pt-0">
-            <span className="text-[11px] font-semibold text-[var(--text-tertiary)] tracking-wide">
+            <span className="text-[12px] font-semibold text-[var(--text-tertiary)] tracking-wide">
               {group.label}
             </span>
             <span className="flex-1 h-px bg-[var(--border-secondary)]" />
-            <span className="text-[10.5px] text-[var(--text-tertiary)] tabular-nums">
+            <span className="text-[12px] text-[var(--text-tertiary)] tabular-nums">
               {group.items.length} 条
             </span>
           </div>
