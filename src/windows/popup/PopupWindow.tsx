@@ -3,7 +3,7 @@
 
 import { useEffect, useCallback, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { EVENTS, getLangName } from "@/lib/constants";
+import { EVENTS, ERROR_MESSAGES, getLangName } from "@/lib/constants";
 import {
   hidePopup,
   resizePopup,
@@ -527,11 +527,13 @@ export function PopupWindow() {
               里，恰好把最需要播报的场景漏掉了。 */}
           <span className="sr-only" role="status" aria-live="polite">
             {status === "success"
-              ? "翻译完成"
+              ? result?.translated_text
+                ? `翻译完成：${result.translated_text}`
+                : "翻译完成"
               : status === "loading"
                 ? "正在翻译"
                 : status === "error"
-                  ? "翻译失败"
+                  ? `翻译失败：${ERROR_MESSAGES[errorCode ?? "UNKNOWN"] ?? errorMessage ?? ERROR_MESSAGES["UNKNOWN"]}`
                   : "等待翻译"}
           </span>
           {collapsed && (
