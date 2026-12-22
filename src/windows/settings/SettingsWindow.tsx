@@ -1423,8 +1423,9 @@ function ProviderTab({
   return (
     <div className="space-y-3">
       {/* 默认翻译源 */}
-      <SettingsRow label="默认翻译源" hint="托盘菜单可快速切换">
+      <SettingsRow label="默认翻译源" hint="托盘菜单可快速切换" htmlFor="setting-default-provider">
         <select
+          id="setting-default-provider"
           value={draft.provider}
           onChange={(e) => onChange("provider", e.target.value as AppConfig["provider"])}
           className="input-field w-40"
@@ -1509,11 +1510,14 @@ export function CredentialField({
 
   return (
     <div>
-      <label className="text-[12px] font-medium text-[var(--text-secondary)] mb-1 block">
+      <label
+        htmlFor={`setting-${field.key}`}
+        className="text-[12px] font-medium text-[var(--text-secondary)] mb-1 block cursor-pointer">
         {field.label}
       </label>
       <div className="relative">
         <input
+          id={`setting-${field.key}`}
           type={isSecret && !reveal ? "password" : "text"}
           value={editValue ?? ""}
           onChange={(e) => setEditValue(e.target.value)}
@@ -1544,6 +1548,7 @@ export function CredentialField({
             type="button"
             aria-label={reveal ? "隐藏密钥" : "显示密钥"}
             aria-pressed={reveal}
+            aria-controls={`setting-${field.key}`}
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => setReveal((v) => !v)}
             className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--text-tertiary)] hover:text-[var(--text-secondary)] transition-colors"

@@ -97,6 +97,18 @@ describe("CredentialField 显示/隐藏", () => {
     expect(onCommit).toHaveBeenCalledWith("sk-half-typed");
   });
 
+  it("输入框有显式 label 关联，显示切换按钮指向同一输入框", () => {
+    const { container } = render();
+    const input = container.querySelector("input")!;
+    const label = container.querySelector("label")!;
+    const id = input.getAttribute("id");
+    expect(id).toBe("setting-deepl_api_key");
+    expect(label.getAttribute("for")).toBe(id);
+    expect(label.textContent).toBe("API Key");
+    const toggle = container.querySelector<HTMLButtonElement>("button")!;
+    expect(toggle.getAttribute("aria-controls")).toBe(id);
+  });
+
   it("文本型字段（SecretId 等）没有切换按钮，恒为明文", () => {
     const { container } = render(textField);
     const input = container.querySelector("input")!;
