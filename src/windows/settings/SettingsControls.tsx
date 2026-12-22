@@ -99,19 +99,24 @@ export function ToggleRow({
   return (
     <SettingsRow label={label} hint={hint}>
       <div className="flex items-center gap-2.5">
-        {status && (
-          <span
-            role="status"
-            className={[
-              "text-[11.5px] font-medium animate-fade-in",
-              status.ok
-                ? "text-[var(--status-success-text)]"
-                : "text-[var(--status-danger-text)]",
-            ].join(" ")}
-          >
-            {status.text}
-          </span>
-        )}
+        {/* 常驻空 live region：有文案时才参与布局，空闲时视觉隐藏以
+            不挤占开关位置，但节点始终存在才能稳定播报连续切换结果。 */}
+        <span
+          role="status"
+          aria-live="polite"
+          className={
+            status
+              ? [
+                  "text-[11.5px] font-medium animate-fade-in",
+                  status.ok
+                    ? "text-[var(--status-success-text)]"
+                    : "text-[var(--status-danger-text)]",
+                ].join(" ")
+              : "sr-only"
+          }
+        >
+          {status?.text}
+        </span>
         <Toggle value={value} onChange={apply} busy={busy} label={label} />
       </div>
     </SettingsRow>

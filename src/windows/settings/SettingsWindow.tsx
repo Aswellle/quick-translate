@@ -627,32 +627,33 @@ export function SettingsWindow({
           （哪一项、开了还是关了），失败时展示失败项与已还原的事实。
           空闲时显示应用身份，让底栏不显得像一块无意义的水泥。 */}
       <div className="px-6 py-2 bg-[var(--surface-primary)] dark:bg-[var(--surface-secondary)] border-t border-[var(--border-secondary)] flex items-center justify-between gap-3 min-h-[36px]">
-        {saveStatus === "idle" ? (
-          <p className="text-[11.5px] text-[var(--text-tertiary)] truncate">
-            配置更改即时生效
-          </p>
-        ) : saveStatus === "ok" ? (
-          <p
-            key={saveStatusText + "-ok"}
-            className="text-[11.5px] font-medium text-[var(--status-success-text)] flex items-center gap-1 animate-fade-in truncate"
-          >
-            <svg className="w-3 h-3 shrink-0" viewBox="0 0 16 16" fill="none">
+        {/* 常驻 live region：节点先存在、文案后更新，读屏才会播报每次
+            生效结果；条件挂载整段 <p> 会让连续操作里的第二次变化丢失。 */}
+        <p
+          role="status"
+          aria-live="polite"
+          className={[
+            "text-[11.5px] truncate flex items-center gap-1",
+            saveStatus === "idle"
+              ? "text-[var(--text-tertiary)]"
+              : saveStatus === "ok"
+                ? "font-medium text-[var(--status-success-text)]"
+                : "font-medium text-[var(--status-danger-text)]",
+          ].join(" ")}
+        >
+          {saveStatus === "ok" && (
+            <svg className="w-3 h-3 shrink-0" viewBox="0 0 16 16" fill="none" aria-hidden="true">
               <path d="M3 8.5l3.5 3.5 6.5-7" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
-            {saveStatusText}
-          </p>
-        ) : (
-          <p
-            key={saveStatusText + "-err"}
-            className="text-[11.5px] font-medium text-[var(--status-danger-text)] flex items-center gap-1 animate-fade-in truncate"
-          >
-            <svg className="w-3 h-3 shrink-0" viewBox="0 0 16 16" fill="none">
+          )}
+          {saveStatus === "err" && (
+            <svg className="w-3 h-3 shrink-0" viewBox="0 0 16 16" fill="none" aria-hidden="true">
               <circle cx="8" cy="8" r="6" stroke="currentColor" strokeWidth="1.5" />
               <path d="M8 5v3.5M8 10.5v.01" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
             </svg>
-            {saveStatusText}
-          </p>
-        )}
+          )}
+          {saveStatus === "idle" ? "配置更改即时生效" : saveStatusText}
+        </p>
         <p className="text-[11px] text-[var(--text-tertiary)] shrink-0">
           QuickTranslate
         </p>
@@ -1913,6 +1914,8 @@ function HotkeyRow({
       <div className="min-w-0">
         <div className="text-[13px] text-[var(--text-primary)]">{status.label}</div>
         <div
+          role="status"
+          aria-live="polite"
           className={[
             "text-[11px] mt-0.5 leading-relaxed",
             status.error ? "text-[var(--status-danger-text)]" : "text-[var(--text-tertiary)]",
@@ -1920,7 +1923,11 @@ function HotkeyRow({
         >
           {recording ? "请按下组合键…（Esc 取消，Backspace 清除）" : stateText}
         </div>
-        {hint && <div className="text-[11px] mt-0.5 text-[var(--status-warning-text)]">{hint}</div>}
+        {hint && (
+          <div role="alert" className="text-[11px] mt-0.5 text-[var(--status-warning-text)]">
+            {hint}
+          </div>
+        )}
       </div>
       <div className="flex items-center gap-2 shrink-0">
         <kbd className="px-2 py-1 rounded-md bg-[var(--surface-secondary)] border border-[var(--border-primary)] text-[11px] font-mono text-[var(--text-secondary)]">

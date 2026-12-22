@@ -174,6 +174,9 @@ export function GlossaryTab({
       await reload();
     } catch (err) {
       setFormError(errorMessage(err));
+      // 校验失败把焦点送回第一个术语输入框，读屏会经 aria-describedby
+      // 读出具体原因，键盘用户无需重新寻找表单。
+      requestAnimationFrame(() => sourceTermInputRef.current?.focus());
     } finally {
       setBusy(false);
     }
@@ -374,6 +377,8 @@ export function GlossaryTab({
                 placeholder="原文术语"
                 className="input-field text-xs py-1.5 flex-1 min-w-0"
                 aria-label="原文术语"
+                aria-invalid={formError ? true : undefined}
+                aria-describedby={formError ? "glossary-form-error" : undefined}
               />
               <span className="text-[var(--text-tertiary)] text-xs shrink-0">→</span>
               <input
@@ -382,6 +387,8 @@ export function GlossaryTab({
                 placeholder="目标译法"
                 className="input-field text-xs py-1.5 flex-1 min-w-0"
                 aria-label="目标译法"
+                aria-invalid={formError ? true : undefined}
+                aria-describedby={formError ? "glossary-form-error" : undefined}
               />
             </div>
             <input
@@ -420,7 +427,15 @@ export function GlossaryTab({
                 </button>
               </div>
             </div>
-            {formError && <p className="text-[11px] text-[var(--status-danger-text)]">{formError}</p>}
+            {formError && (
+              <p
+                id="glossary-form-error"
+                role="alert"
+                className="text-[11px] text-[var(--status-danger-text)]"
+              >
+                {formError}
+              </p>
+            )}
             <p className="text-[10.5px] text-[var(--text-tertiary)] leading-relaxed">
               「区分大小写」随术语保存并参与导出；DeepL 当前按其自身的术语匹配规则处理大小写，
               该选项不会改变服务商行为。

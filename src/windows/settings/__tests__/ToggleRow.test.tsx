@@ -32,7 +32,8 @@ describe("ToggleRow 就近生效提示", () => {
 
     const toggle = container.querySelector('[role="switch"]') as HTMLButtonElement;
     expect(toggle).not.toBeNull();
-    expect(container.querySelector('[role="status"]')).toBeNull();
+    // live region 常驻空节点，空闲时没有文案
+    expect(container.querySelector('[role="status"]')!.textContent).toBe("");
 
     act(() => {
       toggle.click();
@@ -48,7 +49,7 @@ describe("ToggleRow 就近生效提示", () => {
     act(() => {
       vi.advanceTimersByTime(2500);
     });
-    expect(container.querySelector('[role="status"]')).toBeNull();
+    expect(container.querySelector('[role="status"]')!.textContent).toBe("");
   });
 
   it("开关带可访问名称（aria-label 与行标签一致）", () => {

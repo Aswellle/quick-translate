@@ -147,14 +147,23 @@ export function AboutTab() {
           <div className="flex items-center justify-between gap-4">
             <div className="flex-1 min-w-0">
               <p className="text-[13px] font-medium text-[var(--text-primary)]">软件更新</p>
-              <StatusLine phase={phase} />
+              <div role="status" aria-live="polite">
+                <StatusLine phase={phase} />
+              </div>
             </div>
             <MainUpdateButton phase={phase} onCheck={handleCheck} onDownload={handleDownload} onInstall={handleInstall} />
           </div>
           {/* 下载进度条 */}
           {phase.state === "downloading" && (
             <div className="mt-3 space-y-1.5">
-              <div className="h-1.5 rounded-full bg-[var(--surface-tertiary)] overflow-hidden">
+              <div
+                role="progressbar"
+                aria-label="更新下载进度"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={Math.round(progress ?? 0)}
+                className="h-1.5 rounded-full bg-[var(--surface-tertiary)] overflow-hidden"
+              >
                 <div
                   className="h-full rounded-full bg-[var(--system-blue)] transition-[width] duration-200"
                   style={{ width: `${progress ?? 4}%` }}
