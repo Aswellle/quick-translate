@@ -406,6 +406,8 @@ export function HistoryWindow() {
           ) : (
             <EmptyState
               hasSearch={!!searchQuery}
+              searchQuery={searchQuery}
+              onClearSearch={() => setSearchQuery("")}
               starredOnly={starredOnly}
               hasFilter={
                 sourceFilter !== null ||
@@ -517,15 +519,20 @@ function LoadingPlaceholder() {
 
 function EmptyState({
   hasSearch,
+  searchQuery,
+  onClearSearch,
   starredOnly,
   hasFilter,
 }: {
   hasSearch: boolean;
+  searchQuery: string;
+  onClearSearch: () => void;
   starredOnly: boolean;
   /** 来源/语言对/翻译源筛选激活中：空态是「筛选无结果」而非「没有记录」 */
   hasFilter: boolean;
 }) {
   const filtered = hasSearch || hasFilter;
+  const queryLabel = searchQuery.trim();
   return (
     <div className="flex flex-col items-center justify-center h-full gap-3 text-[var(--text-secondary)] animate-fade-in">
       <div className="w-16 h-16 rounded-2xl bg-[var(--surface-tertiary)] dark:bg-[var(--surface-secondary)] flex items-center justify-center shadow-sm">
@@ -541,8 +548,10 @@ function EmptyState({
         </svg>
       </div>
       <div className="text-center space-y-1">
-        <p className="text-[13px] font-medium text-[var(--text-secondary)]">
-          {filtered
+        <p className="text-[13px] font-medium text-[var(--text-secondary)] break-words max-w-[320px]">
+          {hasSearch
+            ? `没有找到包含「${queryLabel}」的记录`
+            : hasFilter
             ? "没有符合当前条件的记录"
             : starredOnly
             ? "暂无收藏记录"
@@ -562,6 +571,15 @@ function EmptyState({
           </p>
         )}
       </div>
+      {hasSearch && (
+        <button
+          type="button"
+          onClick={onClearSearch}
+          className="text-[12px] font-medium px-3 py-1.5 rounded-lg border border-[var(--border-primary)] text-[var(--text-primary)] hover:bg-[var(--hover-bg)] transition-colors"
+        >
+          清除搜索
+        </button>
+      )}
     </div>
   );
 }
