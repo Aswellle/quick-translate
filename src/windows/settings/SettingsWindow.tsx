@@ -1483,11 +1483,11 @@ function ProviderTab({
 // ── 运行时状态展示：词表与色调映射见 lib/providerState.ts ──
 
 /**
- * 单个凭证字段：输入纯本地、blur 时提交。
+ * 单个凭证字段：输入纯本地，显式保存（Enter / 「保存」）才提交。
  *
  * 不逐键持久化：凭证是长随机串，每键一次 IPC + 一次 AES 加密写库纯属
  * 浪费，且中途的半截密钥会触发后端用不完整凭证重建 provider 实例。
- * 留空失焦不提交 —— 「留空 = 保持已配置值不变」的语义由后端掩码过滤
+ * 留空或取消不提交 —— 「留空 = 保持已配置值不变」的语义由后端掩码过滤
  * 与本组件共同保证。
  */
 export function CredentialField({
@@ -1503,10 +1503,23 @@ export function CredentialField({
 }) {
   const [editValue, setEditValue] = useState<string | null>(null);
   // 密钥核对：password 框看不到已粘贴内容，「显示/隐藏」切换解决只能靠
-  // 测试按钮盲验的问题。切换按钮不抢焦点（mousedown preventDefault）——
-  // blur 即提交，焦点被抢走会把半截密钥当成完整凭证提交出去。
+  // 测试按钮盲验的问题。
+  //
+  // 提交必须显式：Enter 或「保存」才落库，Esc 或「取消」丢弃草稿，失焦
+  // 只保留草稿不提交。旧实现靠 blur 提交 + mousedown preventDefault 保住
+  // 焦点，键盘用户 Tab 到切换按钮按空格时焦点已经离开输入框，半截密钥
+  // 会被当作完整凭证提交；失焦即提交也让用户没有反悔的机会。
   const [reveal, setReveal] = useState(false);
   const isSecret = field.type === "password";
+  const trimmedDraft = editValue?.trim() ?? "";
+  const canSave = trimmedDraft.length > 0;
+
+  const commit = () => {
+    if (!canSave) return;
+    onCommit(trimmedDraft);
+    setEditValue(null);
+  };
+  const cancel = () => setEditValue(null);
 
   return (
     <div>
@@ -1521,15 +1534,14 @@ export function CredentialField({
           type={isSecret && !reveal ? "password" : "text"}
           value={editValue ?? ""}
           onChange={(e) => setEditValue(e.target.value)}
-          onBlur={() => {
-            if (editValue !== null) {
-              const trimmed = editValue.trim();
-              if (trimmed) onCommit(trimmed);
-              setEditValue(null);
-            }
-          }}
           onKeyDown={(e) => {
-            if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+            if (e.key === "Enter") {
+              e.preventDefault();
+              commit();
+            } else if (e.key === "Escape") {
+              e.preventDefault();
+              cancel();
+            }
           }}
           placeholder={
             configured
@@ -1549,7 +1561,6 @@ export function CredentialField({
             aria-label={reveal ? "隐藏密钥" : "显示密钥"}
             aria-pressed={reveal}
             aria-controls={`setting-${field.key}`}
-            onMouseDown={(e) => e.preventDefault()}
             onClick={() => setReveal((v) => !v)}
             className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--text-tertiary)] hover:text-[var(--text-secondary)] transition-colors"
           >
@@ -1577,6 +1588,25 @@ export function CredentialField({
           </button>
         )}
       </div>
+      {editValue !== null && (
+        <div className="mt-1.5 flex items-center justify-end gap-2">
+          <button
+            type="button"
+            onClick={cancel}
+            className="text-[12px] px-2.5 py-1 rounded-md border border-[var(--border-primary)] text-[var(--text-secondary)] hover:bg-[var(--hover-bg)] transition-colors"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            onClick={commit}
+            disabled={!canSave}
+            className="text-[12px] px-2.5 py-1 rounded-md bg-[var(--accent-fill)] text-white font-medium hover:bg-[var(--accent-fill-hover)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+          >
+            保存
+          </button>
+        </div>
+      )}
     </div>
   );
 }
