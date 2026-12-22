@@ -1705,6 +1705,10 @@ function ProviderCard({
     <div className="macos-card overflow-hidden">
       {/* 折叠头 */}
       <button
+        type="button"
+        id={`provider-header-${provider.id}`}
+        aria-expanded={expanded}
+        aria-controls={`provider-panel-${provider.id}`}
         onClick={() => setExpanded((e) => !e)}
         className="w-full px-4 py-3 flex items-center justify-between hover:bg-[var(--hover-bg)] transition-colors text-left"
       >
@@ -1752,7 +1756,12 @@ function ProviderCard({
 
       {/* 展开内容 */}
       {expanded && (
-        <div className="border-t border-[var(--border-secondary)] px-4 py-3.5 space-y-3 bg-[var(--surface-secondary)]/50">
+        <div
+          id={`provider-panel-${provider.id}`}
+          role="region"
+          aria-labelledby={`provider-header-${provider.id}`}
+          className="border-t border-[var(--border-secondary)] px-4 py-3.5 space-y-3 bg-[var(--surface-secondary)]/50"
+        >
           {/* 配置步骤 */}
           {provider.setupSteps.length > 0 && (
             <div className="bg-[var(--surface-tertiary)] rounded-lg p-3 space-y-1.5 border border-[var(--border-secondary)]">
