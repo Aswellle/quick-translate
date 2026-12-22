@@ -575,11 +575,14 @@ impl DocumentJob {
             .count()
     }
 
-    /// 已完成段数（Done + Preserved）。
+    /// 已完成的可翻译段数（仅 Translate 且 Done）。
+    ///
+    /// 与 `translatable_segments()` 同口径：Preserve 段从创建起就是终态，
+    /// 若计入 done 会出现 `done > translatable`（例如 3/2 段）。
     pub fn done_segments(&self) -> usize {
         self.segments
             .iter()
-            .filter(|s| s.status.counts_as_done())
+            .filter(|s| s.spec.kind == SegmentKind::Translate && s.status == SegmentStatus::Done)
             .count()
     }
 
@@ -597,11 +600,7 @@ impl DocumentJob {
         if translatable == 0 {
             return 100;
         }
-        let done = self
-            .segments
-            .iter()
-            .filter(|s| s.spec.kind == SegmentKind::Translate && s.status == SegmentStatus::Done)
-            .count();
+        let done = self.done_segments();
         ((done * 100) / translatable) as u32
     }
 
@@ -697,11 +696,7 @@ impl DocumentJob {
             return;
         }
         let failed = self.failed_segments();
-        let done = self
-            .segments
-            .iter()
-            .filter(|s| s.spec.kind == SegmentKind::Translate && s.status == SegmentStatus::Done)
-            .count();
+        let done = self.done_segments();
         let translatable = self.translatable_segments();
 
         self.state = if failed == 0 && done == translatable {
@@ -1211,5 +1206,57 @@ mod tests {
         assert_eq!(snap.done, 1);
         assert_eq!(snap.progress, 33);
         assert_eq!(snap.job_id, "job-1");
+    }
+
+    #[test]
+    fn preserved_segments_do_not_inflate_done_count() {
+        let specs = vec![
+            SegmentSpec {
+                kind: SegmentKind::Preserve,
+                text: "```code```".into(),
+            },
+            SegmentSpec {
+                kind: SegmentKind::Translate,
+                text: "一".into(),
+            },
+            SegmentSpec {
+                kind: SegmentKind::Preserve,
+                text: "---".into(),
+            },
+            SegmentSpec {
+                kind: SegmentKind::Translate,
+                text: "二".into(),
+            },
+        ];
+        let mut job = DocumentJob::new("j".into(), "a.md".into(), "en".into(), None, specs);
+        let snap = job.snapshot();
+        assert_eq!(snap.total, 4);
+        assert_eq!(snap.translatable, 2);
+        assert_eq!(snap.done, 0, "Preserved 段不计入 done");
+        assert_eq!(snap.progress, 0);
+        assert!(snap.done <= snap.translatable);
+
+        job.mark_running();
+        job.mark_segment_done(1, "译一".into(), None);
+        let snap = job.snapshot();
+        assert_eq!(snap.done, 1);
+        assert_eq!(snap.progress, 50);
+        assert!(snap.done <= snap.translatable);
+    }
+
+    #[test]
+    fn preserved_only_job_is_immediately_complete() {
+        let specs = vec![SegmentSpec {
+            kind: SegmentKind::Preserve,
+            text: "```code```".into(),
+        }];
+        let mut job = DocumentJob::new("j".into(), "a.md".into(), "en".into(), None, specs);
+        let snap = job.snapshot();
+        assert_eq!(snap.translatable, 0);
+        assert_eq!(snap.done, 0);
+        assert_eq!(snap.progress, 100);
+        job.mark_running();
+        job.settle();
+        assert_eq!(job.state, JobState::Completed);
     }
 }
