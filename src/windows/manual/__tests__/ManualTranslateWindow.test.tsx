@@ -439,6 +439,40 @@ describe("ManualTranslateWindow", () => {
     expect(container.textContent).toContain("3 / 5000 字符");
   });
 
+  it("状态与错误经稳定的 live region 播报，正文不再动态插入 role", async () => {
+    mockedTranslate
+      .mockRejectedValueOnce({ code: "AUTH_ERROR", message: "raw 401" })
+      .mockResolvedValueOnce({
+        source_text: "hello",
+        translated_text: "你好",
+        detected_source_lang: "en",
+        target_lang: "zh",
+        provider: "deepl",
+        duration_ms: 10,
+        truncated: false,
+      });
+    render();
+    const status = () => container.querySelector('[role="status"]')!;
+    const alert = () => container.querySelector('[role="alert"]')!;
+    expect(status().textContent).toBe("");
+    expect(alert().textContent).toBe("");
+
+    setInput(container, "hello");
+    await act(async () => {
+      submitButton(container).click();
+    });
+    expect(alert().textContent).toContain("API Key");
+    expect(container.querySelectorAll('[role="status"]').length).toBe(1);
+    expect(container.querySelectorAll('[role="alert"]').length).toBe(1);
+
+    await act(async () => {
+      submitButton(container).click();
+    });
+    expect(alert().textContent).toBe("");
+    expect(status().textContent).toBe("翻译完成");
+    expect(container.querySelectorAll('[role="status"]').length).toBe(1);
+  });
+
   it("翻译在途时修改文本：旧请求的迟到结果被丢弃，且可立即再次翻译", async () => {
     const first = deferred<{
       source_text: string;

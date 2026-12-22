@@ -164,7 +164,6 @@ function ErrorBanner({
 }) {
   return (
     <div
-      role="alert"
       className={[
         "flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2.5 text-[12.5px] leading-relaxed text-red-700 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-300",
         className,
@@ -604,8 +603,32 @@ export function ManualTranslateWindow() {
     setTargetLangChoice(prevSource);
   }, [sourceLang, targetLang]);
 
+  // 稳定的 live region 文案：动态插入的 role 在部分读屏里不可靠，这里始终
+  // 渲染空区域、只更新文本，让状态与错误在变化时被播报。
+  const liveAlert = (mode === "text" ? error : docError) ?? "";
+  const liveStatus = dragActive
+    ? "松开以导入文档"
+    : mode === "text"
+      ? busy
+        ? "正在翻译…"
+        : result && !error
+          ? "翻译完成"
+          : ""
+      : importing
+        ? "正在读取并解析文档…"
+        : job
+          ? `${STATE_LABELS[job.state]}，已完成 ${job.done} / ${job.translatable} 段`
+          : "";
+
   return (
     <div className="relative overflow-hidden flex flex-col h-full bg-[var(--surface-primary)] text-[var(--text-primary)]">
+      <div className="sr-only" role="status">
+        {liveStatus}
+      </div>
+      <div className="sr-only" role="alert">
+        {liveAlert}
+      </div>
+
       {/* ── 顶栏：模式切换 + 语言控制 ── */}
       <header className="px-4 pt-3 pb-3 shrink-0 border-b border-[var(--border-secondary)]">
         <div
@@ -792,10 +815,7 @@ export function ManualTranslateWindow() {
             {error && <ErrorBanner message={error} />}
 
             {busy && !error && (
-              <div
-                role="status"
-                className="flex items-center gap-2 rounded-lg bg-[var(--surface-secondary)] px-3 py-2.5 text-[12.5px] text-[var(--text-secondary)]"
-              >
+              <div className="flex items-center gap-2 rounded-lg bg-[var(--surface-secondary)] px-3 py-2.5 text-[12.5px] text-[var(--text-secondary)]">
                 <span
                   className="w-3.5 h-3.5 rounded-full border-2 border-current border-t-transparent animate-spin"
                   aria-hidden="true"
@@ -822,10 +842,7 @@ export function ManualTranslateWindow() {
                     <CopyButton text={result.translated_text} label="复制译文" />
                   </div>
                 </div>
-                <div
-                  role="status"
-                  className="px-3 pb-3 text-[13.5px] leading-[1.8] text-[var(--text-primary)] whitespace-pre-wrap break-words selectable"
-                >
+                <div className="px-3 pb-3 text-[13.5px] leading-[1.8] text-[var(--text-primary)] whitespace-pre-wrap break-words selectable">
                   {result.translated_text}
                 </div>
               </div>
@@ -894,10 +911,7 @@ export function ManualTranslateWindow() {
 
       {/* 拖放落点高亮：原生拖放事件进入窗口时显示 */}
       {dragActive && (
-        <div
-          role="status"
-          className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center drag-overlay p-4"
-        >
+        <div className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center drag-overlay p-4">
           <div className="w-full h-full rounded-xl border-2 border-dashed border-[var(--system-blue)] flex flex-col items-center justify-center gap-2 text-[var(--text-primary)]">
             <svg
               className="w-6 h-6 text-[var(--system-blue)]"
@@ -1088,10 +1102,7 @@ function DocumentPanel({
               {importing ? "导入中…" : "选择文件…"}
             </button>
             {importing && (
-              <p
-                role="status"
-                className="mt-3 flex items-center gap-2 text-[12px] text-[var(--text-secondary)]"
-              >
+              <p className="mt-3 flex items-center gap-2 text-[12px] text-[var(--text-secondary)]">
                 <span
                   className="w-3.5 h-3.5 rounded-full border-2 border-current border-t-transparent animate-spin"
                   aria-hidden="true"
@@ -1179,7 +1190,6 @@ function DocumentPanel({
               {job.file_name}
             </p>
             <span
-              role="status"
               className={[
                 "inline-flex items-center gap-1.5 shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium",
                 STATE_TONES[job.state],
