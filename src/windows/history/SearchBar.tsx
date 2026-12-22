@@ -56,16 +56,18 @@ export function SearchBar({ value, onChange, placeholder }: SearchBarProps) {
           "border border-[var(--border-primary)]",
           "bg-[var(--surface-primary)] dark:bg-[var(--surface-secondary)]",
           "text-[var(--text-primary)] placeholder:text-[var(--text-placeholder)]",
-          "focus:outline-none focus:border-[var(--system-blue)]",
-          "focus:shadow-[0_0_0_3px_rgba(0,122,255,0.18)]",
+          // 焦点指示交给全局 :focus-visible 的 2px 实色轮廓（--focus-ring-color），
+          // 不再用 outline:none + 低对比度光晕盖掉键盘焦点
+          "focus:border-[var(--system-blue)]",
           "transition-colors duration-150",
         ].join(" ")}
       />
       {localValue && (
         <button
+          type="button"
           onClick={handleClear}
           aria-label="清除搜索"
-          className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-md text-[var(--text-tertiary)] hover:text-[var(--text-secondary)] hover:bg-[var(--hover-bg)] transition-colors"
+          className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 rounded-md text-[var(--text-tertiary)] hover:text-[var(--text-secondary)] hover:bg-[var(--hover-bg)] transition-colors"
         >
           <svg className="w-3.5 h-3.5" viewBox="0 0 16 16" fill="none">
             <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
