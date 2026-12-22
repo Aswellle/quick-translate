@@ -39,11 +39,13 @@
   /* 对比度校准（WCAG AA ≥ 4.5:1 for body, ≥ 3:1 for large/hint text）：
      secondary 深一档保证正文级辅助文本可读；tertiary 用于元信息，
      #86868B ≈3.4:1 在玻璃材质上几乎不可读（实机验证 2026-10-20），
-     提到 #6E6E73（≈5.0:1）。 */
+     提到 #6E6E73（≈5.0:1）。
+     placeholder 同样按 4.5:1 校准：原 #A1A1A6 在白底/--surface-secondary
+     上只有 2.5–2.8:1，输入提示几乎看不清；#6E6E73 为 5.07 / 4.66:1。 */
   --text-primary:         #1D1D1F;
   --text-secondary:       #515154;
   --text-tertiary:        #6E6E73;
-  --text-placeholder:     #A1A1A6;
+  --text-placeholder:     #6E6E73;
 
   /* ── Border / Divider ── */
   --border-primary:       rgba(0, 0, 0, 0.1);
@@ -142,7 +144,9 @@
   --text-primary:         #F5F5F7;
   --text-secondary:       #C0C0C5;
   --text-tertiary:        #98989D;
-  --text-placeholder:     #6E6E73;
+  /* 深色占位符：#6E6E73 在 --surface-secondary 上只有 2.75:1；
+     提到 #98989D 后为 5.93（--surface-primary）/ 4.85（--surface-secondary）。 */
+  --text-placeholder:     #98989D;
 
   --border-primary:       rgba(255, 255, 255, 0.12);
   --border-secondary:     rgba(255, 255, 255, 0.08);
