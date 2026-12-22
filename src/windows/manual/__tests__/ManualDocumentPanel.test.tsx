@@ -205,6 +205,11 @@ describe("ManualTranslateWindow 文稿面板", () => {
 
     expect(mockedImport).toHaveBeenCalledWith("C:/docs/report.docx", "zh", undefined);
     expect(container.textContent).toContain("report.docx");
+    const fileName = Array.from(container.querySelectorAll("p")).find(
+      (p) => p.textContent === "report.docx"
+    );
+    expect(fileName, "文件卡片必须展示文件名").toBeTruthy();
+    expect(fileName!.className, "长文件名应换行完整显示").not.toContain("truncate");
     expect(container.textContent).toContain("1,234 字符");
     expect(container.textContent).toContain("3 段待翻译");
     expect(container.textContent).toContain("3 页");

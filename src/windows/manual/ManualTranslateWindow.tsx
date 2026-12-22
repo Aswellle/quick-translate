@@ -671,14 +671,22 @@ export function ManualTranslateWindow() {
           <button
             type="button"
             onClick={swapLanguages}
-            disabled={sourceLang === "auto"}
+            aria-disabled={sourceLang === "auto" || undefined}
+            aria-describedby={
+              sourceLang === "auto" ? "workspace-swap-hint" : undefined
+            }
             aria-label="交换源语言与目标语言"
             title={
               sourceLang === "auto"
                 ? "先指定源语言后可交换"
                 : "交换源语言与目标语言"
             }
-            className="mb-0.5 inline-flex items-center justify-center w-8 h-8 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--hover-bg)] hover:text-[var(--text-primary)] transition-colors disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-[var(--text-secondary)]"
+            className={[
+              "mb-0.5 inline-flex items-center justify-center w-8 h-8 rounded-lg text-[var(--text-secondary)] transition-colors",
+              sourceLang === "auto"
+                ? "opacity-30 cursor-not-allowed"
+                : "hover:bg-[var(--hover-bg)] hover:text-[var(--text-primary)]",
+            ].join(" ")}
           >
             <svg
               className="w-4 h-4"
@@ -718,6 +726,11 @@ export function ManualTranslateWindow() {
           </div>
         </div>
       </header>
+
+      {/* 交换按钮禁用原因：不依赖 title 悬停，读屏与键盘用户同样可获知 */}
+      <span id="workspace-swap-hint" className="sr-only">
+        先指定源语言后可交换
+      </span>
 
       {/* ── 内容区：唯一滚动容器（scroll-stable 预留滚动条槽，切模式不抖动） ── */}
       <main className="flex-1 min-h-0 scroll-stable">
@@ -1162,10 +1175,7 @@ function DocumentPanel({
                 strokeLinejoin="round"
               />
             </svg>
-            <p
-              className="min-w-0 flex-1 truncate text-[13px] font-medium"
-              title={job.file_name}
-            >
+            <p className="min-w-0 flex-1 text-[13px] font-medium [overflow-wrap:anywhere]">
               {job.file_name}
             </p>
             <span

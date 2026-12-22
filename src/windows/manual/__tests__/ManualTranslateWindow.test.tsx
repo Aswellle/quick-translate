@@ -400,18 +400,32 @@ describe("ManualTranslateWindow", () => {
     expect(container.textContent).not.toContain("你好");
   });
 
-  it("交换源语言与目标语言，自动检测时禁用", async () => {
+  it("交换源语言与目标语言，自动检测时 aria-disabled 并说明原因", async () => {
     render();
     const swap = () =>
       container.querySelector(
         'button[aria-label="交换源语言与目标语言"]'
       ) as HTMLButtonElement | null;
     expect(swap(), "交换按钮必须存在").toBeTruthy();
-    expect(swap()!.disabled, "源为自动检测时交换按钮应禁用").toBe(true);
+    expect(swap()!.getAttribute("aria-disabled"), "源为自动检测时不可交换").toBe(
+      "true"
+    );
+    expect(swap()!.getAttribute("aria-describedby")).toBe("workspace-swap-hint");
+    expect(container.querySelector('[id="workspace-swap-hint"]')!.textContent).toContain(
+      "先指定源语言"
+    );
+    // 可聚焦但点击无效：语言保持不变
+    act(() => {
+      swap()!.click();
+    });
+    expect((container.querySelectorAll("select")[0] as HTMLSelectElement).value).toBe(
+      "auto"
+    );
 
     setSelect(container, 0, "en");
     setSelect(container, 1, "ja");
-    expect(swap()!.disabled).toBe(false);
+    expect(swap()!.getAttribute("aria-disabled")).toBeNull();
+    expect(swap()!.getAttribute("aria-describedby")).toBeNull();
     act(() => {
       swap()!.click();
     });
