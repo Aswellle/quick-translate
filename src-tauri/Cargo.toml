@@ -27,7 +27,9 @@ tokio = { version = "1", features = ["full"] }
 # URL 解析：open_url 的 scheme 白名单校验基于标准 URL parser，
 # 不再手写 split("://")（QT-004）。reqwest 已依赖同一 crate。
 url = "2"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+# http2：启用 ALPN/HTTP/2（多路复用）；Google 免费端点对 TLS 1.3 指纹的
+# 429 限制在 HttpClient::build 里通过 max_tls_version(TLS_1_2) 处理。
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "http2"] }
 rusqlite = { version = "0.31", features = ["bundled"] }
 uuid = { version = "1", features = ["v4"] }
 

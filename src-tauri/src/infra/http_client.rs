@@ -35,6 +35,10 @@ impl HttpClient {
             .user_agent("Mozilla/5.0 (compatible; QuickTranslate/0.1)")
             // 使用 rustls（无需系统 OpenSSL）
             .use_rustls_tls()
+            // Google 免费端点的反爬会针对 rustls 的 TLS 1.3 指纹返回
+            // 429「Sorry」页（同一网络下 TLS 1.2 稳定返回 200）；
+            // 限制最高 TLS 1.2 以保证 Google 免费源可用，其余源同样兼容。
+            .max_tls_version(reqwest::tls::Version::TLS_1_2)
             .build()
             .expect("HTTP 客户端初始化失败")
     }
