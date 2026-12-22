@@ -404,6 +404,42 @@ function StepDots({ step }: { step: Step }) {
 
 // ──────────── Step 1: 欢迎 ────────────
 
+/** 功能标签的小图标：统一线性 SVG（与界面其它图标同一套笔触），
+ *  不混用系统 emoji 字体。 */
+function GlobeIcon() {
+  return (
+    <svg className="w-3.5 h-3.5" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <circle cx="8" cy="8" r="6" stroke="currentColor" strokeWidth="1.4" />
+      <path d="M2 8h12M8 2c1.8 1.8 2.7 3.8 2.7 6s-.9 4.2-2.7 6c-1.8-1.8-2.7-3.8-2.7-6S6.2 3.8 8 2z" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function BoltIcon() {
+  return (
+    <svg className="w-3.5 h-3.5" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path d="M9 1.5L3.5 9H8l-1 5.5L12.5 7H8l1-5.5z" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function LockIcon() {
+  return (
+    <svg className="w-3.5 h-3.5" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <rect x="3" y="7" width="10" height="7" rx="1.5" stroke="currentColor" strokeWidth="1.4" />
+      <path d="M5.5 7V5a2.5 2.5 0 015 0v2" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function PlugIcon() {
+  return (
+    <svg className="w-9 h-9 text-[var(--text-secondary)]" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 01-12 0V8zM12 17v4" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
 function StepWelcome({ onNext }: { onNext: () => void }) {
   return (
     <div className="flex flex-col items-center justify-center h-full px-10 py-14 text-center gap-8">
@@ -435,15 +471,15 @@ function StepWelcome({ onNext }: { onNext: () => void }) {
       {/* Feature pills */}
       <div className="flex items-center gap-2 flex-wrap justify-center">
         {[
-          { icon: "🌍", label: `${SUPPORTED_LANGUAGES.length} 种语言` },
-          { icon: "⚡", label: "秒级响应" },
-          { icon: "🔒", label: "密钥本地加密" },
+          { icon: <GlobeIcon />, label: `${SUPPORTED_LANGUAGES.length} 种语言` },
+          { icon: <BoltIcon />, label: "秒级响应" },
+          { icon: <LockIcon />, label: "密钥本地加密" },
         ].map(({ icon, label }) => (
           <div
             key={label}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[var(--surface-tertiary)] dark:bg-[var(--surface-secondary)] text-[12px] font-medium text-[var(--text-secondary)]"
           >
-            <span>{icon}</span>
+            {icon}
             <span>{label}</span>
           </div>
         ))}
@@ -713,7 +749,7 @@ function StepTest({
           testStatus === "ok"      ? "bg-green-50 dark:bg-green-950/30 shadow-glow-green scale-110" :
                                      "bg-red-50 dark:bg-red-950/30",
         ].join(" ")}>
-          {testStatus === "idle"    && "🔌"}
+          {testStatus === "idle"    && <PlugIcon />}
           {showSpinner && (
             <svg className="w-8 h-8 text-[var(--link-text)] animate-spin" viewBox="0 0 24 24" fill="none">
               <circle cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="2" strokeDasharray="60" strokeDashoffset="20" />
