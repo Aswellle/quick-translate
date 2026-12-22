@@ -3,10 +3,10 @@
 //
 // 从 HistoryWindow 内联版本抽出并补齐键盘可及性：打开时焦点落到「取消」
 // （破坏性对话框的首选焦点位是安全选项），Escape 触发取消，Tab 在
-// 对话框内循环。历史单条删除与「清空全部」共用同一组件，避免两个入口
-// 的确认行为各改各的。
+// 对话框内循环，背景内容设为 inert，关闭时焦点还回触发元素。历史单条
+// 删除与「清空全部」共用同一组件，避免两个入口的确认行为各改各的。
 
-import { useEffect, useRef } from "react";
+import { useEffect, useId, useRef } from "react";
 
 interface ConfirmDialogProps {
   title: string;
@@ -25,10 +25,46 @@ export function ConfirmDialog({
 }: ConfirmDialogProps) {
   const cancelRef = useRef<HTMLButtonElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+  const descriptionId = useId();
 
   useEffect(() => {
+    const previousFocus =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+
     // 首焦点落在「取消」：误按 Enter/Space 得到的是安全结果
     cancelRef.current?.focus();
+
+    // 背景（对话框祖先链上每一层的兄弟节点）设为 inert：焦点、点击与
+    // 辅助技术都进不去。已打开的另一个确认框不能被一起冻结。
+    const marked: Element[] = [];
+    let node: Element | null = dialogRef.current;
+    while (node && node !== document.body) {
+      const parent: Element | null = node.parentElement;
+      if (!parent) break;
+      for (const sibling of Array.from(parent.children)) {
+        if (sibling === node) continue;
+        if (sibling.getAttribute("inert") !== null) continue;
+        if (
+          sibling.getAttribute("role") === "alertdialog" ||
+          sibling.querySelector('[role="alertdialog"]')
+        ) {
+          continue;
+        }
+        sibling.setAttribute("inert", "");
+        marked.push(sibling);
+      }
+      node = parent;
+    }
+
+    return () => {
+      for (const el of marked) el.removeAttribute("inert");
+      if (previousFocus && previousFocus.isConnected) {
+        previousFocus.focus();
+      }
+    };
   }, []);
 
   useEffect(() => {
@@ -68,7 +104,8 @@ export function ConfirmDialog({
         ref={dialogRef}
         role="alertdialog"
         aria-modal="true"
-        aria-label={title}
+        aria-labelledby={titleId}
+        aria-describedby={descriptionId}
         className="mx-6 p-5 rounded-2xl shadow-macos-lg w-full max-w-xs animate-scale-in bg-[var(--surface-primary)] dark:bg-[var(--surface-secondary)] border border-[var(--border-secondary)]"
         onClick={(e) => e.stopPropagation()}
       >
@@ -79,8 +116,8 @@ export function ConfirmDialog({
             </svg>
           </div>
           <div>
-            <p className="text-[13px] font-semibold text-[var(--text-primary)]">{title}</p>
-            <p className="text-[12px] text-[var(--text-secondary)] mt-0.5">{description}</p>
+            <p id={titleId} className="text-[13px] font-semibold text-[var(--text-primary)]">{title}</p>
+            <p id={descriptionId} className="text-[12px] text-[var(--text-secondary)] mt-0.5">{description}</p>
           </div>
         </div>
         <div className="flex gap-2 justify-end mt-4">
