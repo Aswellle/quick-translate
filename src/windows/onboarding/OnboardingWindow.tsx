@@ -40,8 +40,18 @@ const CONFETTI_COLORS = ["#007AFF", "#5856D6", "#34C759", "#FFCC00", "#FF2D55", 
 const fireConfetti = confetti.create(undefined, {
   useWorker: false,
   resize: true,
-  disableForReducedMotion: false,
+  disableForReducedMotion: true,
 });
+
+/** 系统是否开启「减少动态效果」：撒花是一次性庆祝，但对前庭敏感用户
+ *  仍应尊重系统偏好，直接跳过整段动画而不是播半截。 */
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  );
+}
 
 /** 一次庆祝的时长上限：清理定时器据此兜底，避免窗口隐藏后仍占着画布。 */
 const CELEBRATION_MS = 4200;
@@ -60,12 +70,13 @@ const CELEBRATION_MS = 4200;
  *  两处刻意的确定性（此前偶发「配好了却没有任何撒花」）：
  *  - 静态导入：撒花此前走动态 import 分包，包加载一旦失败整段庆祝静默
  *    消失；它只有 4KB(gzip)，直接并入主包换取必定可用。
- *  - 不按 prefers-reduced-motion 静默跳过：这是用户亲手配好密钥那一刻
- *    的一次性奖励动效，跳过会被当成「功能没生效」。单次、由用户操作
- *    直接触发，不构成持续性动效负担。
+ *  - 尊重 prefers-reduced-motion：开启减少动态效果时整段跳过（页面本身
+ *    仍有完成图标与文案作为状态反馈），不播半截动画。
  *
  *  返回清理函数：调用方在卸载时取消尚未触发的分段。 */
 function celebrate(): () => void {
+  if (prefersReducedMotion()) return () => {};
+
   const base: confetti.Options = {
     colors: CONFETTI_COLORS,
     zIndex: 100,

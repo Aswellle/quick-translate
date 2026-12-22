@@ -176,4 +176,21 @@ describe("完成页撒花", () => {
     await reachDonePage();
     expect(createCalls[0]?.resize).toBe(true);
   });
+
+  /** 系统开启「减少动态效果」时整段跳过，不触发任何一次 fire。 */
+  it("prefers-reduced-motion 时不触发撒花", async () => {
+    const original = window.matchMedia;
+    window.matchMedia = vi.fn().mockReturnValue({ matches: true }) as unknown as typeof window.matchMedia;
+    try {
+      await reachDonePage();
+      expect(container.textContent).toContain("一切就绪");
+      expect(fired.length).toBe(0);
+      await act(async () => {
+        vi.advanceTimersByTime(2000);
+      });
+      expect(fired.length).toBe(0);
+    } finally {
+      window.matchMedia = original;
+    }
+  });
 });
