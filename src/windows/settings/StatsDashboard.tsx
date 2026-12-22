@@ -28,7 +28,7 @@ const CHART_ACCENT = "var(--system-blue)";
 const CHART_GRID = "var(--border-secondary)";
 const CHART_AXIS = "var(--text-tertiary)";
 
-const TICK_STYLE = { fontSize: 10.5, fill: CHART_AXIS } as const;
+const TICK_STYLE = { fontSize: 12, fill: CHART_AXIS } as const;
 
 const WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
 
@@ -217,7 +217,7 @@ function ProviderChart({ byProvider }: { byProvider: StatsResult["by_provider"] 
         <YAxis
           type="category"
           dataKey="name"
-          tick={{ ...TICK_STYLE, fontSize: 11 }}
+          tick={TICK_STYLE}
           axisLine={false}
           tickLine={false}
           width={64}
