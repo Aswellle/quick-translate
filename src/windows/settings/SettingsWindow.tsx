@@ -681,6 +681,7 @@ function GeneralTab({
         runtimeSnapshot={runtimeSnapshot}
         runtimeDiag={runtimeDiag}
         providerStatus={providerStatus}
+        configuredProvider={draft.provider}
         onNavigate={onNavigate}
       />
 
@@ -917,6 +918,7 @@ function Dashboard({
   runtimeSnapshot,
   runtimeDiag,
   providerStatus,
+  configuredProvider,
   onNavigate,
 }: {
   stats: StatsResult | null;
@@ -924,6 +926,7 @@ function Dashboard({
   runtimeSnapshot: RuntimeStatusSnapshot | null;
   runtimeDiag: RuntimeDiagnostics | null;
   providerStatus: Record<string, ProviderStatus>;
+  configuredProvider: AppConfig["provider"];
   onNavigate: (tab: TabId) => void;
 }) {
   const overall = runtimeSnapshot?.overall;
@@ -939,9 +942,12 @@ function Dashboard({
   const degradedProviders = Object.values(providerStatus).filter(
     (p) => p.requires_api_key && p.is_available && p.health_state !== "healthy"
   );
-  const activeProvider = Object.values(providerStatus).find(
-    (p) => p.is_available && p.requires_api_key
-  );
+  // 主力翻译源以配置的默认源为准，不能按 providerStatus 的返回顺序猜：
+  // 配置了多个可用源时，数组第一个不一定是用户选的默认源。
+  const activeProviderName =
+    PROVIDERS.find((p) => p.id === configuredProvider)?.name ??
+    providerStatus[configuredProvider]?.name ??
+    configuredProvider;
 
   return (
     <div className="space-y-3">
@@ -965,7 +971,7 @@ function Dashboard({
             <p className="text-[11.5px] text-[var(--text-secondary)] mt-0.5 truncate">
               {runtimeDiag
                 ? `已运行 ${formatUptime(runtimeDiag.uptime_ms)}` +
-                  (activeProvider ? ` · 主力翻译源 ${activeProvider.name}` : "")
+                  ` · 主力翻译源 ${activeProviderName}`
                 : "正在读取运行状态…"}
             </p>
           </div>
