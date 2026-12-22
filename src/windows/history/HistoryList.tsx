@@ -119,54 +119,56 @@ const RecordCard = memo(function RecordCard({
   onDelete,
   onStar,
 }: RecordCardProps) {
+  const panelId = `history-record-panel-${record.id}`;
   return (
     <div
       className={[
-        "rounded-xl overflow-hidden transition-colors duration-150 cursor-pointer",
+        "rounded-xl overflow-hidden transition-colors duration-150",
         "border",
         isExpanded
           ? "bg-[var(--surface-primary)] dark:bg-[var(--surface-secondary)] border-[var(--system-blue)]/25 dark:border-[var(--system-blue)]/40 shadow-sm"
           : "bg-[var(--card-bg)] border-[var(--card-border)] hover:border-[var(--system-blue)]/25 dark:hover:border-[var(--system-blue)]/40 hover:shadow-sm",
       ].join(" ")}
-      role="button"
-      tabIndex={0}
-      aria-expanded={isExpanded}
-      onClick={() => onToggle(record.id)}
-      onKeyDown={(e) => {
-        // 卡片是键盘可达的展开/收起开关：展开视图里的收藏/删除/复制
-        // 只在展开后存在，没有这条路径键盘用户就完全够不到这些操作
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          onToggle(record.id);
-        }
-      }}
     >
-      {/* ── 折叠视图 ──
-          信息层级：译文（主）> 原文（次）> 语言/来源/时间（元信息）。
-          译文用 2 行显示而不是单行截断 —— 单行在 110 字窗口里通常只剩
-          前半句，用户要判断「是不是我要的那条」必须展开，扫读效率很低。 */}
-      <div className="px-4 py-3">
-        <div className="flex items-start justify-between gap-2">
-          <div className="flex-1 min-w-0 space-y-1.5">
+      {/* 折叠头是独立的 disclosure 按钮：卡片内不再嵌套 role=button，
+          展开区的复制/收藏/删除按钮不会被读屏归进外层按钮。 */}
+      <button
+        type="button"
+        onClick={() => onToggle(record.id)}
+        aria-expanded={isExpanded}
+        aria-controls={panelId}
+        className="w-full text-left px-4 py-3 block focus-visible:outline-offset-[-2px]"
+      >
+        {/* ── 折叠视图 ──
+            信息层级：译文（主）> 原文（次）> 语言/来源/时间（元信息）。
+            译文用 2 行显示而不是单行截断 —— 单行在 110 字窗口里通常只剩
+            前半句，用户要判断「是不是我要的那条」必须展开，扫读效率很低。 */}
+        <span className="flex items-start justify-between gap-2">
+          <span className="flex-1 min-w-0 space-y-1.5 block">
             {/* 译文：主信息，允许两行 */}
-            <p className="text-[13px] text-[var(--text-primary)] leading-snug line-clamp-2">
+            <span className="block text-[13px] text-[var(--text-primary)] leading-snug line-clamp-2">
               <Highlight
                 text={truncateAround(record.translated_text, searchQuery)}
                 query={searchQuery}
               />
-            </p>
+            </span>
             {/* 原文：次信息，单行 */}
-            <p className="text-[12px] text-[var(--text-secondary)] truncate font-mono">
+            <span className="block text-[12px] text-[var(--text-secondary)] truncate font-mono">
               <Highlight
                 text={truncateAround(record.source_text, searchQuery)}
                 query={searchQuery}
               />
-            </p>
-          </div>
+            </span>
+          </span>
           {/* 收藏星标 + 展开箭头 */}
-          <div className="flex items-center gap-1.5 mt-0.5 flex-shrink-0">
+          <span className="flex items-center gap-1.5 mt-0.5 flex-shrink-0">
             {record.is_starred && (
-              <svg className="w-3.5 h-3.5 text-[var(--star-text)]" viewBox="0 0 16 16" fill="currentColor">
+              <svg
+                className="w-3.5 h-3.5 text-[var(--star-text)]"
+                viewBox="0 0 16 16"
+                fill="currentColor"
+                aria-hidden="true"
+              >
                 <path d="M8 1.5l1.75 3.5 3.9.57-2.82 2.74.66 3.88L8 10.35l-3.49 1.84.66-3.88-2.82-2.74 3.9-.57L8 1.5z" />
               </svg>
             )}
@@ -178,13 +180,14 @@ const RecordCard = memo(function RecordCard({
               ].join(" ")}
               viewBox="0 0 16 16"
               fill="none"
+              aria-hidden="true"
             >
               <path d="M4 6l4 4 4-4" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
-          </div>
-        </div>
+          </span>
+        </span>
         {/* 元信息行 */}
-        <div className="flex items-center gap-2 mt-2">
+        <span className="flex items-center gap-2 mt-2">
           <span className="text-[11px] font-medium text-[var(--text-secondary)]">
             {getLangName(record.source_lang)} → {getLangName(record.target_lang)}
           </span>
@@ -202,14 +205,14 @@ const RecordCard = memo(function RecordCard({
           >
             {formatRelative(record.created_at)}
           </span>
-        </div>
-      </div>
+        </span>
+      </button>
 
       {/* ── 展开视图 ── */}
       {isExpanded && (
         <div
+          id={panelId}
           className="border-t border-[var(--border-secondary)] px-4 py-3.5 space-y-3"
-          onClick={(e) => e.stopPropagation()}
         >
           <div>
             <p className="text-[11.5px] font-semibold text-[var(--text-secondary)] tracking-wide mb-1">
@@ -232,6 +235,8 @@ const RecordCard = memo(function RecordCard({
             <div className="flex items-center gap-1">
               <CopyButton text={record.translated_text} label="译文" />
               <button
+                type="button"
+                aria-pressed={record.is_starred}
                 onClick={() => onStar(record.id)}
                 className={[
                   "inline-flex items-center gap-1 px-2 py-1 rounded-md text-[12px] transition-colors",
@@ -240,16 +245,17 @@ const RecordCard = memo(function RecordCard({
                     : "text-[var(--text-secondary)] hover:text-[var(--star-text)] hover:bg-[var(--star-active-bg)]",
                 ].join(" ")}
               >
-                <svg className="w-3 h-3" viewBox="0 0 16 16" fill={record.is_starred ? "currentColor" : "none"}>
+                <svg className="w-3 h-3" viewBox="0 0 16 16" fill={record.is_starred ? "currentColor" : "none"} aria-hidden="true">
                   <path d="M8 1.5l1.75 3.5 3.9.57-2.82 2.74.66 3.88L8 10.35l-3.49 1.84.66-3.88-2.82-2.74 3.9-.57L8 1.5z" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" />
                 </svg>
                 {record.is_starred ? "已收藏" : "收藏"}
               </button>
               <button
+                type="button"
                 onClick={() => onDelete(record.id)}
                 className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[12px] text-[var(--text-secondary)] hover:text-[var(--status-danger-text)] hover:bg-red-50 dark:hover:bg-red-950/20 transition-colors"
               >
-                <svg className="w-3 h-3" viewBox="0 0 16 16" fill="none">
+                <svg className="w-3 h-3" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                   <path d="M2 4h12M5 4V2.5A.5.5 0 015.5 2h5a.5.5 0 01.5.5V4M6 7v5M10 7v5M3 4l1 9.5A.5.5 0 004.5 14h7a.5.5 0 00.5-.5L13 4" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" />
                 </svg>
                 删除
