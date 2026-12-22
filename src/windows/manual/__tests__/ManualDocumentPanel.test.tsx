@@ -317,6 +317,21 @@ describe("ManualTranslateWindow 文稿面板", () => {
     expect(container.textContent).toContain("从本机导入文档开始翻译");
   });
 
+  it("导入失败展示后端给出的具体原因，而不是笼统的配置错误", async () => {
+    mockedPick.mockResolvedValue("C:/docs/scan.pdf");
+    mockedImport.mockRejectedValue({
+      code: "DOCUMENT_IMPORT_FAILED",
+      message: "文档中没有可提取的文本（扫描件暂不支持 OCR）",
+    });
+    render();
+    openDocumentTab();
+    clickByText(container, "选择文件…");
+    await flush();
+
+    expect(container.textContent).toContain("扫描件暂不支持 OCR");
+    expect(container.textContent).not.toContain("配置错误");
+  });
+
   it("拖放文件：悬停显示落点提示，松开即导入并切到文稿模式", async () => {
     mockedImport.mockResolvedValue(INFO);
     render();
