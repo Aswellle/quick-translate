@@ -14,16 +14,13 @@ use crate::types::{ProviderInfo, TranslationResult};
 
 const GOOGLE_TRANSLATE_URL: &str = "https://translate.googleapis.com/translate_a/single";
 
-/// Google 端点接受的最大 URL 字节数（QT-012）。
+/// Google 端点 GET 请求的最大 URL 字节数（QT-012）。
 ///
-/// 该端点走 GET query，文本经 form 编码进 `q` 参数：CJK 每字编码后占
-/// 9 字节、emoji 占 12 字节 —— 5000 个 CJK 字符（应用的全局上限）编码后
-/// 仅 q 一项就 ≈45KB。业界通用的服务器/代理 URL 预算是 ~8KB，取 7500
-/// 留出余量：超限请求在客户端快速失败（HTTP 414 语义），而不是把一个
-/// 注定过长的请求发给服务器后得到含混的 4xx/413，再走完整个 fallback。
-///
-/// **阈值是保守估计**：真实端点的精确接受范围需要 opt-in 实测标定
-/// （EXTERNAL_VALIDATION_REQUIRED），当前取值只保证不误伤正常长度。
+/// 文本经 form 编码进 `q` 参数：CJK 每字编码后占 9 字节、emoji 占 12
+/// 字节 —— 5000 个 CJK 字符（应用的全局上限）编码后仅 q 一项就 ≈45KB。
+/// 业界通用的服务器/代理 URL 预算是 ~8KB，取 7500 留出余量：超过预算时
+/// 改用同一端点的 POST form 提交（服务端同样接受，body 不受 URL 长度
+/// 限制），而不是让长中文段落直接失败。
 const GOOGLE_MAX_URL_BYTES: usize = 7_500;
 
 /// 轮换 User-Agent 池（降低单 UA 被限流的概率）
@@ -70,6 +67,11 @@ impl GoogleProvider {
             .append_pair("q", text)
             .finish();
         GOOGLE_TRANSLATE_URL.len() + 1 + query.len() // '?' + query
+    }
+
+    /// 编码后的 GET URL 超预算时改用 POST form 提交。
+    fn requires_post(text: &str, sl: &str, tl: &str) -> bool {
+        Self::encoded_url_len(text, sl, tl) > GOOGLE_MAX_URL_BYTES
     }
 
     /// ISO 639-1 → Google 语言代码
@@ -124,21 +126,29 @@ impl GoogleProvider {
         let ua = self.next_ua();
         let start = Instant::now();
 
-        let response = self
-            .http_client
-            .client()
-            .get(GOOGLE_TRANSLATE_URL)
-            .header("User-Agent", ua)
-            .query(&[
-                ("client", "gtx"),
-                ("sl", sl),
-                ("tl", tl),
-                ("dt", "t"),
-                ("q", text),
-            ])
-            .send()
-            .await
-            .map_err(AppError::from)?;
+        let params = [
+            ("client", "gtx"),
+            ("sl", sl),
+            ("tl", tl),
+            ("dt", "t"),
+            ("q", text),
+        ];
+        // GET query 受 URL 长度限制（CJK 每字编码后 9 字节）；超预算时改用
+        // 同一端点的 POST form 提交，长中文段落不会在客户端被 414 拦死。
+        let request = if Self::requires_post(text, sl, tl) {
+            self.http_client
+                .client()
+                .post(GOOGLE_TRANSLATE_URL)
+                .header("User-Agent", ua)
+                .form(&params)
+        } else {
+            self.http_client
+                .client()
+                .get(GOOGLE_TRANSLATE_URL)
+                .header("User-Agent", ua)
+                .query(&params)
+        };
+        let response = request.send().await.map_err(AppError::from)?;
 
         let duration_ms = start.elapsed().as_millis() as u64;
         let status = response.status();
@@ -192,15 +202,8 @@ impl TranslationProvider for GoogleProvider {
             .map(Self::to_google_lang)
             .unwrap_or("auto");
 
-        // QT-012：GET query 承载全文 —— 编码后超长的请求在客户端快速失败。
-        // 分类为 InputTooLong（允许 fallback 到 POST 型源，但不重试、不熔断
-        // 健康的 Google）；414 = URI Too Long。
-        if Self::encoded_url_len(text, sl, tl) > GOOGLE_MAX_URL_BYTES {
-            return Err(AppError::ProviderRejected {
-                provider: "google".to_string(),
-                status: 414,
-            });
-        }
+        // 传输方式由 do_request 按编码后的 URL 长度决定：预算内走 GET，
+        // 超预算（长中文/emoji 段落）自动改用同一端点的 POST form。
 
         // 这里**不再**自己重试。
         //
@@ -299,42 +302,24 @@ mod tests {
         assert!(emoji > cjk, "emoji 编码膨胀更甚于 CJK");
     }
 
-    /// 护栏：超限文本在进入网络层之前快速失败，分类为 Permanent
-    /// （414 = URI Too Long）—— 不熔断健康的 Google，fallback 继续尝试
-    /// POST 型翻译源。
-    #[tokio::test]
-    async fn over_limit_text_fails_fast_without_network() {
-        let provider = GoogleProvider::new(Arc::new(HttpClient::new()));
-        let cjk_5000 = "中".repeat(crate::system::translation::request::MAX_TEXT_CHARS);
-
-        let err = provider
-            .translate(&cjk_5000, "zh")
-            .await
-            .expect_err("超限文本必须被拦截");
-
-        match err {
-            AppError::ProviderRejected { provider, status } => {
-                assert_eq!(provider, "google");
-                assert_eq!(status, 414, "语义必须是 URI Too Long");
-            }
-            other => panic!("应分类为 ProviderRejected(414)，实际: {:?}", other),
-        }
-    }
-
-    /// 边界：护栏只拦「编码后超限」的请求 —— 短文本（哪怕 5000 个
-    /// ASCII 字符，≈6KB）必须放行到网络层。这里不真发请求：护栏判定
-    /// 是纯函数，直接断言阈值两侧的判定结果。
+    /// 超限文本不再快速失败，而是改用同一端点的 POST form（服务端同样接受，
+    /// body 不受 URL 长度限制）—— 否则长中文段落会永远翻译失败。
     #[test]
-    fn guard_boundary_matches_encoded_length() {
-        let under = "a".repeat(5000); // ≈6.1KB < 7500
+    fn post_transport_selected_when_url_budget_exceeded() {
+        let ascii_5000 = "a".repeat(5000); // ≈6.1KB < 7500
         assert!(
-            GoogleProvider::encoded_url_len(&under, "auto", "zh-CN") <= GOOGLE_MAX_URL_BYTES,
-            "5000 ASCII 应在预算内"
+            !GoogleProvider::requires_post(&ascii_5000, "auto", "zh-CN"),
+            "5000 ASCII 仍在 GET 预算内"
         );
-        let over = "中".repeat(1000); // 9KB > 7500
+        let cjk_1000 = "中".repeat(1000); // 9KB > 7500
         assert!(
-            GoogleProvider::encoded_url_len(&over, "auto", "zh-CN") > GOOGLE_MAX_URL_BYTES,
-            "1000 CJK（9KB 编码）应超预算"
+            GoogleProvider::requires_post(&cjk_1000, "auto", "zh-CN"),
+            "1000 CJK（9KB 编码）应改用 POST"
+        );
+        let cjk_5000 = "中".repeat(crate::system::translation::request::MAX_TEXT_CHARS);
+        assert!(
+            GoogleProvider::requires_post(&cjk_5000, "auto", "en"),
+            "全局上限的 CJK 文本必须走 POST"
         );
     }
 }

@@ -27,7 +27,9 @@ tokio = { version = "1", features = ["full"] }
 # URL 解析：open_url 的 scheme 白名单校验基于标准 URL parser，
 # 不再手写 split("://")（QT-004）。reqwest 已依赖同一 crate。
 url = "2"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+# http2：启用 ALPN/HTTP/2（多路复用）；Google 免费端点对 TLS 1.3 指纹的
+# 429 限制在 HttpClient::build 里通过 max_tls_version(TLS_1_2) 处理。
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "http2"] }
 rusqlite = { version = "0.31", features = ["bundled"] }
 uuid = { version = "1", features = ["v4"] }
 
@@ -42,12 +44,13 @@ time = { version = "0.3", features = ["local-offset"] }
 thiserror = "2"
 async-trait = "0.1"
 
-# 文稿导入：DOCX 是 zip 包 + XML，PDF 文本层是纯解析。
-# 这两个 crate 已在依赖树中（tauri-plugin-updater 传递依赖 zip，
-# plist 传递依赖 quick-xml），显式声明并只开启需要的特性，
-# 不引入新的 crate 版本或体积。
+# 文稿导入：DOCX 是 zip 包 + XML，PDF 文本层由 pdf-extract 解析
+# （FlateDecode 压缩流、对象流、CID/ToUnicode 字体映射与空口令加密 PDF）。
+# zip / quick-xml 已在依赖树中（tauri-plugin-updater 传递依赖 zip，
+# plist 传递依赖 quick-xml），显式声明并只开启需要的特性。
 zip = { version = "4", default-features = false, features = ["deflate"] }
 quick-xml = "0.38"
+pdf-extract = "0.12"
 
 # 文稿任务的取消信号。CancellationToken 能中止正在进行的网络请求，
 # 且迟到结果天然被丢弃 —— 这是「取消后不得写入结果」不变量的一半。

@@ -28,7 +28,7 @@ const CHART_ACCENT = "var(--system-blue)";
 const CHART_GRID = "var(--border-secondary)";
 const CHART_AXIS = "var(--text-tertiary)";
 
-const TICK_STYLE = { fontSize: 10.5, fill: CHART_AXIS } as const;
+const TICK_STYLE = { fontSize: 12, fill: CHART_AXIS } as const;
 
 const WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
 
@@ -71,10 +71,21 @@ function TrendChart({ daily }: { daily: StatsResult["daily"] }) {
     [daily, compact]
   );
   const rangeTotal = useMemo(() => data.reduce((s, d) => s + d.count, 0), [data]);
+  const summary = useMemo(() => {
+    if (data.length === 0) return "翻译趋势图：暂无数据";
+    const peak = data.reduce((a, b) => (b.count > a.count ? b : a), data[0]);
+    return `翻译趋势图：${data.length} 天共 ${rangeTotal} 次翻译，峰值在 ${fullDate(peak.date_ms)}（${peak.count} 次）`;
+  }, [data, rangeTotal]);
 
   return (
-    <ResponsiveContainer width="100%" height={150}>
-      <AreaChart data={data} margin={{ top: 8, right: 8, left: -20, bottom: 0 }}>
+    <div>
+      <div role="img" aria-label={summary}>
+        <ResponsiveContainer width="100%" height={150}>
+      <AreaChart
+        data={data}
+        accessibilityLayer={false}
+        margin={{ top: 8, right: 8, left: -20, bottom: 0 }}
+      >
         <defs>
           {/* 面积渐变：主色由浓到透，替代纯色平涂 */}
           <linearGradient id="trendFill" x1="0" y1="0" x2="0" y2="1">
@@ -114,7 +125,29 @@ function TrendChart({ daily }: { daily: StatsResult["daily"] }) {
           isAnimationActive={false}
         />
       </AreaChart>
-    </ResponsiveContainer>
+        </ResponsiveContainer>
+      </div>
+      {/* 完整逐日数据：图形对读屏隐藏为一张带表头的数据表 */}
+      <table className="sr-only">
+        <caption>翻译趋势明细</caption>
+        <thead>
+          <tr>
+            <th scope="col">日期</th>
+            <th scope="col">翻译次数</th>
+            <th scope="col">字符数</th>
+          </tr>
+        </thead>
+        <tbody>
+          {data.map((d) => (
+            <tr key={d.date_ms}>
+              <th scope="row">{fullDate(d.date_ms)}</th>
+              <td>{d.count}</td>
+              <td>{d.chars}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
   );
 }
 
@@ -129,7 +162,7 @@ function TrendTooltip({ active, payload, rangeTotal }: {
   const pct = rangeTotal > 0 ? Math.round((d.count / rangeTotal) * 100) : 0;
   return (
     <div className="rounded-xl bg-[var(--surface-primary)] dark:bg-[var(--surface-secondary)] border border-[var(--border-secondary)] shadow-[var(--card-shadow)] px-3 py-2 min-w-[132px]">
-      <p className="text-[11px] font-semibold text-[var(--text-primary)]">
+      <p className="text-[12px] font-semibold text-[var(--text-primary)]">
         {fullDate(d.date_ms)}
         <span className="text-[var(--text-tertiary)] font-normal ml-1.5">{d.label}</span>
       </p>
@@ -142,7 +175,7 @@ function TrendTooltip({ active, payload, rangeTotal }: {
           <span>字符</span>
           <span className="font-medium text-[var(--text-primary)] tabular-nums">{d.chars.toLocaleString()}</span>
         </p>
-        <p className="text-[11px] text-[var(--text-tertiary)] flex justify-between gap-3 pt-0.5 border-t border-[var(--border-secondary)] mt-1">
+        <p className="text-[12px] text-[var(--text-tertiary)] flex justify-between gap-3 pt-0.5 border-t border-[var(--border-secondary)] mt-1">
           <span>占当前区间</span>
           <span className="tabular-nums">{pct}%</span>
         </p>
@@ -164,15 +197,27 @@ function ProviderChart({ byProvider }: { byProvider: StatsResult["by_provider"] 
     [byProvider]
   );
   const total = useMemo(() => data.reduce((s, d) => s + d.count, 0), [data]);
+  const summary = useMemo(() => {
+    if (data.length === 0) return "翻译源分布图：暂无数据";
+    const top = data[0];
+    return `翻译源分布图：${data.length} 个来源共 ${total} 次翻译，最多的是 ${top.name}（${top.count} 次）`;
+  }, [data, total]);
 
   return (
-    <ResponsiveContainer width="100%" height={data.length * 32 + 12}>
-      <BarChart data={data} layout="vertical" margin={{ top: 0, right: 24, left: 0, bottom: 0 }}>
+    <div>
+      <div role="img" aria-label={summary}>
+        <ResponsiveContainer width="100%" height={data.length * 32 + 12}>
+      <BarChart
+        data={data}
+        layout="vertical"
+        accessibilityLayer={false}
+        margin={{ top: 0, right: 24, left: 0, bottom: 0 }}
+      >
         <XAxis type="number" hide allowDecimals={false} />
         <YAxis
           type="category"
           dataKey="name"
-          tick={{ ...TICK_STYLE, fontSize: 11 }}
+          tick={TICK_STYLE}
           axisLine={false}
           tickLine={false}
           width={64}
@@ -188,7 +233,26 @@ function ProviderChart({ byProvider }: { byProvider: StatsResult["by_provider"] 
           ))}
         </Bar>
       </BarChart>
-    </ResponsiveContainer>
+        </ResponsiveContainer>
+      </div>
+      <table className="sr-only">
+        <caption>翻译源分布明细</caption>
+        <thead>
+          <tr>
+            <th scope="col">翻译源</th>
+            <th scope="col">翻译次数</th>
+          </tr>
+        </thead>
+        <tbody>
+          {data.map((d) => (
+            <tr key={d.name}>
+              <th scope="row">{d.name}</th>
+              <td>{d.count}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
   );
 }
 
@@ -203,7 +267,7 @@ function ProviderTooltip({ active, payload, total }: {
   const pct = total > 0 ? Math.round((d.count / total) * 100) : 0;
   return (
     <div className="rounded-xl bg-[var(--surface-primary)] dark:bg-[var(--surface-secondary)] border border-[var(--border-secondary)] shadow-[var(--card-shadow)] px-3 py-2">
-      <p className="text-[11px] font-semibold text-[var(--text-primary)]">{d.name}</p>
+      <p className="text-[12px] font-semibold text-[var(--text-primary)]">{d.name}</p>
       <p className="text-[12px] text-[var(--text-secondary)] mt-0.5 tabular-nums">
         <span className="font-semibold text-[var(--text-primary)]">{d.count}</span> 次
         <span className="text-[var(--text-tertiary)] ml-1.5">· {pct}%</span>

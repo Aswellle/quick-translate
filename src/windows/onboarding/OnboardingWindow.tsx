@@ -12,7 +12,8 @@ import confetti from "canvas-confetti";
 import {
   setConfigBatch, validateProvider, completeOnboarding, openUrl,
 } from "@/lib/commands";
-import { PROVIDERS, type ProviderId } from "@/lib/constants";
+import { PROVIDERS, SUPPORTED_LANGUAGES, type ProviderId } from "@/lib/constants";
+import { isMacPlatform } from "@/lib/hotkeys";
 import { toast } from "@/components/ToastManager";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 
@@ -40,8 +41,18 @@ const CONFETTI_COLORS = ["#007AFF", "#5856D6", "#34C759", "#FFCC00", "#FF2D55", 
 const fireConfetti = confetti.create(undefined, {
   useWorker: false,
   resize: true,
-  disableForReducedMotion: false,
+  disableForReducedMotion: true,
 });
+
+/** 系统是否开启「减少动态效果」：撒花是一次性庆祝，但对前庭敏感用户
+ *  仍应尊重系统偏好，直接跳过整段动画而不是播半截。 */
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  );
+}
 
 /** 一次庆祝的时长上限：清理定时器据此兜底，避免窗口隐藏后仍占着画布。 */
 const CELEBRATION_MS = 4200;
@@ -60,12 +71,13 @@ const CELEBRATION_MS = 4200;
  *  两处刻意的确定性（此前偶发「配好了却没有任何撒花」）：
  *  - 静态导入：撒花此前走动态 import 分包，包加载一旦失败整段庆祝静默
  *    消失；它只有 4KB(gzip)，直接并入主包换取必定可用。
- *  - 不按 prefers-reduced-motion 静默跳过：这是用户亲手配好密钥那一刻
- *    的一次性奖励动效，跳过会被当成「功能没生效」。单次、由用户操作
- *    直接触发，不构成持续性动效负担。
+ *  - 尊重 prefers-reduced-motion：开启减少动态效果时整段跳过（页面本身
+ *    仍有完成图标与文案作为状态反馈），不播半截动画。
  *
  *  返回清理函数：调用方在卸载时取消尚未触发的分段。 */
 function celebrate(): () => void {
+  if (prefersReducedMotion()) return () => {};
+
   const base: confetti.Options = {
     colors: CONFETTI_COLORS,
     zIndex: 100,
@@ -334,20 +346,28 @@ const STEP_ORDER: Array<{ id: Step; label: string }> = [
 function StepDots({ step }: { step: Step }) {
   const idx = STEP_ORDER.findIndex(s => s.id === step);
   return (
-    <div className="relative z-10 flex items-center justify-center gap-2 pt-4 pb-1">
+    <ol
+      aria-label="配置进度"
+      className="relative z-10 flex items-center justify-center gap-2 pt-4 pb-1 list-none"
+    >
       {STEP_ORDER.map((s, i) => {
         const done = i < idx;
         const active = i === idx;
         return (
-          <div key={s.id} className="flex items-center gap-2">
+          <li
+            key={s.id}
+            aria-current={active ? "step" : undefined}
+            className="flex items-center gap-2"
+          >
             <div className="flex items-center gap-1.5">
               <div
+                aria-hidden="true"
                 className={[
-                  "w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-bold transition-all duration-300",
+                  "w-5 h-5 rounded-full flex items-center justify-center text-[12px] font-bold transition-all duration-300",
                   done
-                    ? "bg-[var(--system-green)] text-white"
+                    ? "bg-[var(--success-fill)] text-white"
                     : active
-                      ? "bg-[var(--system-blue)] text-white scale-110"
+                      ? "bg-[var(--accent-fill)] text-white scale-110"
                       : "bg-[var(--surface-tertiary)] dark:bg-[var(--surface-secondary)] text-[var(--text-secondary)]",
                 ].join(" ")}
               >
@@ -360,26 +380,65 @@ function StepDots({ step }: { step: Step }) {
                 )}
               </div>
               <span className={[
-                "text-[11px] transition-colors duration-300",
+                "text-[12px] transition-colors duration-300",
                 active ? "text-[var(--text-primary)] font-medium" : "text-[var(--text-secondary)]",
               ].join(" ")}>
                 {s.label}
               </span>
             </div>
             {i < STEP_ORDER.length - 1 && (
-              <div className={[
-                "w-6 h-px transition-colors duration-300",
-                done ? "bg-[var(--system-green)]/60" : "bg-[var(--border-primary)]",
-              ].join(" ")} />
+              <div
+                aria-hidden="true"
+                className={[
+                  "w-6 h-px transition-colors duration-300",
+                  done ? "bg-[var(--system-green)]/60" : "bg-[var(--border-primary)]",
+                ].join(" ")}
+              />
             )}
-          </div>
+          </li>
         );
       })}
-    </div>
+    </ol>
   );
 }
 
 // ──────────── Step 1: 欢迎 ────────────
+
+/** 功能标签的小图标：统一线性 SVG（与界面其它图标同一套笔触），
+ *  不混用系统 emoji 字体。 */
+function GlobeIcon() {
+  return (
+    <svg className="w-3.5 h-3.5" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <circle cx="8" cy="8" r="6" stroke="currentColor" strokeWidth="1.4" />
+      <path d="M2 8h12M8 2c1.8 1.8 2.7 3.8 2.7 6s-.9 4.2-2.7 6c-1.8-1.8-2.7-3.8-2.7-6S6.2 3.8 8 2z" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function BoltIcon() {
+  return (
+    <svg className="w-3.5 h-3.5" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path d="M9 1.5L3.5 9H8l-1 5.5L12.5 7H8l1-5.5z" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function LockIcon() {
+  return (
+    <svg className="w-3.5 h-3.5" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <rect x="3" y="7" width="10" height="7" rx="1.5" stroke="currentColor" strokeWidth="1.4" />
+      <path d="M5.5 7V5a2.5 2.5 0 015 0v2" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function PlugIcon() {
+  return (
+    <svg className="w-9 h-9 text-[var(--text-secondary)]" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 01-12 0V8zM12 17v4" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
 
 function StepWelcome({ onNext }: { onNext: () => void }) {
   return (
@@ -412,15 +471,15 @@ function StepWelcome({ onNext }: { onNext: () => void }) {
       {/* Feature pills */}
       <div className="flex items-center gap-2 flex-wrap justify-center">
         {[
-          { icon: "🌍", label: "11 种语言" },
-          { icon: "⚡", label: "秒级响应" },
-          { icon: "🔒", label: "密钥本地加密" },
+          { icon: <GlobeIcon />, label: `${SUPPORTED_LANGUAGES.length} 种语言` },
+          { icon: <BoltIcon />, label: "秒级响应" },
+          { icon: <LockIcon />, label: "密钥本地加密" },
         ].map(({ icon, label }) => (
           <div
             key={label}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[var(--surface-tertiary)] dark:bg-[var(--surface-secondary)] text-[12px] font-medium text-[var(--text-secondary)]"
           >
-            <span>{icon}</span>
+            {icon}
             <span>{label}</span>
           </div>
         ))}
@@ -430,7 +489,7 @@ function StepWelcome({ onNext }: { onNext: () => void }) {
         <button onClick={onNext} className="btn-primary w-full text-[14px] py-2.5">
           开始配置
         </button>
-        <p className="text-[11.5px] text-[var(--text-secondary)]">
+        <p className="text-[12px] text-[var(--text-secondary)]">
           约 1 分钟 · 可随时跳过，稍后在设置中配置
         </p>
       </div>
@@ -452,6 +511,19 @@ function StepChoose({
   onSkip: () => void;
 }) {
   const selectedMeta = PROVIDERS.find(p => p.id === selected)!;
+  const providerIds = PROVIDERS.map((p) => p.id as ProviderId);
+  const handleRadioKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, current: ProviderId) => {
+    const idx = providerIds.indexOf(current);
+    let next: ProviderId | null = null;
+    if (e.key === "ArrowRight" || e.key === "ArrowDown") next = providerIds[(idx + 1) % providerIds.length];
+    else if (e.key === "ArrowLeft" || e.key === "ArrowUp") next = providerIds[(idx - 1 + providerIds.length) % providerIds.length];
+    else if (e.key === "Home") next = providerIds[0];
+    else if (e.key === "End") next = providerIds[providerIds.length - 1];
+    if (next === null) return;
+    e.preventDefault();
+    onSelect(next);
+    document.getElementById(`onboarding-provider-${next}`)?.focus();
+  };
   return (
     <div className="px-6 py-5 space-y-4 min-h-full flex flex-col">
       <div>
@@ -463,13 +535,19 @@ function StepChoose({
         </p>
       </div>
 
-      <div className="space-y-2 flex-1">
+      <div className="space-y-2 flex-1" role="radiogroup" aria-label="翻译服务">
         {PROVIDERS.map((p) => {
           const isSelected = selected === p.id;
           return (
             <button
               key={p.id}
+              id={`onboarding-provider-${p.id}`}
+              type="button"
+              role="radio"
+              aria-checked={isSelected}
+              tabIndex={isSelected ? 0 : -1}
               onClick={() => onSelect(p.id as ProviderId)}
+              onKeyDown={(e) => handleRadioKeyDown(e, p.id as ProviderId)}
               className={[
                 "w-full text-left p-3 rounded-xl border-2 transition-all duration-150",
                 isSelected
@@ -486,18 +564,21 @@ function StepChoose({
                   />
                   <span className="text-[13.5px] font-medium text-[var(--text-primary)] truncate">{p.name}</span>
                   {p.id === "google" && (
-                    <span className="text-[10.5px] font-medium bg-[var(--system-green)]/10 text-green-600 dark:text-green-500 px-1.5 py-px rounded-full shrink-0">
+                    <span className="text-[12px] font-medium bg-[var(--system-green)]/10 text-[var(--status-success-text)] px-1.5 py-px rounded-full shrink-0">
                       免配置
                     </span>
                   )}
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
-                  <span className="text-[11.5px] text-[var(--text-secondary)]">{p.freeQuota}</span>
+                  <span className="text-[12px] text-[var(--text-secondary)]">{p.freeQuota}</span>
                   {/* 选中对勾 */}
-                  <span className={[
-                    "w-[18px] h-[18px] rounded-full flex items-center justify-center transition-all duration-150",
-                    isSelected ? "bg-[var(--system-blue)] scale-100" : "bg-transparent scale-0",
-                  ].join(" ")}>
+                  <span
+                    aria-hidden="true"
+                    className={[
+                      "w-[18px] h-[18px] rounded-full flex items-center justify-center transition-all duration-150",
+                      isSelected ? "bg-[var(--accent-fill)] scale-100" : "bg-transparent scale-0",
+                    ].join(" ")}
+                  >
                     <svg className="w-2.5 h-2.5 text-white" viewBox="0 0 12 12" fill="none">
                       <path d="M2.5 6l2.5 2.5L9.5 3.5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
                     </svg>
@@ -546,7 +627,7 @@ function StepConfigure({
           配置 {provider.name}
         </h2>
         <p className="text-[12px] text-[var(--text-secondary)] mt-1 flex items-center gap-1">
-          <svg className="w-3 h-3 text-[var(--system-green)]" viewBox="0 0 16 16" fill="none">
+          <svg className="w-3 h-3 text-[var(--status-success-text)]" viewBox="0 0 16 16" fill="none">
             <rect x="3" y="7" width="10" height="7" rx="1.5" stroke="currentColor" strokeWidth="1.4" />
             <path d="M5.5 7V5a2.5 2.5 0 015 0v2" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
           </svg>
@@ -556,7 +637,7 @@ function StepConfigure({
 
       {provider.setupSteps.length > 0 && (
         <div className="bg-[var(--surface-tertiary)] dark:bg-[var(--surface-secondary)] rounded-xl p-3.5 space-y-2">
-          <p className="text-[11.5px] font-semibold text-[var(--text-secondary)] flex items-center gap-1.5">
+          <p className="text-[12px] font-semibold text-[var(--text-secondary)] flex items-center gap-1.5">
             <svg className="w-3.5 h-3.5 text-[var(--system-blue)]" viewBox="0 0 16 16" fill="none">
               <rect x="2" y="2" width="12" height="12" rx="2" stroke="currentColor" strokeWidth="1.3" />
               <path d="M5 8h6M5 5.5h4" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
@@ -566,7 +647,7 @@ function StepConfigure({
           <ol className="space-y-1.5">
             {provider.setupSteps.map((step, i) => (
               <li key={i} className="text-[12px] text-[var(--text-secondary)] flex gap-2 leading-relaxed">
-                <span className="shrink-0 w-5 h-5 rounded-full bg-[var(--system-blue)]/10 text-[var(--system-blue)] text-[11px] font-bold flex items-center justify-center mt-0.5">
+                <span className="shrink-0 w-5 h-5 rounded-full bg-[var(--system-blue)]/10 text-[var(--link-text)] text-[12px] font-bold flex items-center justify-center mt-0.5">
                   {i + 1}
                 </span>
                 {step}
@@ -576,7 +657,7 @@ function StepConfigure({
           {provider.setupUrl && (
             <button
               onClick={() => openUrl(provider.setupUrl)}
-              className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--system-blue)] hover:underline mt-1"
+              className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--link-text)] hover:underline mt-1"
             >
               前往控制台获取
               <svg className="w-3 h-3" viewBox="0 0 12 12" fill="none">
@@ -613,7 +694,7 @@ function StepConfigure({
       {/* 禁用原因用行内文字说明：native tooltip 在 disabled 按钮上多数
           平台根本不弹出，首跑用户会面对一个不响应的主按钮且无处获知原因 */}
       {!allFilled && (
-        <p className="text-[11.5px] text-[var(--text-tertiary)] text-right -mt-2">
+        <p className="text-[12px] text-[var(--text-tertiary)] text-right -mt-2">
           请先填写全部密钥字段
         </p>
       )}
@@ -668,19 +749,19 @@ function StepTest({
           testStatus === "ok"      ? "bg-green-50 dark:bg-green-950/30 shadow-glow-green scale-110" :
                                      "bg-red-50 dark:bg-red-950/30",
         ].join(" ")}>
-          {testStatus === "idle"    && "🔌"}
+          {testStatus === "idle"    && <PlugIcon />}
           {showSpinner && (
-            <svg className="w-8 h-8 text-[var(--system-blue)] animate-spin" viewBox="0 0 24 24" fill="none">
+            <svg className="w-8 h-8 text-[var(--link-text)] animate-spin" viewBox="0 0 24 24" fill="none">
               <circle cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="2" strokeDasharray="60" strokeDashoffset="20" />
             </svg>
           )}
           {testStatus === "ok"      && (
-            <svg className="w-9 h-9 text-green-500 animate-checkmark" viewBox="0 0 24 24" fill="none">
+            <svg className="w-9 h-9 text-[var(--status-success-text)] animate-checkmark" viewBox="0 0 24 24" fill="none">
               <path d="M5 12l5 5 9-9" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
           )}
           {testStatus === "fail"    && (
-            <svg className="w-8 h-8 text-red-500" viewBox="0 0 24 24" fill="none">
+            <svg className="w-8 h-8 text-[var(--status-danger-text)]" viewBox="0 0 24 24" fill="none">
               <path d="M6 6l12 12M18 6L6 18" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
             </svg>
           )}
@@ -688,7 +769,7 @@ function StepTest({
         <div className="text-center space-y-1">
           <p className={[
             "text-[14px] font-medium transition-colors duration-300",
-            testStatus === "ok" ? "text-green-600 dark:text-green-500" : "text-[var(--text-primary)]",
+            testStatus === "ok" ? "text-[var(--status-success-text)]" : "text-[var(--text-primary)]",
           ].join(" ")}>
             {testStatus === "idle"    && "一切就绪"}
             {showSpinner              && `正在连接 ${provider.name}…`}
@@ -706,7 +787,7 @@ function StepTest({
           {testStatus === "fail" && provider.setupUrl && (
             <button
               onClick={() => openUrl(provider.setupUrl)}
-              className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--system-blue)] hover:underline"
+              className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--link-text)] hover:underline"
             >
               打开 {provider.name} 控制台核对密钥
               <svg className="w-3 h-3" viewBox="0 0 12 12" fill="none">
@@ -769,7 +850,7 @@ function StepDone({
     <div className="flex flex-col items-center justify-center h-full px-10 py-12 text-center gap-6">
       {/* 成功图标 */}
       <div className="w-20 h-20 rounded-full bg-gradient-to-br from-green-50 to-emerald-100 dark:from-green-950/40 dark:to-emerald-950/40 flex items-center justify-center shadow-glow-green">
-        <svg className="w-10 h-10 text-green-500" viewBox="0 0 40 40" fill="none">
+        <svg className="w-10 h-10 text-[var(--status-success-text)]" viewBox="0 0 40 40" fill="none">
           <path d="M8 20l8 8 16-16" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
         </svg>
       </div>
@@ -789,11 +870,11 @@ function StepDone({
       <div className="w-full max-w-[280px] space-y-2 text-left">
         {[
           { n: 1, text: "在任意应用中选中文字" },
-          { n: 2, text: "按下 Ctrl+C 复制" },
+          { n: 2, text: isMacPlatform() ? "按下 ⌘C 复制" : "按下 Ctrl+C 复制" },
           { n: 3, text: "译文浮窗在光标旁弹出" },
         ].map(({ n, text }) => (
           <div key={n} className="flex items-center gap-3 text-[12.5px] text-[var(--text-secondary)]">
-            <div className="w-6 h-6 rounded-full bg-[var(--system-blue)]/10 text-[var(--system-blue)] text-[11px] font-bold flex items-center justify-center shrink-0">
+            <div className="w-6 h-6 rounded-full bg-[var(--system-blue)]/10 text-[var(--link-text)] text-[12px] font-bold flex items-center justify-center shrink-0">
               {n}
             </div>
             {text}

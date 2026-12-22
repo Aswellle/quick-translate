@@ -430,7 +430,7 @@ fn load_config_from_db_with_status(
                         found
                     }
                 };
-                if plain.is_empty() && !raw.is_empty() {
+                if plain.is_empty() && !is_unset_credential_raw(&raw) {
                     // 新旧密钥均无法解密：可能是损坏数据。缓存置空但
                     // 不删除密文；记录键名供 UI 提示重新输入。
                     tracing::warn!("凭证 {} 无法解密，已重置为空", key);
@@ -521,6 +521,13 @@ fn load_config_from_db_with_status(
 
 fn ps(raw: &str) -> Option<String> {
     serde_json::from_str::<String>(raw).ok()
+}
+
+/// 凭证列的空值判定：真正的密文是 base64 串，空值可能是空串，也可能是
+/// 旧种子/迁移遗留的 JSON 空串 `""`。它们都不是密文，不能拿来解密，更
+/// 不能触发「凭证无法解密」的恢复提示。
+fn is_unset_credential_raw(raw: &str) -> bool {
+    raw.is_empty() || ps(raw).is_some_and(|s| s.is_empty())
 }
 
 /// 容错解码存储值。
@@ -900,6 +907,32 @@ mod masked_value_tests {
 
         let (_config, failed) = load_config_from_db_with_status(&conn).unwrap();
         assert_eq!(failed, vec!["deepl_api_key".to_string()]);
+    }
+
+    /// 全新库（仅迁移 + 默认种子）没有任何凭证密文，不得误报恢复提示。
+    #[test]
+    fn fresh_database_reports_no_credential_recovery() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::infra::database::run_migrations(&conn).unwrap();
+        crate::infra::database::seed_defaults(&conn).unwrap();
+
+        let (_config, failed) = load_config_from_db_with_status(&conn).unwrap();
+        assert!(failed.is_empty(), "全新库不应触发凭证恢复提示: {failed:?}");
+    }
+
+    /// 旧版本种子留下的 JSON 空串 `""` 不是密文，不得记为解密失败。
+    #[test]
+    fn legacy_empty_string_credential_is_not_flagged() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::infra::database::run_migrations(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO app_config (key, value, updated_at) VALUES ('youdao_app_key', '\"\"', 0)",
+            [],
+        )
+        .unwrap();
+
+        let (_config, failed) = load_config_from_db_with_status(&conn).unwrap();
+        assert!(failed.is_empty(), "空串凭证不应触发恢复提示: {failed:?}");
     }
 
     #[tokio::test]

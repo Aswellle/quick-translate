@@ -1,9 +1,9 @@
 // src/windows/popup/ErrorView.tsx
 // 翻译错误状态展示（macOS 风格）
 //
-// 错误视图带操作行：认证/额度类错误指向「前往设置」，其余提示「重新复制
-// 即可重试」（剪贴板监控会在新内容到来时自动重译 —— 这是实际存在的重试
-// 路径，此前 UI 从不告诉用户）。浮窗失焦即关，"请在设置中检查"若只靠
+// 错误视图带操作行：认证/额度类错误指向「前往设置」并提示修好后再复制，
+// 不向这类错误承诺「重新复制即可重试」（凭证没换，重试仍会失败）；其余
+// 提示「重新复制即可重试」（剪贴板监控会在新内容到来时自动重译）。浮窗失焦即关，"请在设置中检查"若只靠
 // 用户记住托盘入口，这条引导基本等于没写。
 
 import { ERROR_MESSAGES } from "@/lib/constants";
@@ -33,7 +33,7 @@ export function ErrorView({ code, message }: ErrorViewProps) {
       {/* 错误图标 — macOS SF Symbol 风格 */}
       <div className="w-11 h-11 rounded-full bg-gradient-to-br from-red-50 to-red-100 dark:from-red-950/30 dark:to-red-900/20 flex items-center justify-center shadow-sm">
         <svg
-          className="w-5 h-5 text-red-500 dark:text-red-400"
+          className="w-5 h-5 text-[var(--status-danger-text)]"
           viewBox="0 0 20 20"
           fill="none"
         >
@@ -61,14 +61,14 @@ export function ErrorView({ code, message }: ErrorViewProps) {
             前往设置
           </button>
         )}
-        <span className="text-[11.5px] text-[var(--text-secondary)]">
-          重新复制文字即可重试
+        <span className="text-[12px] text-[var(--text-secondary)]">
+          {settingsFix ? "在设置中修复后再复制文字" : "重新复制文字即可重试"}
         </span>
       </div>
 
       {/* 错误码（开发模式） */}
       {import.meta.env.DEV && (
-        <span className="text-[10px] font-mono text-[var(--text-tertiary)] bg-[var(--surface-tertiary)] px-2 py-0.5 rounded">
+        <span className="text-[12px] font-mono text-[var(--text-tertiary)] bg-[var(--surface-tertiary)] px-2 py-0.5 rounded">
           {code}
         </span>
       )}

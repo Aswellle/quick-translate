@@ -464,13 +464,8 @@ const SEED_SQL: &str = r#"
 INSERT OR IGNORE INTO app_config (key, value, updated_at) VALUES
     ('target_lang',           '"zh"',            strftime('%s','now')*1000),
     ('provider',              '"google"',         strftime('%s','now')*1000),
-    ('deepl_api_key',         '""',              strftime('%s','now')*1000),
-    ('tencent_secret_id',     '""',              strftime('%s','now')*1000),
-    ('tencent_secret_key',    '""',              strftime('%s','now')*1000),
-    ('baidu_app_id',          '""',              strftime('%s','now')*1000),
-    ('baidu_secret_key',      '""',              strftime('%s','now')*1000),
-    ('youdao_app_key',        '""',              strftime('%s','now')*1000),
-    ('youdao_app_secret',     '""',              strftime('%s','now')*1000),
+    -- 凭证键不写种子：它们是 AES 密文列，空串不是密文，写 '""""' 会被
+    -- 启动加载当成「无法解密」而误报凭证恢复提示。缺省即未配置。
     -- 布尔/整数同样写 JSON 字符串形式，与 ConfigService::set() 的
     -- serde_json::to_string() 编码保持一致（C4）。此前种子写裸值
     -- 'false'/'200'，用户改过设置后被重写成 '"false"'/'"200"'，

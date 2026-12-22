@@ -174,6 +174,9 @@ export function GlossaryTab({
       await reload();
     } catch (err) {
       setFormError(errorMessage(err));
+      // 校验失败把焦点送回第一个术语输入框，读屏会经 aria-describedby
+      // 读出具体原因，键盘用户无需重新寻找表单。
+      requestAnimationFrame(() => sourceTermInputRef.current?.focus());
     } finally {
       setBusy(false);
     }
@@ -282,7 +285,7 @@ export function GlossaryTab({
             value={draft.glossary_enabled}
             onApply={(v) => applyConfig("glossary_enabled", v, "inline")}
           />
-          <p className={`text-[11px] leading-relaxed ${noteInfo.className}`}>
+          <p className={`text-[12px] leading-relaxed ${noteInfo.className}`}>
             {noteInfo.text}
           </p>
           {draft.provider === "baidu" && (
@@ -361,7 +364,7 @@ export function GlossaryTab({
       </div>
 
       {pairInvalid ? (
-        <p className="text-[12px] text-red-500 px-1">源语言与目标语言不能相同。</p>
+        <p className="text-[12px] text-[var(--status-danger-text)] px-1">源语言与目标语言不能相同。</p>
       ) : (
         <>
           {/* 新增 / 编辑 */}
@@ -374,6 +377,8 @@ export function GlossaryTab({
                 placeholder="原文术语"
                 className="input-field text-xs py-1.5 flex-1 min-w-0"
                 aria-label="原文术语"
+                aria-invalid={formError ? true : undefined}
+                aria-describedby={formError ? "glossary-form-error" : undefined}
               />
               <span className="text-[var(--text-tertiary)] text-xs shrink-0">→</span>
               <input
@@ -382,6 +387,8 @@ export function GlossaryTab({
                 placeholder="目标译法"
                 className="input-field text-xs py-1.5 flex-1 min-w-0"
                 aria-label="目标译法"
+                aria-invalid={formError ? true : undefined}
+                aria-describedby={formError ? "glossary-form-error" : undefined}
               />
             </div>
             <input
@@ -392,7 +399,7 @@ export function GlossaryTab({
               aria-label="说明"
             />
             <div className="flex items-center justify-between gap-2">
-              <label className="flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
+              <label className="flex items-center gap-1.5 text-[12px] text-[var(--text-secondary)]">
                 <input
                   type="checkbox"
                   checked={caseSensitive}
@@ -420,8 +427,16 @@ export function GlossaryTab({
                 </button>
               </div>
             </div>
-            {formError && <p className="text-[11px] text-red-500">{formError}</p>}
-            <p className="text-[10.5px] text-[var(--text-tertiary)] leading-relaxed">
+            {formError && (
+              <p
+                id="glossary-form-error"
+                role="alert"
+                className="text-[12px] text-[var(--status-danger-text)]"
+              >
+                {formError}
+              </p>
+            )}
+            <p className="text-[12px] text-[var(--text-tertiary)] leading-relaxed">
               「区分大小写」随术语保存并参与导出；DeepL 当前按其自身的术语匹配规则处理大小写，
               该选项不会改变服务商行为。
             </p>
@@ -435,7 +450,7 @@ export function GlossaryTab({
               /* 读取失败必须与空态分离：toast 一闪而过，若落回「还没有
                  术语」空态，已有 30 条术语的用户会信以为真并重复录入 */
               <div className="px-3 py-4 flex items-center justify-between gap-3">
-                <p className="text-[12px] text-[var(--popup-text-primary)] leading-relaxed">
+                <p className="text-[12px] text-[var(--text-primary)] leading-relaxed">
                   术语表读取失败：{loadError}
                 </p>
                 <button
@@ -457,13 +472,13 @@ export function GlossaryTab({
                     <div className="text-[13px] text-[var(--text-primary)] break-words">
                       {entry.source_term} → {entry.target_term}
                       {entry.case_sensitive && (
-                        <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-[var(--surface-secondary)] text-[var(--text-tertiary)]">
+                        <span className="ml-2 text-[12px] px-1.5 py-0.5 rounded bg-[var(--surface-secondary)] text-[var(--text-tertiary)]">
                           区分大小写
                         </span>
                       )}
                     </div>
                     {entry.note && (
-                      <div className="text-[11px] text-[var(--text-tertiary)] mt-0.5 break-words">
+                      <div className="text-[12px] text-[var(--text-tertiary)] mt-0.5 break-words">
                         {entry.note}
                       </div>
                     )}
@@ -472,7 +487,7 @@ export function GlossaryTab({
                     <button
                       type="button"
                       onClick={() => startEdit(entry)}
-                      className="text-[11px] px-2 py-0.5 rounded border border-[var(--border-primary)] hover:bg-[var(--hover-bg)] text-[var(--text-secondary)]"
+                      className="inline-flex items-center justify-center min-h-6 min-w-6 text-[12px] px-2 py-0.5 rounded border border-[var(--border-primary)] hover:bg-[var(--hover-bg)] text-[var(--text-secondary)]"
                     >
                       编辑
                     </button>
@@ -484,7 +499,7 @@ export function GlossaryTab({
                           term: `${entry.source_term} → ${entry.target_term}`,
                         })
                       }
-                      className="text-[11px] px-2 py-1.5 rounded border border-[var(--border-primary)] hover:bg-[var(--hover-bg)] text-red-500"
+                      className="inline-flex items-center justify-center min-h-6 min-w-6 text-[12px] px-2 py-1.5 rounded border border-[var(--border-primary)] hover:bg-[var(--hover-bg)] text-[var(--status-danger-text)]"
                     >
                       删除
                     </button>
@@ -533,12 +548,12 @@ export function GlossaryTab({
             <button
               type="button"
               onClick={() => setConfirmClear(true)}
-              className="ml-auto text-[12px] px-3 py-1 rounded-lg border border-[var(--border-primary)] hover:bg-[var(--hover-bg)] text-red-500"
+              className="ml-auto text-[12px] px-3 py-1 rounded-lg border border-[var(--border-primary)] hover:bg-[var(--hover-bg)] text-[var(--status-danger-text)]"
             >
               清空该语言对
             </button>
           </div>
-          <p className="text-[11px] text-[var(--text-tertiary)] px-1">
+          <p className="text-[12px] text-[var(--text-tertiary)] px-1">
             导入会替换当前语言对的全部条目（整批校验通过才写入）。导出为系统剪贴板文本，便于备份或迁移。
           </p>
         </>
@@ -603,7 +618,7 @@ function ConsoleIdRow({
     <div className="flex items-start justify-between gap-3">
       <div className="min-w-0">
         <p className="text-[13px] font-medium text-[var(--text-primary)]">{label}</p>
-        <p className="text-[11px] text-[var(--text-secondary)] mt-0.5 leading-snug">
+        <p className="text-[12px] text-[var(--text-secondary)] mt-0.5 leading-snug">
           {hint}
         </p>
       </div>

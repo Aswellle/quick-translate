@@ -10,7 +10,7 @@
 // 复用 ConfirmDialog 的键盘语义（Escape 取消、Tab 循环），但内容体
 // 自持 —— 确认对话框组件绑定的是红色警示形态，不强行套用。
 
-import { useEffect, useRef } from "react";
+import { useModalDialog } from "@/components/useModalDialog";
 
 interface ExportDialogProps {
   /** 已选导出格式（由标题栏分段控件维护，本对话框内可就地改选） */
@@ -46,42 +46,22 @@ export function ExportDialog({
   onConfirm,
   onCancel,
 }: ExportDialogProps) {
-  const cancelRef = useRef<HTMLButtonElement>(null);
-  const dialogRef = useRef<HTMLDivElement>(null);
+  // 首焦点落在「取消」：导出是外部产物动作，误按 Enter 应得到安全结果
+  const { dialogRef, initialFocusRef: cancelRef } = useModalDialog(onCancel);
 
-  useEffect(() => {
-    // 首焦点落在「取消」：导出是外部产物动作，误按 Enter 应得到安全结果
-    cancelRef.current?.focus();
-  }, []);
-
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        onCancel();
-        return;
-      }
-      if (e.key === "Tab" && dialogRef.current) {
-        const focusables = dialogRef.current.querySelectorAll<HTMLElement>(
-          "button, [href], input, select"
-        );
-        if (focusables.length < 2) return;
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        const active = document.activeElement;
-        if (!e.shiftKey && active === last) {
-          e.preventDefault();
-          first.focus();
-        } else if (e.shiftKey && active === first) {
-          e.preventDefault();
-          last.focus();
-        }
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown, true);
-    return () => window.removeEventListener("keydown", handleKeyDown, true);
-  }, [onCancel]);
+  const handleRadioKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const ids = FORMAT_ROWS.map((r) => r.id);
+    const idx = ids.indexOf(format);
+    let next: (typeof FORMAT_ROWS)[number]["id"] | null = null;
+    if (e.key === "ArrowDown" || e.key === "ArrowRight") next = ids[(idx + 1) % ids.length];
+    else if (e.key === "ArrowUp" || e.key === "ArrowLeft") next = ids[(idx - 1 + ids.length) % ids.length];
+    else if (e.key === "Home") next = ids[0];
+    else if (e.key === "End") next = ids[ids.length - 1];
+    if (next === null) return;
+    e.preventDefault();
+    onFormatChange(next);
+    document.getElementById(`export-format-${next}`)?.focus();
+  };
 
   const activeExt = FORMAT_ROWS.find((r) => r.id === format)?.ext ?? "";
 
@@ -100,27 +80,34 @@ export function ExportDialog({
       >
         <div className="flex items-center gap-2.5">
           <div className="w-9 h-9 rounded-xl bg-[var(--system-blue)]/10 flex items-center justify-center shrink-0">
-            <svg className="w-4.5 h-4.5 text-[var(--system-blue)]" style={{ width: 18, height: 18 }} viewBox="0 0 16 16" fill="none">
+            <svg className="w-4.5 h-4.5 text-[var(--link-text)]" style={{ width: 18, height: 18 }} viewBox="0 0 16 16" fill="none">
               <path d="M8 2v8M5 7l3 3 3-3" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
               <path d="M3 12v1.5A1.5 1.5 0 004.5 15h7a1.5 1.5 0 001.5-1.5V12" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
             </svg>
           </div>
           <div>
             <p className="text-[13.5px] font-semibold text-[var(--text-primary)]">导出翻译历史</p>
-            <p className="text-[11.5px] text-[var(--text-secondary)] mt-0.5">
+            <p className="text-[12px] text-[var(--text-secondary)] mt-0.5">
               将导出 {count} 条记录
             </p>
           </div>
         </div>
 
         {/* 格式选择：每个选项附一句「适合什么」的说明 */}
-        <div className="mt-4 space-y-1.5" role="radiogroup" aria-label="导出格式">
+        <div
+          className="mt-4 space-y-1.5"
+          role="radiogroup"
+          aria-label="导出格式"
+          onKeyDown={handleRadioKeyDown}
+        >
           {FORMAT_ROWS.map((row) => (
             <button
               key={row.id}
+              id={`export-format-${row.id}`}
               type="button"
               role="radio"
               aria-checked={format === row.id}
+              tabIndex={format === row.id ? 0 : -1}
               onClick={() => onFormatChange(row.id)}
               className={[
                 "w-full text-left px-3 py-2 rounded-lg border transition-colors flex items-start gap-2.5",
@@ -144,7 +131,7 @@ export function ExportDialog({
                   {row.label}
                   <span className="text-[var(--text-tertiary)] font-normal ml-1">{row.ext}</span>
                 </span>
-                <span className="block text-[11.5px] text-[var(--text-secondary)] leading-snug mt-0.5">
+                <span className="block text-[12px] text-[var(--text-secondary)] leading-snug mt-0.5">
                   {row.note}
                 </span>
               </span>
@@ -154,25 +141,27 @@ export function ExportDialog({
 
         {/* 去向说明：export_dir 已设置 = 直写该目录；未设置 = 保存对话框 */}
         <div className="mt-3.5 px-3 py-2 rounded-lg bg-[var(--surface-tertiary)] dark:bg-[var(--surface-secondary)]/60 border border-[var(--border-secondary)]">
-          <p className="text-[11.5px] text-[var(--text-secondary)] leading-snug">
+          <p className="text-[12px] text-[var(--text-secondary)] leading-snug">
             <span className="font-medium text-[var(--text-primary)]">保存位置：</span>
             {destination}
           </p>
-          <p className="text-[11px] text-[var(--text-tertiary)] mt-1 font-mono break-all">
+          <p className="text-[12px] text-[var(--text-tertiary)] mt-1 font-mono break-all">
             {fileName.replace(/\.(md|html|json)$/, "")}
-            <span className="text-[var(--system-blue)]">{activeExt}</span>
+            <span className="text-[var(--link-text)]">{activeExt}</span>
           </p>
         </div>
 
         <div className="flex gap-2 justify-end mt-4">
           <button
             ref={cancelRef}
+            type="button"
             onClick={onCancel}
             className="px-4 py-1.5 rounded-lg text-[12.5px] font-medium border border-[var(--border-primary)] text-[var(--text-secondary)] hover:bg-[var(--hover-bg)] transition-colors"
           >
             取消
           </button>
           <button
+            type="button"
             onClick={onConfirm}
             className="px-4 py-1.5 rounded-lg text-[12.5px] font-medium bg-[var(--accent-fill)] hover:bg-[var(--accent-fill-hover)] text-white transition-all active:scale-95 shadow-sm"
           >

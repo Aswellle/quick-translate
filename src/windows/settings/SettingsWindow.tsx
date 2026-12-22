@@ -57,6 +57,29 @@ export { ToggleRow } from "./SettingsControls";
 
 type TabId = "general" | "provider" | "glossary" | "about";
 
+const SETTINGS_TABS: TabId[] = ["general", "provider", "glossary", "about"];
+
+/** 复合控件（tablist / radiogroup）的方向键移动：返回下一个应聚焦的项，
+ *  非导航键返回 null。Tab 键仍然离开整个复合控件。 */
+function nextInGroup<T>(items: readonly T[], current: T, key: string): T | null {
+  const idx = items.indexOf(current);
+  if (idx < 0) return null;
+  switch (key) {
+    case "ArrowRight":
+    case "ArrowDown":
+      return items[(idx + 1) % items.length];
+    case "ArrowLeft":
+    case "ArrowUp":
+      return items[(idx - 1 + items.length) % items.length];
+    case "Home":
+      return items[0];
+    case "End":
+      return items[items.length - 1];
+    default:
+      return null;
+  }
+}
+
 export function SettingsWindow({
   initialTab,
 }: {
@@ -456,6 +479,14 @@ export function SettingsWindow({
     }
   }, []);
 
+  const handleTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, tab: TabId) => {
+    const next = nextInGroup(SETTINGS_TABS, tab, e.key);
+    if (next === null) return;
+    e.preventDefault();
+    setActiveTab(next);
+    document.getElementById(`settings-tab-${next}`)?.focus();
+  };
+
   if (loadError) {
     return (
       <div className="flex flex-col items-center justify-center h-full gap-3 text-[var(--text-secondary)]">
@@ -505,12 +536,17 @@ export function SettingsWindow({
           role="tablist"
           aria-label="设置分组"
         >
-          {(["general", "provider", "glossary", "about"] as TabId[]).map((tab) => (
+          {SETTINGS_TABS.map((tab) => (
             <button
               key={tab}
+              id={`settings-tab-${tab}`}
+              type="button"
               role="tab"
               aria-selected={activeTab === tab}
+              aria-controls={`settings-tabpanel-${tab}`}
+              tabIndex={activeTab === tab ? 0 : -1}
               onClick={() => setActiveTab(tab)}
+              onKeyDown={(e) => handleTabKeyDown(e, tab)}
               className={[
                 "px-4 py-1.5 text-[12.5px] font-medium rounded-[7px] transition-colors duration-150",
                 activeTab === tab
@@ -531,7 +567,13 @@ export function SettingsWindow({
       </div>
 
       {/* ── 内容区（Tab 切换 150ms 淡入，消除硬切感）── */}
-      <div key={activeTab} className="flex-1 scroll-stable px-6 py-5 animate-fade-in">
+      <div
+        key={activeTab}
+        id={`settings-tabpanel-${activeTab}`}
+        role="tabpanel"
+        aria-labelledby={`settings-tab-${activeTab}`}
+        className="flex-1 scroll-stable px-6 py-5 animate-fade-in"
+      >
         {activeTab === "general" && (
           <GeneralTab
             draft={draft}
@@ -585,33 +627,34 @@ export function SettingsWindow({
           （哪一项、开了还是关了），失败时展示失败项与已还原的事实。
           空闲时显示应用身份，让底栏不显得像一块无意义的水泥。 */}
       <div className="px-6 py-2 bg-[var(--surface-primary)] dark:bg-[var(--surface-secondary)] border-t border-[var(--border-secondary)] flex items-center justify-between gap-3 min-h-[36px]">
-        {saveStatus === "idle" ? (
-          <p className="text-[11.5px] text-[var(--text-tertiary)] truncate">
-            配置更改即时生效
-          </p>
-        ) : saveStatus === "ok" ? (
-          <p
-            key={saveStatusText + "-ok"}
-            className="text-[11.5px] font-medium text-green-600 dark:text-green-500 flex items-center gap-1 animate-fade-in truncate"
-          >
-            <svg className="w-3 h-3 shrink-0" viewBox="0 0 16 16" fill="none">
+        {/* 常驻 live region：节点先存在、文案后更新，读屏才会播报每次
+            生效结果；条件挂载整段 <p> 会让连续操作里的第二次变化丢失。 */}
+        <p
+          role="status"
+          aria-live="polite"
+          className={[
+            "text-[12px] truncate flex items-center gap-1",
+            saveStatus === "idle"
+              ? "text-[var(--text-tertiary)]"
+              : saveStatus === "ok"
+                ? "font-medium text-[var(--status-success-text)]"
+                : "font-medium text-[var(--status-danger-text)]",
+          ].join(" ")}
+        >
+          {saveStatus === "ok" && (
+            <svg className="w-3 h-3 shrink-0" viewBox="0 0 16 16" fill="none" aria-hidden="true">
               <path d="M3 8.5l3.5 3.5 6.5-7" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
-            {saveStatusText}
-          </p>
-        ) : (
-          <p
-            key={saveStatusText + "-err"}
-            className="text-[11.5px] font-medium text-red-500 flex items-center gap-1 animate-fade-in truncate"
-          >
-            <svg className="w-3 h-3 shrink-0" viewBox="0 0 16 16" fill="none">
+          )}
+          {saveStatus === "err" && (
+            <svg className="w-3 h-3 shrink-0" viewBox="0 0 16 16" fill="none" aria-hidden="true">
               <circle cx="8" cy="8" r="6" stroke="currentColor" strokeWidth="1.5" />
               <path d="M8 5v3.5M8 10.5v.01" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
             </svg>
-            {saveStatusText}
-          </p>
-        )}
-        <p className="text-[11px] text-[var(--text-tertiary)] shrink-0">
+          )}
+          {saveStatus === "idle" ? "配置更改即时生效" : saveStatusText}
+        </p>
+        <p className="text-[12px] text-[var(--text-tertiary)] shrink-0">
           QuickTranslate
         </p>
       </div>
@@ -681,6 +724,7 @@ function GeneralTab({
         runtimeSnapshot={runtimeSnapshot}
         runtimeDiag={runtimeDiag}
         providerStatus={providerStatus}
+        configuredProvider={draft.provider}
         onNavigate={onNavigate}
       />
 
@@ -788,7 +832,7 @@ function GeneralTab({
       {/* 全局快捷键（计划 Task 11）：注册失败只影响该动作，应用照常运行；
           状态如实显示配置值、实际生效值与冲突原因 */}
       <SettingsSection label="快捷键">
-        <p className="text-[11px] leading-relaxed text-[var(--text-tertiary)] px-1 -mt-1 pb-1">
+        <p className="text-[12px] leading-relaxed text-[var(--text-tertiary)] px-1 -mt-1 pb-1">
           在任意应用中都可触发。点击「修改」后按下组合键；Esc 取消，Backspace 清除并禁用该动作。
         </p>
         {hotkeyStatus.length === 0 ? (
@@ -879,7 +923,7 @@ function ExportDirRow({ value, onChange }: { value: string; onChange: (v: string
           type="button"
           onClick={() => void choose()}
           disabled={busy}
-          className="shrink-0 text-[11.5px] font-medium px-2.5 py-1 rounded-md border border-[var(--border-primary)] text-[var(--text-secondary)] hover:bg-[var(--hover-bg)] transition-colors disabled:opacity-50"
+          className="shrink-0 text-[12px] font-medium px-2.5 py-1 rounded-md border border-[var(--border-primary)] text-[var(--text-secondary)] hover:bg-[var(--hover-bg)] transition-colors disabled:opacity-50"
         >
           选择目录…
         </button>
@@ -888,7 +932,7 @@ function ExportDirRow({ value, onChange }: { value: string; onChange: (v: string
             type="button"
             onClick={() => void clear()}
             disabled={busy}
-            className="shrink-0 text-[11.5px] font-medium px-2.5 py-1 rounded-md text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors disabled:opacity-50"
+            className="shrink-0 text-[12px] font-medium px-2.5 py-1 rounded-md text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors disabled:opacity-50"
           >
             清除
           </button>
@@ -917,6 +961,7 @@ function Dashboard({
   runtimeSnapshot,
   runtimeDiag,
   providerStatus,
+  configuredProvider,
   onNavigate,
 }: {
   stats: StatsResult | null;
@@ -924,6 +969,7 @@ function Dashboard({
   runtimeSnapshot: RuntimeStatusSnapshot | null;
   runtimeDiag: RuntimeDiagnostics | null;
   providerStatus: Record<string, ProviderStatus>;
+  configuredProvider: AppConfig["provider"];
   onNavigate: (tab: TabId) => void;
 }) {
   const overall = runtimeSnapshot?.overall;
@@ -939,9 +985,12 @@ function Dashboard({
   const degradedProviders = Object.values(providerStatus).filter(
     (p) => p.requires_api_key && p.is_available && p.health_state !== "healthy"
   );
-  const activeProvider = Object.values(providerStatus).find(
-    (p) => p.is_available && p.requires_api_key
-  );
+  // 主力翻译源以配置的默认源为准，不能按 providerStatus 的返回顺序猜：
+  // 配置了多个可用源时，数组第一个不一定是用户选的默认源。
+  const activeProviderName =
+    PROVIDERS.find((p) => p.id === configuredProvider)?.name ??
+    providerStatus[configuredProvider]?.name ??
+    configuredProvider;
 
   return (
     <div className="space-y-3">
@@ -962,10 +1011,10 @@ function Dashboard({
             <p className="text-[13px] font-medium text-[var(--text-primary)]">
               {health.text}
             </p>
-            <p className="text-[11.5px] text-[var(--text-secondary)] mt-0.5 truncate">
+            <p className="text-[12px] text-[var(--text-secondary)] mt-0.5 truncate">
               {runtimeDiag
                 ? `已运行 ${formatUptime(runtimeDiag.uptime_ms)}` +
-                  (activeProvider ? ` · 主力翻译源 ${activeProvider.name}` : "")
+                  ` · 主力翻译源 ${activeProviderName}`
                 : "正在读取运行状态…"}
             </p>
           </div>
@@ -974,7 +1023,7 @@ function Dashboard({
           <button
             type="button"
             onClick={() => onNavigate("provider")}
-            className="shrink-0 text-[11.5px] font-medium px-2.5 py-1 rounded-md bg-amber-50 dark:bg-amber-950/25 text-amber-600 dark:text-amber-500 hover:brightness-95 transition-colors"
+            className="shrink-0 text-[12px] font-medium px-2.5 py-1 rounded-md bg-amber-50 dark:bg-amber-950/25 text-[var(--status-warning-text)] hover:brightness-95 transition-colors"
           >
             {degradedProviders.length} 个翻译源异常
           </button>
@@ -982,7 +1031,7 @@ function Dashboard({
           <button
             type="button"
             onClick={() => onNavigate("provider")}
-            className="shrink-0 text-[11.5px] font-medium px-2.5 py-1 rounded-md border border-[var(--border-primary)] text-[var(--text-secondary)] hover:bg-[var(--hover-bg)] transition-colors"
+            className="shrink-0 text-[12px] font-medium px-2.5 py-1 rounded-md border border-[var(--border-primary)] text-[var(--text-secondary)] hover:bg-[var(--hover-bg)] transition-colors"
           >
             翻译源
           </button>
@@ -1017,10 +1066,10 @@ function Dashboard({
       {stats && Object.keys(stats.by_provider).length > 0 && (
         <div className="macos-card p-3.5 space-y-1">
           <div className="flex items-center justify-between">
-            <p className="text-[11.5px] font-semibold text-[var(--text-secondary)] tracking-wide">
+            <p className="text-[12px] font-semibold text-[var(--text-secondary)] tracking-wide">
               翻译源分布
             </p>
-            <p className="text-[11px] text-[var(--text-tertiary)] tabular-nums">
+            <p className="text-[12px] text-[var(--text-tertiary)] tabular-nums">
               {Object.keys(stats.by_provider).length} 个来源
             </p>
           </div>
@@ -1042,6 +1091,12 @@ type TrendMode = "d7" | "d30" | "custom";
  * 自定义档位按所选日期区间向后端单独请求。此前图表写死「近 7 天」，
  * 更长时间尺度的使用趋势无处可看。
  */
+const TREND_MODES: Array<[TrendMode, string]> = [
+  ["d7", "近 7 天"],
+  ["d30", "近 30 天"],
+  ["custom", "自定义"],
+];
+
 function TrendCard({ daily30 }: { daily30: StatsResult["daily"] }) {
   const [mode, setMode] = useState<TrendMode>("d7");
   const [from, setFrom] = useState("");
@@ -1095,6 +1150,14 @@ function TrendCard({ daily30 }: { daily30: StatsResult["daily"] }) {
     };
   }, [mode, from, to]);
 
+  const handleModeKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, m: TrendMode) => {
+    const next = nextInGroup(TREND_MODES.map(([id]) => id), m, e.key);
+    if (next === null) return;
+    e.preventDefault();
+    setMode(next);
+    document.getElementById(`trend-tab-${next}`)?.focus();
+  };
+
   const daily =
     mode === "d7" ? daily30.slice(-7) : mode === "d30" ? daily30 : customDaily ?? [];
   const title =
@@ -1103,7 +1166,7 @@ function TrendCard({ daily30 }: { daily30: StatsResult["daily"] }) {
   return (
     <div className="macos-card p-3.5 space-y-2">
       <div className="flex items-center justify-between gap-2">
-        <p className="text-[11.5px] font-semibold text-[var(--text-secondary)] tracking-wide truncate">
+        <p className="text-[12px] font-semibold text-[var(--text-secondary)] tracking-wide truncate">
           {title}
         </p>
         <div
@@ -1111,20 +1174,19 @@ function TrendCard({ daily30 }: { daily30: StatsResult["daily"] }) {
           role="tablist"
           aria-label="统计时间范围"
         >
-          {(
-            [
-              ["d7", "近 7 天"],
-              ["d30", "近 30 天"],
-              ["custom", "自定义"],
-            ] as Array<[TrendMode, string]>
-          ).map(([m, label]) => (
+          {TREND_MODES.map(([m, label]) => (
             <button
               key={m}
+              id={`trend-tab-${m}`}
+              type="button"
               role="tab"
               aria-selected={mode === m}
+              aria-controls="trend-panel"
+              tabIndex={mode === m ? 0 : -1}
               onClick={() => setMode(m)}
+              onKeyDown={(e) => handleModeKeyDown(e, m)}
               className={[
-                "px-2.5 py-1 text-[11px] font-medium rounded-md transition-colors duration-150",
+                "px-2.5 py-1 text-[12px] font-medium rounded-md transition-colors duration-150",
                 mode === m
                   ? "bg-[var(--surface-primary)] dark:bg-[var(--surface-tertiary)] text-[var(--text-primary)] shadow-sm"
                   : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]",
@@ -1136,6 +1198,7 @@ function TrendCard({ daily30 }: { daily30: StatsResult["daily"] }) {
         </div>
       </div>
 
+      <div id="trend-panel" role="tabpanel" aria-labelledby={`trend-tab-${mode}`}>
       {mode === "custom" && (
         <div className="flex items-center gap-2">
           <input
@@ -1165,6 +1228,7 @@ function TrendCard({ daily30 }: { daily30: StatsResult["daily"] }) {
       ) : (
         <TrendChart daily={daily} />
       )}
+      </div>
     </div>
   );
 }
@@ -1255,7 +1319,7 @@ function UnconfiguredBanner({
           <p className="text-[12.5px] font-medium text-[var(--text-primary)]">
             还没有配置翻译源密钥
           </p>
-          <p className="text-[11.5px] text-[var(--text-secondary)] mt-0.5 leading-snug">
+          <p className="text-[12px] text-[var(--text-secondary)] mt-0.5 leading-snug">
             当前使用免配置的 Google 兜底源。配置一个密钥可获得更佳的翻译质量与更高的免费额度。
           </p>
         </div>
@@ -1296,8 +1360,8 @@ function componentStateLabel(state: string): { text: string; tone: "ok" | "warn"
 }
 
 const RUNTIME_TONE_CLASS: Record<string, string> = {
-  ok: "text-green-600 dark:text-green-500",
-  warn: "text-amber-600 dark:text-amber-500",
+  ok: "text-[var(--status-success-text)]",
+  warn: "text-[var(--status-warning-text)]",
   muted: "text-[var(--text-secondary)]",
 };
 
@@ -1330,7 +1394,7 @@ function RuntimeStatusSection({
         <div className="flex-1 min-w-0">
           <p className="text-[13px] font-medium text-[var(--text-primary)]">QuickTranslate</p>
           {diag && (
-            <p className="text-[11.5px] text-[var(--text-secondary)] mt-0.5 tabular-nums leading-snug">
+            <p className="text-[12px] text-[var(--text-secondary)] mt-0.5 tabular-nums leading-snug">
               已运行 {formatUptime(diag.uptime_ms)} · 翻译成功 {diag.translation_success_count} 次
               {diag.translation_failure_count > 0 && `（失败 ${diag.translation_failure_count}）`}
               {diag.fallback_count > 0 && ` · 兜底切换 ${diag.fallback_count} 次`}
@@ -1369,7 +1433,7 @@ function RuntimeStatusSection({
                 {COMPONENT_LABELS[key]}
               </p>
               <span
-                className={["text-[11.5px] font-medium shrink-0", RUNTIME_TONE_CLASS[label.tone]].join(" ")}
+                className={["text-[12px] font-medium shrink-0", RUNTIME_TONE_CLASS[label.tone]].join(" ")}
               >
                 {label.text}
                 {comp.state !== "healthy" && comp.state !== "disabled" && comp.last_error_code
@@ -1386,7 +1450,7 @@ function RuntimeStatusSection({
 function StatCard({ label, value, unit }: { label: string; value: string; unit: string }) {
   return (
     <div className="macos-card p-3.5">
-      <p className="text-[11.5px] font-medium text-[var(--text-secondary)] tracking-wide">{label}</p>
+      <p className="text-[12px] font-medium text-[var(--text-secondary)] tracking-wide">{label}</p>
       <p className="text-[22px] font-semibold text-[var(--text-primary)] mt-0.5 tabular-nums leading-none" style={{ fontFamily: "var(--font-display)", letterSpacing: "-0.02em" }}>
         {value}
         <span className="text-[12px] font-normal text-[var(--text-secondary)] ml-1">{unit}</span>
@@ -1423,8 +1487,9 @@ function ProviderTab({
   return (
     <div className="space-y-3">
       {/* 默认翻译源 */}
-      <SettingsRow label="默认翻译源" hint="托盘菜单可快速切换">
+      <SettingsRow label="默认翻译源" hint="托盘菜单可快速切换" htmlFor="setting-default-provider">
         <select
+          id="setting-default-provider"
           value={draft.provider}
           onChange={(e) => onChange("provider", e.target.value as AppConfig["provider"])}
           className="input-field w-40"
@@ -1462,11 +1527,11 @@ function ProviderTab({
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <span className="text-sm font-medium">Google Translate</span>
-            <span className="text-[11px] bg-[var(--surface-tertiary)] text-[var(--text-secondary)] px-1.5 py-0.5 rounded-full font-medium">
+            <span className="text-[12px] bg-[var(--surface-tertiary)] text-[var(--text-secondary)] px-1.5 py-0.5 rounded-full font-medium">
               无需配置
             </span>
           </div>
-          <span className="text-[12px] text-green-600 dark:text-green-500 flex items-center gap-1">
+          <span className="text-[12px] text-[var(--status-success-text)] flex items-center gap-1">
             <svg className="w-3.5 h-3.5" viewBox="0 0 16 16" fill="none">
               <path d="M3 8.5l3.5 3.5 6.5-7" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
@@ -1482,11 +1547,11 @@ function ProviderTab({
 // ── 运行时状态展示：词表与色调映射见 lib/providerState.ts ──
 
 /**
- * 单个凭证字段：输入纯本地、blur 时提交。
+ * 单个凭证字段：输入纯本地，显式保存（Enter / 「保存」）才提交。
  *
  * 不逐键持久化：凭证是长随机串，每键一次 IPC + 一次 AES 加密写库纯属
  * 浪费，且中途的半截密钥会触发后端用不完整凭证重建 provider 实例。
- * 留空失焦不提交 —— 「留空 = 保持已配置值不变」的语义由后端掩码过滤
+ * 留空或取消不提交 —— 「留空 = 保持已配置值不变」的语义由后端掩码过滤
  * 与本组件共同保证。
  */
 export function CredentialField({
@@ -1502,30 +1567,45 @@ export function CredentialField({
 }) {
   const [editValue, setEditValue] = useState<string | null>(null);
   // 密钥核对：password 框看不到已粘贴内容，「显示/隐藏」切换解决只能靠
-  // 测试按钮盲验的问题。切换按钮不抢焦点（mousedown preventDefault）——
-  // blur 即提交，焦点被抢走会把半截密钥当成完整凭证提交出去。
+  // 测试按钮盲验的问题。
+  //
+  // 提交必须显式：Enter 或「保存」才落库，Esc 或「取消」丢弃草稿，失焦
+  // 只保留草稿不提交。旧实现靠 blur 提交 + mousedown preventDefault 保住
+  // 焦点，键盘用户 Tab 到切换按钮按空格时焦点已经离开输入框，半截密钥
+  // 会被当作完整凭证提交；失焦即提交也让用户没有反悔的机会。
   const [reveal, setReveal] = useState(false);
   const isSecret = field.type === "password";
+  const trimmedDraft = editValue?.trim() ?? "";
+  const canSave = trimmedDraft.length > 0;
+
+  const commit = () => {
+    if (!canSave) return;
+    onCommit(trimmedDraft);
+    setEditValue(null);
+  };
+  const cancel = () => setEditValue(null);
 
   return (
     <div>
-      <label className="text-[12px] font-medium text-[var(--text-secondary)] mb-1 block">
+      <label
+        htmlFor={`setting-${field.key}`}
+        className="text-[12px] font-medium text-[var(--text-secondary)] mb-1 block cursor-pointer">
         {field.label}
       </label>
       <div className="relative">
         <input
+          id={`setting-${field.key}`}
           type={isSecret && !reveal ? "password" : "text"}
           value={editValue ?? ""}
           onChange={(e) => setEditValue(e.target.value)}
-          onBlur={() => {
-            if (editValue !== null) {
-              const trimmed = editValue.trim();
-              if (trimmed) onCommit(trimmed);
-              setEditValue(null);
-            }
-          }}
           onKeyDown={(e) => {
-            if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+            if (e.key === "Enter") {
+              e.preventDefault();
+              commit();
+            } else if (e.key === "Escape") {
+              e.preventDefault();
+              cancel();
+            }
           }}
           placeholder={
             configured
@@ -1544,7 +1624,7 @@ export function CredentialField({
             type="button"
             aria-label={reveal ? "隐藏密钥" : "显示密钥"}
             aria-pressed={reveal}
-            onMouseDown={(e) => e.preventDefault()}
+            aria-controls={`setting-${field.key}`}
             onClick={() => setReveal((v) => !v)}
             className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--text-tertiary)] hover:text-[var(--text-secondary)] transition-colors"
           >
@@ -1572,6 +1652,25 @@ export function CredentialField({
           </button>
         )}
       </div>
+      {editValue !== null && (
+        <div className="mt-1.5 flex items-center justify-end gap-2">
+          <button
+            type="button"
+            onClick={cancel}
+            className="text-[12px] px-2.5 py-1 rounded-md border border-[var(--border-primary)] text-[var(--text-secondary)] hover:bg-[var(--hover-bg)] transition-colors"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            onClick={commit}
+            disabled={!canSave}
+            className="text-[12px] px-2.5 py-1 rounded-md bg-[var(--accent-fill)] text-white font-medium hover:bg-[var(--accent-fill-hover)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+          >
+            保存
+          </button>
+        </div>
+      )}
     </div>
   );
 }
@@ -1607,14 +1706,18 @@ function ProviderCard({
     <div className="macos-card overflow-hidden">
       {/* 折叠头 */}
       <button
+        type="button"
+        id={`provider-header-${provider.id}`}
+        aria-expanded={expanded}
+        aria-controls={`provider-panel-${provider.id}`}
         onClick={() => setExpanded((e) => !e)}
         className="w-full px-4 py-3 flex items-center justify-between hover:bg-[var(--hover-bg)] transition-colors text-left"
       >
         <div className="flex items-center gap-2.5">
           <span className="text-[13px] font-medium text-[var(--text-primary)]">{provider.name}</span>
           <span
-            className="text-[11px] text-white px-1.5 py-px rounded-full font-semibold"
-            style={{ backgroundColor: provider.dotColor }}
+            className="text-[12px] text-white px-1.5 py-px rounded-full font-semibold"
+            style={{ backgroundColor: provider.badgeFill }}
           >
             {provider.badge}
           </span>
@@ -1623,13 +1726,13 @@ function ProviderCard({
               const label = providerStateLabel(runtimeStatus, hasCredentials);
               if (!label) return null;
               return (
-                <span className={["text-[11.5px] font-medium", STATE_TONE_CLASS[label.tone]].join(" ")}>
+                <span className={["text-[12px] font-medium", STATE_TONE_CLASS[label.tone]].join(" ")}>
                   {label.text}
                 </span>
               );
             })()}
           {testResult === true && (
-            <span className="text-[11.5px] font-medium text-green-600 dark:text-green-500 flex items-center gap-0.5">
+            <span className="text-[12px] font-medium text-[var(--status-success-text)] flex items-center gap-0.5">
               <svg className="w-3 h-3" viewBox="0 0 16 16" fill="none">
                 <path d="M3 8.5l3.5 3.5 6.5-7" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
               </svg>
@@ -1637,7 +1740,7 @@ function ProviderCard({
             </span>
           )}
           {testResult === false && (
-            <span className="text-[11.5px] font-medium text-red-500">验证失败</span>
+            <span className="text-[12px] font-medium text-[var(--status-danger-text)]">验证失败</span>
           )}
         </div>
         <div className="flex items-center gap-2.5">
@@ -1654,11 +1757,16 @@ function ProviderCard({
 
       {/* 展开内容 */}
       {expanded && (
-        <div className="border-t border-[var(--border-secondary)] px-4 py-3.5 space-y-3 bg-[var(--surface-secondary)]/50">
+        <div
+          id={`provider-panel-${provider.id}`}
+          role="region"
+          aria-labelledby={`provider-header-${provider.id}`}
+          className="border-t border-[var(--border-secondary)] px-4 py-3.5 space-y-3 bg-[var(--surface-secondary)]/50"
+        >
           {/* 配置步骤 */}
           {provider.setupSteps.length > 0 && (
             <div className="bg-[var(--surface-tertiary)] rounded-lg p-3 space-y-1.5 border border-[var(--border-secondary)]">
-              <p className="text-[11.5px] font-semibold text-[var(--text-secondary)] flex items-center gap-1">
+              <p className="text-[12px] font-semibold text-[var(--text-secondary)] flex items-center gap-1">
                 <svg className="w-3 h-3" viewBox="0 0 16 16" fill="none">
                   <rect x="2" y="2" width="12" height="12" rx="2" stroke="currentColor" strokeWidth="1.3" />
                   <path d="M5 8h6M5 5.5h4" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
@@ -1667,7 +1775,7 @@ function ProviderCard({
               </p>
               {provider.setupSteps.map((s, i) => (
                 <p key={i} className="text-[12px] text-[var(--text-secondary)] flex gap-1.5 leading-relaxed">
-                  <span className="text-[var(--system-blue)] font-bold shrink-0 mt-0.5">{i + 1}.</span>
+                  <span className="text-[var(--link-text)] font-bold shrink-0 mt-0.5">{i + 1}.</span>
                   {s}
                 </p>
               ))}
@@ -1675,7 +1783,7 @@ function ProviderCard({
                 <button
                   type="button"
                   onClick={() => openUrl(provider.setupUrl).catch(console.error)}
-                  className="text-[12px] text-[var(--system-blue)] hover:underline inline-flex items-center gap-0.5 mt-0.5 font-medium"
+                  className="text-[12px] text-[var(--link-text)] hover:underline inline-flex items-center gap-0.5 mt-0.5 font-medium"
                 >
                   前往控制台
                   <svg className="w-3 h-3" viewBox="0 0 12 12" fill="none">
@@ -1723,7 +1831,7 @@ function ProviderCard({
             {/* 配额影响如实告知（QT-005）：DeepL 走用量接口零配额，
                 其余翻译源是真实测试翻译，必须让用户知道再点 */}
             {hasCredentials && provider.validationNote && (
-              <span className="text-[11px] text-[var(--text-tertiary)]">
+              <span className="text-[12px] text-[var(--text-tertiary)]">
                 {provider.validationNote}
               </span>
             )}
@@ -1806,17 +1914,23 @@ function HotkeyRow({
       <div className="min-w-0">
         <div className="text-[13px] text-[var(--text-primary)]">{status.label}</div>
         <div
+          role="status"
+          aria-live="polite"
           className={[
-            "text-[11px] mt-0.5 leading-relaxed",
-            status.error ? "text-red-500" : "text-[var(--text-tertiary)]",
+            "text-[12px] mt-0.5 leading-relaxed",
+            status.error ? "text-[var(--status-danger-text)]" : "text-[var(--text-tertiary)]",
           ].join(" ")}
         >
           {recording ? "请按下组合键…（Esc 取消，Backspace 清除）" : stateText}
         </div>
-        {hint && <div className="text-[11px] mt-0.5 text-orange-500">{hint}</div>}
+        {hint && (
+          <div role="alert" className="text-[12px] mt-0.5 text-[var(--status-warning-text)]">
+            {hint}
+          </div>
+        )}
       </div>
       <div className="flex items-center gap-2 shrink-0">
-        <kbd className="px-2 py-1 rounded-md bg-[var(--surface-secondary)] border border-[var(--border-primary)] text-[11px] font-mono text-[var(--text-secondary)]">
+        <kbd className="px-2 py-1 rounded-md bg-[var(--surface-secondary)] border border-[var(--border-primary)] text-[12px] font-mono text-[var(--text-secondary)]">
           {display}
         </kbd>
         <button

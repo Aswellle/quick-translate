@@ -1,9 +1,9 @@
 // src/windows/settings/__tests__/CredentialField.test.tsx
-// 凭证输入的显示/隐藏契约（计划 Task 08 实施 4：「凭证输入默认隐藏，
-// 支持显示/隐藏」）与「blur 即提交」语义的共存验证。
+// 凭证输入的显示/隐藏与显式保存契约（计划 Task 08 实施 4：「凭证输入默认隐藏，
+// 支持显示/隐藏」）。
 //
-// 关键交互：切换「显示密钥」不能把半截密钥提交出去 —— blur 即提交的
-// 语义下，切换按钮若抢走焦点，输入中的凭证会在用户只想核对时被持久化。
+// 关键交互：切换「显示密钥」、失焦都不能把半截密钥提交出去 —— 只有
+// Enter / 「保存」才落库，Esc / 「取消」丢弃草稿。
 
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from "vitest";
@@ -73,28 +73,84 @@ describe("CredentialField 显示/隐藏", () => {
     expect(input.getAttribute("type")).toBe("password");
   });
 
-  it("输入半截密钥后切换显示不触发提交，blur 才提交", () => {
+  it("输入半截密钥后切换显示不提交，失焦也保留草稿", () => {
     const { container, onCommit } = render();
     const input = container.querySelector("input")!;
     const toggle = container.querySelector<HTMLButtonElement>("button")!;
 
     typeValue(input, "sk-half-typed");
     act(() => {
-      input.focus();
-      // 点击眼睛：mousedown preventDefault 的意图是不抢焦点 ——
-      // jsdom 不模拟 mousedown 的焦点转移，这里验证的是「切换本身
-      // 不产生 blur 提交」这一可观察语义
-      toggle.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
       toggle.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
     expect(onCommit).not.toHaveBeenCalled();
     expect(input.value).toBe("sk-half-typed");
 
     act(() => {
+      input.focus();
       input.blur();
     });
+    expect(onCommit).not.toHaveBeenCalled();
+    expect(input.value).toBe("sk-half-typed");
+  });
+
+  it("Enter 显式保存去掉首尾空白后的凭证", () => {
+    const { container, onCommit } = render();
+    const input = container.querySelector("input")!;
+    typeValue(input, "  sk-full-key  ");
+    act(() => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
     expect(onCommit).toHaveBeenCalledTimes(1);
-    expect(onCommit).toHaveBeenCalledWith("sk-half-typed");
+    expect(onCommit).toHaveBeenCalledWith("sk-full-key");
+    expect(input.value).toBe("");
+  });
+
+  it("Escape 丢弃草稿；取消按钮同样不提交", () => {
+    const { container, onCommit } = render();
+    const input = container.querySelector("input")!;
+    typeValue(input, "sk-half-typed");
+    act(() => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(onCommit).not.toHaveBeenCalled();
+    expect(input.value).toBe("");
+
+    typeValue(input, "sk-another");
+    const buttons = [...container.querySelectorAll("button")];
+    const cancel = buttons.find((b) => b.textContent === "取消")!;
+    act(() => {
+      cancel.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(onCommit).not.toHaveBeenCalled();
+    expect(input.value).toBe("");
+  });
+
+  it("保存按钮在草稿非空时提交，空白草稿禁用", () => {
+    const { container, onCommit } = render();
+    const input = container.querySelector("input")!;
+    typeValue(input, "   ");
+    let save = [...container.querySelectorAll("button")].find((b) => b.textContent === "保存")!;
+    expect(save.disabled).toBe(true);
+
+    typeValue(input, "sk-saved");
+    save = [...container.querySelectorAll("button")].find((b) => b.textContent === "保存")!;
+    expect(save.disabled).toBe(false);
+    act(() => {
+      save.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(onCommit).toHaveBeenCalledWith("sk-saved");
+  });
+
+  it("输入框有显式 label 关联，显示切换按钮指向同一输入框", () => {
+    const { container } = render();
+    const input = container.querySelector("input")!;
+    const label = container.querySelector("label")!;
+    const id = input.getAttribute("id");
+    expect(id).toBe("setting-deepl_api_key");
+    expect(label.getAttribute("for")).toBe(id);
+    expect(label.textContent).toBe("API Key");
+    const toggle = container.querySelector<HTMLButtonElement>("button")!;
+    expect(toggle.getAttribute("aria-controls")).toBe(id);
   });
 
   it("文本型字段（SecretId 等）没有切换按钮，恒为明文", () => {

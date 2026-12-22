@@ -52,10 +52,10 @@ const TOAST_ICONS: Record<ToastType, React.ReactNode> = {
 };
 
 const TOAST_COLORS: Record<ToastType, string> = {
-  error:   "text-red-500    dark:text-red-400",
-  success: "text-green-500 dark:text-green-400",
-  warning: "text-orange-500 dark:text-orange-400",
-  info:    "text-blue-500  dark:text-blue-400",
+  error:   "text-[var(--status-danger-text)]",
+  success: "text-[var(--status-success-text)]",
+  warning: "text-[var(--status-warning-text)]",
+  info:    "text-[var(--link-text)]",
 };
 
 export function ToastItem({
@@ -119,7 +119,7 @@ export function ToastItem({
         <button
           type="button"
           onClick={handleAction}
-          className="ml-1 shrink-0 px-2 py-0.5 rounded-md text-[11.5px] font-medium bg-[var(--accent-fill)] hover:bg-[var(--accent-fill-hover)] text-white transition-all active:scale-95"
+          className="ml-1 shrink-0 px-2 py-0.5 rounded-md text-[12px] font-medium bg-[var(--accent-fill)] hover:bg-[var(--accent-fill-hover)] text-white transition-all active:scale-95"
         >
           {action.label}
         </button>

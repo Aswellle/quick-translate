@@ -33,13 +33,13 @@ export class ErrorBoundary extends Component<Props, State> {
       return (
         <div className="px-4 py-5 text-center space-y-3">
           <div className="w-10 h-10 rounded-full bg-red-50 dark:bg-red-950/30 mx-auto flex items-center justify-center">
-            <svg className="w-5 h-5 text-red-500" viewBox="0 0 20 20" fill="none">
+            <svg className="w-5 h-5 text-[var(--status-danger-text)]" viewBox="0 0 20 20" fill="none">
               <path d="M10 6v4M10 13v.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
               <circle cx="10" cy="10" r="8.5" stroke="currentColor" strokeWidth="1.5" />
             </svg>
           </div>
           <p className="text-[13px] font-medium text-[var(--text-secondary)]">渲染出错</p>
-          <p className="text-[11px] text-[var(--text-tertiary)] break-words px-4">
+          <p className="text-[12px] text-[var(--text-tertiary)] break-words px-4">
             {this.state.errorMessage}
           </p>
           <button

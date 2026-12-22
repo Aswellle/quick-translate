@@ -375,136 +375,54 @@ fn local_name(name: &[u8]) -> &[u8] {
 /// 从 PDF 提取文本层。
 ///
 /// 只做「有文本层就提取，没有就明确报错」—— 不实现 OCR，也不承诺
-/// 版面还原。解析器按 PDF 对象结构扫描内容流里的 `Tj`/`TJ` 文本
-/// 操作符，保留页边界。
+/// 版面还原。真实 PDF 普遍使用 FlateDecode 压缩流、对象流与
+/// CID/ToUnicode 字体映射，交由 `pdf-extract` 解析；带空用户口令的
+/// 加密 PDF（常见于只限制权限的文档）也能读取，需要口令的仍明确拒绝。
 ///
-/// 这是一个**保守实现**：PDF 的完整解析（字体编码、CMap、加密）远超
-/// 本模块范围。对使用标准字体编码的文档能提取出可读文本；对复杂
-/// 编码的文档会返回空文本层并明确告知，而不是输出乱码。
+/// 第三方解析器面对畸形输入可能 panic；这里捕获并转为结构化错误，
+/// 绝不让导入命令的线程崩溃（否则 IPC 调用会永久悬挂）。
 fn extract_pdf_text(bytes: &[u8]) -> Result<(String, usize), ImportError> {
     if !bytes.starts_with(b"%PDF-") {
         return Err(ImportError::MalformedArchive(
             "不是有效的 PDF 文件".to_string(),
         ));
     }
-    // 加密 PDF：明确拒绝，而不是尝试破解
-    if find_subslice(bytes, b"/Encrypt").is_some() {
-        return Err(ImportError::ParseFailed("PDF 已加密，暂不支持".to_string()));
-    }
 
-    let page_count = count_pdf_pages(bytes);
-    let text = extract_pdf_text_operators(bytes);
+    let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut doc = pdf_extract::Document::load_mem(bytes)?;
+        if doc.is_encrypted() {
+            doc.decrypt("")?;
+        }
+        let page_count = doc.get_pages().len().max(1);
+        let mut text = String::new();
+        {
+            let mut output = pdf_extract::PlainTextOutput::new(&mut text);
+            pdf_extract::output_doc(&doc, &mut output)?;
+        }
+        Ok::<_, pdf_extract::OutputError>((normalize_blank_lines(&text), page_count))
+    }));
+
+    let (text, page_count) = match parsed {
+        Ok(Ok(v)) => v,
+        Ok(Err(pdf_extract::OutputError::PdfError(pdf_extract::Error::Decryption(
+            pdf_extract::encryption::DecryptionError::IncorrectPassword,
+        )))) => {
+            return Err(ImportError::ParseFailed("PDF 已加密，暂不支持".to_string()));
+        }
+        Ok(Err(e)) => {
+            return Err(ImportError::ParseFailed(format!("PDF 解析失败：{}", e)));
+        }
+        Err(_) => {
+            return Err(ImportError::ParseFailed(
+                "PDF 解析失败：文档结构异常".to_string(),
+            ));
+        }
+    };
+
     if text.trim().is_empty() {
         return Err(ImportError::NoTextLayer);
     }
     Ok((text, page_count))
-}
-
-/// 统计 PDF 页数（`/Type /Page` 对象数）。
-fn count_pdf_pages(bytes: &[u8]) -> usize {
-    let needle = b"/Type";
-    let page = b"/Page";
-    let mut count = 0;
-    let mut i = 0;
-    while let Some(pos) = find_subslice(&bytes[i..], needle) {
-        let abs = i + pos + needle.len();
-        let window = &bytes[abs..(abs + 32).min(bytes.len())];
-        if window.starts_with(b"/Page") || window.starts_with(b" /Page") {
-            // 排除 /Pages
-            let after = &bytes[abs..(abs + 40).min(bytes.len())];
-            if !after.starts_with(b"/Pages") && !after.starts_with(b" /Pages") {
-                count += 1;
-            }
-            let _ = page;
-        }
-        i = abs;
-    }
-    count.max(1)
-}
-
-/// 从内容流里提取 `(...) Tj` 与 `[...] TJ` 的文本。
-///
-/// 仅处理未压缩的内容流。压缩流（FlateDecode）需要解压整个对象流，
-/// 复杂度远超收益；遇到时跳过，最终若无文本则报 NoTextLayer。
-fn extract_pdf_text_operators(bytes: &[u8]) -> String {
-    let mut out = String::new();
-    let mut i = 0;
-    let len = bytes.len();
-
-    while i < len {
-        // 找到字面量字符串起点 '('
-        if bytes[i] != b'(' {
-            i += 1;
-            continue;
-        }
-        // 解析转义
-        let start = i + 1;
-        let mut j = start;
-        let mut buf: Vec<u8> = Vec::new();
-        let mut depth = 1;
-        while j < len {
-            match bytes[j] {
-                b'\\' => {
-                    j += 1;
-                    if j < len {
-                        let esc = bytes[j];
-                        buf.push(match esc {
-                            b'n' => b'\n',
-                            b'r' => b'\r',
-                            b't' => b'\t',
-                            b'(' | b')' | b'\\' => esc,
-                            other => other,
-                        });
-                    }
-                }
-                b'(' => {
-                    depth += 1;
-                    buf.push(b'(');
-                }
-                b')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                    buf.push(b')');
-                }
-                other => buf.push(other),
-            }
-            j += 1;
-        }
-        i = j + 1;
-
-        // 只有紧跟 Tj/TJ 的字符串才是显示文本
-        let rest = &bytes[i..(i + 8).min(len)];
-        let trimmed = trim_ascii_start(rest);
-        if trimmed.starts_with(b"Tj") || trimmed.starts_with(b"TJ") || trimmed.starts_with(b"'") {
-            if let Ok(s) = String::from_utf8(buf) {
-                out.push_str(&s);
-            }
-        }
-    }
-
-    normalize_blank_lines(&out)
-}
-
-fn trim_ascii_start(mut s: &[u8]) -> &[u8] {
-    while let Some((first, rest)) = s.split_first() {
-        if first.is_ascii_whitespace() {
-            s = rest;
-        } else {
-            break;
-        }
-    }
-    s
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
-    }
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
 }
 
 /// 把连续 3 个以上换行压缩成 2 个（段落分隔），并去掉首尾空白行。
@@ -684,12 +602,45 @@ mod tests {
 
     // ── PDF ─────────────────────────────────────────────────────────────
 
+    /// 生成结构合法的单页 PDF（含 xref），供真实解析器测试。
+    fn build_pdf_with_content(content: &str) -> Vec<u8> {
+        let objects: Vec<String> = vec![
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n".to_string(),
+            "4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_string(),
+            format!(
+                "5 0 obj\n<< /Length {} >>\nstream\n{}\nendstream\nendobj\n",
+                content.len(),
+                content
+            ),
+        ];
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for obj in &objects {
+            offsets.push(out.len());
+            out.extend_from_slice(obj.as_bytes());
+        }
+        let xref_pos = out.len();
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+        );
+        for off in offsets {
+            out.extend_from_slice(format!("{:010} 00000 n \n", off).as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+                objects.len() + 1,
+                xref_pos
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
     fn build_pdf_with_text(text: &str) -> Vec<u8> {
-        format!(
-            "%PDF-1.4\n1 0 obj<</Type/Page>>endobj\ntrailer\n<<>>\nstream\nBT ({}) Tj ET\nendstream\n%%EOF",
-            text
-        )
-        .into_bytes()
+        build_pdf_with_content(&format!("BT /F1 12 Tf ({}) Tj ET", text))
     }
 
     #[test]
@@ -702,7 +653,7 @@ mod tests {
 
     #[test]
     fn pdf_without_text_reports_no_text_layer() {
-        let pdf = b"%PDF-1.4\n1 0 obj<</Type/Page>>endobj\n%%EOF".to_vec();
+        let pdf = build_pdf_with_content("BT /F1 12 Tf ET");
         let err = import_document(&pdf, "scan.pdf").unwrap_err();
         assert_eq!(err, ImportError::NoTextLayer);
     }
@@ -717,6 +668,16 @@ mod tests {
     fn encrypted_pdf_is_rejected_explicitly() {
         let pdf = b"%PDF-1.7\n1 0 obj<</Encrypt 2 0 R>>endobj\n%%EOF".to_vec();
         let err = import_document(&pdf, "enc.pdf").unwrap_err();
+        assert!(matches!(err, ImportError::ParseFailed(_)));
+    }
+
+    #[test]
+    fn malformed_pdf_with_unterminated_string_does_not_panic() {
+        // 旧的手写解析器在二进制流里遇到未闭合的 '(' 会越界 panic，
+        // 导致导入 IPC 悬挂；新解析器必须返回结构化错误。
+        let mut pdf = b"%PDF-1.6\nstream\n(this is unterminated".to_vec();
+        pdf.extend_from_slice(&[0xFF; 64]);
+        let err = import_document(&pdf, "broken.pdf").unwrap_err();
         assert!(matches!(err, ImportError::ParseFailed(_)));
     }
 

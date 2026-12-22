@@ -99,19 +99,24 @@ export function ToggleRow({
   return (
     <SettingsRow label={label} hint={hint}>
       <div className="flex items-center gap-2.5">
-        {status && (
-          <span
-            role="status"
-            className={[
-              "text-[11.5px] font-medium animate-fade-in",
-              status.ok
-                ? "text-green-600 dark:text-green-500"
-                : "text-red-500",
-            ].join(" ")}
-          >
-            {status.text}
-          </span>
-        )}
+        {/* 常驻空 live region：有文案时才参与布局，空闲时视觉隐藏以
+            不挤占开关位置，但节点始终存在才能稳定播报连续切换结果。 */}
+        <span
+          role="status"
+          aria-live="polite"
+          className={
+            status
+              ? [
+                  "text-[12px] font-medium animate-fade-in",
+                  status.ok
+                    ? "text-[var(--status-success-text)]"
+                    : "text-[var(--status-danger-text)]",
+                ].join(" ")
+              : "sr-only"
+          }
+        >
+          {status?.text}
+        </span>
         <Toggle value={value} onChange={apply} busy={busy} label={label} />
       </div>
     </SettingsRow>
@@ -143,6 +148,8 @@ function Toggle({
       aria-label={label}
       className={[
         "relative w-9 h-5 rounded-full transition-colors duration-200",
+        // 可见轨道保持 36×20，用伪元素把纵向命中区扩到 24px（WCAG 2.5.8）
+        "before:content-[''] before:absolute before:inset-x-0 before:-inset-y-0.5",
         value ? "bg-[var(--system-blue)]" : "bg-[var(--surface-tertiary)]",
       ].join(" ")}
       style={{

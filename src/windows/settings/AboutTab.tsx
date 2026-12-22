@@ -136,7 +136,7 @@ export function AboutTab() {
         <p className="text-[12px] text-[var(--text-secondary)] tabular-nums">
           {version ? `版本 ${version}` : ""}
         </p>
-        <p className="text-[11.5px] text-[var(--text-secondary)]">
+        <p className="text-[12px] text-[var(--text-secondary)]">
           复制即翻译的桌面翻译工具 · 数据全程本地处理
         </p>
       </div>
@@ -147,20 +147,29 @@ export function AboutTab() {
           <div className="flex items-center justify-between gap-4">
             <div className="flex-1 min-w-0">
               <p className="text-[13px] font-medium text-[var(--text-primary)]">软件更新</p>
-              <StatusLine phase={phase} />
+              <div role="status" aria-live="polite">
+                <StatusLine phase={phase} />
+              </div>
             </div>
             <MainUpdateButton phase={phase} onCheck={handleCheck} onDownload={handleDownload} onInstall={handleInstall} />
           </div>
           {/* 下载进度条 */}
           {phase.state === "downloading" && (
             <div className="mt-3 space-y-1.5">
-              <div className="h-1.5 rounded-full bg-[var(--surface-tertiary)] overflow-hidden">
+              <div
+                role="progressbar"
+                aria-label="更新下载进度"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={Math.round(progress ?? 0)}
+                className="h-1.5 rounded-full bg-[var(--surface-tertiary)] overflow-hidden"
+              >
                 <div
                   className="h-full rounded-full bg-[var(--system-blue)] transition-[width] duration-200"
                   style={{ width: `${progress ?? 4}%` }}
                 />
               </div>
-              <p className="text-[11px] text-[var(--text-secondary)] tabular-nums text-right">
+              <p className="text-[12px] text-[var(--text-secondary)] tabular-nums text-right">
                 {fmtBytes(phase.received)}
                 {phase.total ? ` / ${fmtBytes(phase.total)}` : ""}
               </p>
@@ -175,7 +184,7 @@ export function AboutTab() {
           <p className="text-[12.5px] font-medium text-[var(--text-primary)]">
             QuickTranslate 是开源软件
           </p>
-          <p className="text-[11.5px] text-[var(--text-secondary)] mt-0.5 leading-snug">
+          <p className="text-[12px] text-[var(--text-secondary)] mt-0.5 leading-snug">
             基于 MIT 许可证发布。如果它对你有帮助，欢迎到项目仓库点一个 Star
             —— 这是开源作者最实在的鼓励，也能让更多人发现这个工具。
           </p>
@@ -198,26 +207,26 @@ export function AboutTab() {
 }
 
 function StatusLine({ phase }: { phase: UpdatePhase }) {
-  const base = "text-[11.5px] mt-0.5 leading-snug";
+  const base = "text-[12px] mt-0.5 leading-snug";
   switch (phase.state) {
     case "idle":
       return <p className={`${base} text-[var(--text-secondary)]`}>检查是否有可用的新版本</p>;
     case "checking":
       return <p className={`${base} text-[var(--text-secondary)]`}>正在检查更新…</p>;
     case "latest":
-      return <p className={`${base} text-green-600 dark:text-green-500`}>当前已为最新版，无需升级</p>;
+      return <p className={`${base} text-[var(--status-success-text)]`}>当前已为最新版，无需升级</p>;
     case "available":
-      return <p className={`${base} text-[var(--system-blue)] font-medium`}>检查到新版本 {phase.version}</p>;
+      return <p className={`${base} text-[var(--link-text)] font-medium`}>检查到新版本 {phase.version}</p>;
     case "downloading":
       return <p className={`${base} text-[var(--text-secondary)]`}>正在下载 {phase.version}…</p>;
     case "ready":
       return (
-        <p className={`${base} text-green-600 dark:text-green-500`}>
+        <p className={`${base} text-[var(--status-success-text)]`}>
           {phase.version} 已就绪，点击「立即安装」完成升级
         </p>
       );
     case "error":
-      return <p className={`${base} text-red-500`}>{phase.message}</p>;
+      return <p className={`${base} text-[var(--status-danger-text)]`}>{phase.message}</p>;
   }
 }
 

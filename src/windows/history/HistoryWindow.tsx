@@ -258,6 +258,17 @@ export function HistoryWindow() {
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const hasPrev = page > 0;
   const hasNext = page + 1 < totalPages;
+  // 计数文案覆盖全部分页条件：来源/语言对/翻译源筛选激活时不能继续
+  // 显示「共 N 条记录」，否则用户会误以为看到的是全库总量。
+  const hasDimensionFilter =
+    sourceFilter !== null || languagePairFilter !== null || providerFilter !== null;
+  const countLabel = searchQuery
+    ? `${total} 条匹配结果`
+    : starredOnly
+      ? `${total} 条收藏${hasDimensionFilter ? "（已筛选）" : ""}`
+      : hasDimensionFilter
+        ? `${total} 条符合当前筛选`
+        : `共 ${total} 条记录`;
 
   return (
     <div className="flex flex-col h-screen bg-[var(--bg-secondary)] dark:bg-[var(--bg-primary)] text-[var(--text-primary)] select-none">
@@ -271,19 +282,21 @@ export function HistoryWindow() {
             翻译历史
           </h1>
           <p className="text-[12px] text-[var(--text-secondary)] mt-0.5">
-            {searchQuery
-              ? `${total} 条匹配结果`
-              : starredOnly
-              ? `${total} 条收藏`
-              : `共 ${total} 条记录`}
+            {countLabel}
           </p>
         </div>
         <div className="flex items-center gap-2">
           {/* 格式选择 — 分段控件 */}
-          <div className="inline-flex rounded-lg bg-[var(--surface-tertiary)] dark:bg-[var(--surface-secondary)] p-0.5 gap-0.5 text-[12px]">
+          <div
+            className="inline-flex rounded-lg bg-[var(--surface-tertiary)] dark:bg-[var(--surface-secondary)] p-0.5 gap-0.5 text-[12px]"
+            role="group"
+            aria-label="导出格式"
+          >
             {(["markdown", "html", "json"] as const).map((fmt) => (
               <button
                 key={fmt}
+                type="button"
+                aria-pressed={exportFormat === fmt}
                 onClick={() => setExportFormat(fmt)}
                 className={[
                   "px-2 py-1 rounded-[5px] font-medium transition-colors",
@@ -319,7 +332,7 @@ export function HistoryWindow() {
               "flex items-center gap-1.5 text-[12px] px-3 py-1.5 rounded-lg transition-all",
               total === 0
                 ? "text-[var(--text-secondary)] cursor-not-allowed opacity-50"
-                : "text-red-500 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/20 active:scale-95",
+                : "text-[var(--status-danger-text)] hover:bg-red-50 dark:hover:bg-red-950/20 active:scale-95",
             ].join(" ")}
           >
             <svg className="w-3.5 h-3.5" viewBox="0 0 16 16" fill="none">
@@ -340,11 +353,13 @@ export function HistoryWindow() {
           />
         </div>
         <button
+          type="button"
+          aria-pressed={starredOnly}
           onClick={() => setStarredOnly(!starredOnly)}
           className={[
             "flex-shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] border transition-all",
             starredOnly
-              ? "border-yellow-400/70 text-yellow-500 bg-yellow-50/80 dark:bg-yellow-950/20 shadow-sm"
+              ? "border-[var(--star-active-border)] text-[var(--star-text)] bg-[var(--star-active-bg)] shadow-sm"
               : "border-[var(--border-primary)] text-[var(--text-secondary)] hover:bg-[var(--hover-bg)] hover:text-[var(--text-primary)]",
           ].join(" ")}
         >
@@ -391,6 +406,8 @@ export function HistoryWindow() {
           ) : (
             <EmptyState
               hasSearch={!!searchQuery}
+              searchQuery={searchQuery}
+              onClearSearch={() => setSearchQuery("")}
               starredOnly={starredOnly}
               hasFilter={
                 sourceFilter !== null ||
@@ -502,15 +519,20 @@ function LoadingPlaceholder() {
 
 function EmptyState({
   hasSearch,
+  searchQuery,
+  onClearSearch,
   starredOnly,
   hasFilter,
 }: {
   hasSearch: boolean;
+  searchQuery: string;
+  onClearSearch: () => void;
   starredOnly: boolean;
   /** 来源/语言对/翻译源筛选激活中：空态是「筛选无结果」而非「没有记录」 */
   hasFilter: boolean;
 }) {
   const filtered = hasSearch || hasFilter;
+  const queryLabel = searchQuery.trim();
   return (
     <div className="flex flex-col items-center justify-center h-full gap-3 text-[var(--text-secondary)] animate-fade-in">
       <div className="w-16 h-16 rounded-2xl bg-[var(--surface-tertiary)] dark:bg-[var(--surface-secondary)] flex items-center justify-center shadow-sm">
@@ -526,8 +548,10 @@ function EmptyState({
         </svg>
       </div>
       <div className="text-center space-y-1">
-        <p className="text-[13px] font-medium text-[var(--text-secondary)]">
-          {filtered
+        <p className="text-[13px] font-medium text-[var(--text-secondary)] break-words max-w-[320px]">
+          {hasSearch
+            ? `没有找到包含「${queryLabel}」的记录`
+            : hasFilter
             ? "没有符合当前条件的记录"
             : starredOnly
             ? "暂无收藏记录"
@@ -547,6 +571,15 @@ function EmptyState({
           </p>
         )}
       </div>
+      {hasSearch && (
+        <button
+          type="button"
+          onClick={onClearSearch}
+          className="text-[12px] font-medium px-3 py-1.5 rounded-lg border border-[var(--border-primary)] text-[var(--text-primary)] hover:bg-[var(--hover-bg)] transition-colors"
+        >
+          清除搜索
+        </button>
+      )}
     </div>
   );
 }

@@ -11,23 +11,28 @@ import { toast } from "@/components/ToastManager";
 import type { TranslationRecord } from "@/lib/commands";
 
 const TRUNCATE_LEN = 110;
+/** 命中点前保留的上下文字符数：命中词必须落在单行/两行可见区的开头，
+ *  不能被末尾的 truncate / line-clamp 裁掉。 */
+const CONTEXT_BEFORE = 12;
+const CONTEXT_AFTER = 24;
 
 /**
- * 命中感知截断：搜索时把命中词移到可见区，而不是死板地取前 110 字。
+ * 命中感知截断：搜索时把命中词移到可见区开头，而不是死板地取前 110 字。
  *
  * 修复前的问题：搜索「季度报告」时，如果命中出现在第 300 字，列表里
  * 那一行只显示前 80 字 —— 用户看到一条结果却看不到它为什么匹配，
- * 只能逐条展开确认。命中感知截断让高亮词一定落在可见窗口内。
+ * 只能逐条展开确认。命中点前只留一小段（而不是 1/3 窗口）：折叠视图的
+ * 原文行是单行 truncate、译文行是两行 line-clamp，窗口太大时命中词仍会
+ * 被末尾裁掉。
  */
-function truncateAround(text: string, query: string, len = TRUNCATE_LEN) {
+export function truncateAround(text: string, query: string, len = TRUNCATE_LEN) {
   if (text.length <= len) return text;
   const q = query.trim().toLowerCase();
   if (!q) return text.slice(0, len) + "…";
   const idx = text.toLowerCase().indexOf(q);
   if (idx < 0) return text.slice(0, len) + "…";
-  // 命中点前留 1/3 上下文，保证命中词落在中前部且不被截断
-  const start = Math.max(0, idx - Math.floor(len / 3));
-  const end = Math.min(text.length, start + len);
+  const start = Math.max(0, idx - CONTEXT_BEFORE);
+  const end = Math.min(text.length, Math.max(start + len, idx + q.length + CONTEXT_AFTER));
   const prefix = start > 0 ? "…" : "";
   const suffix = end < text.length ? "…" : "";
   return prefix + text.slice(start, end) + suffix;
@@ -114,54 +119,56 @@ const RecordCard = memo(function RecordCard({
   onDelete,
   onStar,
 }: RecordCardProps) {
+  const panelId = `history-record-panel-${record.id}`;
   return (
     <div
       className={[
-        "rounded-xl overflow-hidden transition-colors duration-150 cursor-pointer",
+        "rounded-xl overflow-hidden transition-colors duration-150",
         "border",
         isExpanded
           ? "bg-[var(--surface-primary)] dark:bg-[var(--surface-secondary)] border-[var(--system-blue)]/25 dark:border-[var(--system-blue)]/40 shadow-sm"
           : "bg-[var(--card-bg)] border-[var(--card-border)] hover:border-[var(--system-blue)]/25 dark:hover:border-[var(--system-blue)]/40 hover:shadow-sm",
       ].join(" ")}
-      role="button"
-      tabIndex={0}
-      aria-expanded={isExpanded}
-      onClick={() => onToggle(record.id)}
-      onKeyDown={(e) => {
-        // 卡片是键盘可达的展开/收起开关：展开视图里的收藏/删除/复制
-        // 只在展开后存在，没有这条路径键盘用户就完全够不到这些操作
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          onToggle(record.id);
-        }
-      }}
     >
-      {/* ── 折叠视图 ──
-          信息层级：译文（主）> 原文（次）> 语言/来源/时间（元信息）。
-          译文用 2 行显示而不是单行截断 —— 单行在 110 字窗口里通常只剩
-          前半句，用户要判断「是不是我要的那条」必须展开，扫读效率很低。 */}
-      <div className="px-4 py-3">
-        <div className="flex items-start justify-between gap-2">
-          <div className="flex-1 min-w-0 space-y-1.5">
+      {/* 折叠头是独立的 disclosure 按钮：卡片内不再嵌套 role=button，
+          展开区的复制/收藏/删除按钮不会被读屏归进外层按钮。 */}
+      <button
+        type="button"
+        onClick={() => onToggle(record.id)}
+        aria-expanded={isExpanded}
+        aria-controls={panelId}
+        className="w-full text-left px-4 py-3 block focus-visible:outline-offset-[-2px]"
+      >
+        {/* ── 折叠视图 ──
+            信息层级：译文（主）> 原文（次）> 语言/来源/时间（元信息）。
+            译文用 2 行显示而不是单行截断 —— 单行在 110 字窗口里通常只剩
+            前半句，用户要判断「是不是我要的那条」必须展开，扫读效率很低。 */}
+        <span className="flex items-start justify-between gap-2">
+          <span className="flex-1 min-w-0 space-y-1.5 block">
             {/* 译文：主信息，允许两行 */}
-            <p className="text-[13px] text-[var(--text-primary)] leading-snug line-clamp-2">
+            <span className="block text-[13px] text-[var(--text-primary)] leading-snug line-clamp-2">
               <Highlight
                 text={truncateAround(record.translated_text, searchQuery)}
                 query={searchQuery}
               />
-            </p>
+            </span>
             {/* 原文：次信息，单行 */}
-            <p className="text-[12px] text-[var(--text-secondary)] truncate font-mono">
+            <span className="block text-[12px] text-[var(--text-secondary)] truncate font-mono">
               <Highlight
                 text={truncateAround(record.source_text, searchQuery)}
                 query={searchQuery}
               />
-            </p>
-          </div>
+            </span>
+          </span>
           {/* 收藏星标 + 展开箭头 */}
-          <div className="flex items-center gap-1.5 mt-0.5 flex-shrink-0">
+          <span className="flex items-center gap-1.5 mt-0.5 flex-shrink-0">
             {record.is_starred && (
-              <svg className="w-3.5 h-3.5 text-yellow-400" viewBox="0 0 16 16" fill="currentColor">
+              <svg
+                className="w-3.5 h-3.5 text-[var(--star-text)]"
+                viewBox="0 0 16 16"
+                fill="currentColor"
+                aria-hidden="true"
+              >
                 <path d="M8 1.5l1.75 3.5 3.9.57-2.82 2.74.66 3.88L8 10.35l-3.49 1.84.66-3.88-2.82-2.74 3.9-.57L8 1.5z" />
               </svg>
             )}
@@ -173,41 +180,42 @@ const RecordCard = memo(function RecordCard({
               ].join(" ")}
               viewBox="0 0 16 16"
               fill="none"
+              aria-hidden="true"
             >
               <path d="M4 6l4 4 4-4" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
-          </div>
-        </div>
+          </span>
+        </span>
         {/* 元信息行 */}
-        <div className="flex items-center gap-2 mt-2">
-          <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+        <span className="flex items-center gap-2 mt-2">
+          <span className="text-[12px] font-medium text-[var(--text-secondary)]">
             {getLangName(record.source_lang)} → {getLangName(record.target_lang)}
           </span>
-          <span className="text-[11px] font-medium text-[var(--text-secondary)] bg-[var(--surface-tertiary)] dark:bg-[var(--surface-secondary)] px-1.5 py-px rounded-full">
+          <span className="text-[12px] font-medium text-[var(--text-secondary)] bg-[var(--surface-tertiary)] dark:bg-[var(--surface-secondary)] px-1.5 py-px rounded-full">
             {PROVIDER_LABELS[record.provider] ?? record.provider}
           </span>
           {record.duration_ms != null && (
-            <span className="text-[11px] text-[var(--text-tertiary)] tabular-nums">
+            <span className="text-[12px] text-[var(--text-tertiary)] tabular-nums">
               {record.duration_ms}ms
             </span>
           )}
           <span
-            className="text-[11px] text-[var(--text-secondary)] ml-auto tabular-nums"
+            className="text-[12px] text-[var(--text-secondary)] ml-auto tabular-nums"
             title={new Date(record.created_at).toLocaleString("zh-CN")}
           >
             {formatRelative(record.created_at)}
           </span>
-        </div>
-      </div>
+        </span>
+      </button>
 
       {/* ── 展开视图 ── */}
       {isExpanded && (
         <div
+          id={panelId}
           className="border-t border-[var(--border-secondary)] px-4 py-3.5 space-y-3"
-          onClick={(e) => e.stopPropagation()}
         >
           <div>
-            <p className="text-[11.5px] font-semibold text-[var(--text-secondary)] tracking-wide mb-1">
+            <p className="text-[12px] font-semibold text-[var(--text-secondary)] tracking-wide mb-1">
               原文
             </p>
             <p className="selectable text-[12.5px] text-[var(--text-secondary)] leading-relaxed whitespace-pre-wrap break-words font-mono">
@@ -215,7 +223,7 @@ const RecordCard = memo(function RecordCard({
             </p>
           </div>
           <div>
-            <p className="text-[11.5px] font-semibold text-[var(--text-secondary)] tracking-wide mb-1">
+            <p className="text-[12px] font-semibold text-[var(--text-secondary)] tracking-wide mb-1">
               译文
             </p>
             <p className="selectable text-[13px] text-[var(--text-primary)] leading-relaxed whitespace-pre-wrap break-words">
@@ -227,31 +235,34 @@ const RecordCard = memo(function RecordCard({
             <div className="flex items-center gap-1">
               <CopyButton text={record.translated_text} label="译文" />
               <button
+                type="button"
+                aria-pressed={record.is_starred}
                 onClick={() => onStar(record.id)}
                 className={[
                   "inline-flex items-center gap-1 px-2 py-1 rounded-md text-[12px] transition-colors",
                   record.is_starred
-                    ? "text-yellow-500 hover:text-yellow-600 hover:bg-yellow-50 dark:hover:bg-yellow-950/20"
-                    : "text-[var(--text-secondary)] hover:text-yellow-600 dark:hover:text-yellow-500 hover:bg-yellow-50 dark:hover:bg-yellow-950/20",
+                    ? "text-[var(--star-text)] hover:bg-[var(--star-active-bg)]"
+                    : "text-[var(--text-secondary)] hover:text-[var(--star-text)] hover:bg-[var(--star-active-bg)]",
                 ].join(" ")}
               >
-                <svg className="w-3 h-3" viewBox="0 0 16 16" fill={record.is_starred ? "currentColor" : "none"}>
+                <svg className="w-3 h-3" viewBox="0 0 16 16" fill={record.is_starred ? "currentColor" : "none"} aria-hidden="true">
                   <path d="M8 1.5l1.75 3.5 3.9.57-2.82 2.74.66 3.88L8 10.35l-3.49 1.84.66-3.88-2.82-2.74 3.9-.57L8 1.5z" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" />
                 </svg>
                 {record.is_starred ? "已收藏" : "收藏"}
               </button>
               <button
+                type="button"
                 onClick={() => onDelete(record.id)}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[12px] text-[var(--text-secondary)] hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-950/20 transition-colors"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[12px] text-[var(--text-secondary)] hover:text-[var(--status-danger-text)] hover:bg-red-50 dark:hover:bg-red-950/20 transition-colors"
               >
-                <svg className="w-3 h-3" viewBox="0 0 16 16" fill="none">
+                <svg className="w-3 h-3" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                   <path d="M2 4h12M5 4V2.5A.5.5 0 015.5 2h5a.5.5 0 01.5.5V4M6 7v5M10 7v5M3 4l1 9.5A.5.5 0 004.5 14h7a.5.5 0 00.5-.5L13 4" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" />
                 </svg>
                 删除
               </button>
             </div>
             {record.duration_ms != null && (
-              <span className="text-[11px] text-[var(--text-secondary)] tabular-nums">
+              <span className="text-[12px] text-[var(--text-secondary)] tabular-nums">
                 {record.duration_ms}ms
               </span>
             )}
@@ -327,11 +338,11 @@ export function HistoryList({
       {groups.map((group) => (
         <div key={group.label} className="space-y-2">
           <div className="flex items-center gap-2 pt-1 first:pt-0">
-            <span className="text-[11px] font-semibold text-[var(--text-tertiary)] tracking-wide">
+            <span className="text-[12px] font-semibold text-[var(--text-tertiary)] tracking-wide">
               {group.label}
             </span>
             <span className="flex-1 h-px bg-[var(--border-secondary)]" />
-            <span className="text-[10.5px] text-[var(--text-tertiary)] tabular-nums">
+            <span className="text-[12px] text-[var(--text-tertiary)] tabular-nums">
               {group.items.length} 条
             </span>
           </div>
