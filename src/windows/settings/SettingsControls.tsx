@@ -148,6 +148,8 @@ function Toggle({
       aria-label={label}
       className={[
         "relative w-9 h-5 rounded-full transition-colors duration-200",
+        // 可见轨道保持 36×20，用伪元素把纵向命中区扩到 24px（WCAG 2.5.8）
+        "before:content-[''] before:absolute before:inset-x-0 before:-inset-y-0.5",
         value ? "bg-[var(--system-blue)]" : "bg-[var(--surface-tertiary)]",
       ].join(" ")}
       style={{
