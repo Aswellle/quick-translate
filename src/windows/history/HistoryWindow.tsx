@@ -280,10 +280,16 @@ export function HistoryWindow() {
         </div>
         <div className="flex items-center gap-2">
           {/* 格式选择 — 分段控件 */}
-          <div className="inline-flex rounded-lg bg-[var(--surface-tertiary)] dark:bg-[var(--surface-secondary)] p-0.5 gap-0.5 text-[12px]">
+          <div
+            className="inline-flex rounded-lg bg-[var(--surface-tertiary)] dark:bg-[var(--surface-secondary)] p-0.5 gap-0.5 text-[12px]"
+            role="group"
+            aria-label="导出格式"
+          >
             {(["markdown", "html", "json"] as const).map((fmt) => (
               <button
                 key={fmt}
+                type="button"
+                aria-pressed={exportFormat === fmt}
                 onClick={() => setExportFormat(fmt)}
                 className={[
                   "px-2 py-1 rounded-[5px] font-medium transition-colors",
@@ -340,6 +346,8 @@ export function HistoryWindow() {
           />
         </div>
         <button
+          type="button"
+          aria-pressed={starredOnly}
           onClick={() => setStarredOnly(!starredOnly)}
           className={[
             "flex-shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] border transition-all",
