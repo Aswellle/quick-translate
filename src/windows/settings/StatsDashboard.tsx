@@ -71,10 +71,21 @@ function TrendChart({ daily }: { daily: StatsResult["daily"] }) {
     [daily, compact]
   );
   const rangeTotal = useMemo(() => data.reduce((s, d) => s + d.count, 0), [data]);
+  const summary = useMemo(() => {
+    if (data.length === 0) return "翻译趋势图：暂无数据";
+    const peak = data.reduce((a, b) => (b.count > a.count ? b : a), data[0]);
+    return `翻译趋势图：${data.length} 天共 ${rangeTotal} 次翻译，峰值在 ${fullDate(peak.date_ms)}（${peak.count} 次）`;
+  }, [data, rangeTotal]);
 
   return (
-    <ResponsiveContainer width="100%" height={150}>
-      <AreaChart data={data} margin={{ top: 8, right: 8, left: -20, bottom: 0 }}>
+    <div>
+      <div role="img" aria-label={summary}>
+        <ResponsiveContainer width="100%" height={150}>
+      <AreaChart
+        data={data}
+        accessibilityLayer={false}
+        margin={{ top: 8, right: 8, left: -20, bottom: 0 }}
+      >
         <defs>
           {/* 面积渐变：主色由浓到透，替代纯色平涂 */}
           <linearGradient id="trendFill" x1="0" y1="0" x2="0" y2="1">
@@ -114,7 +125,29 @@ function TrendChart({ daily }: { daily: StatsResult["daily"] }) {
           isAnimationActive={false}
         />
       </AreaChart>
-    </ResponsiveContainer>
+        </ResponsiveContainer>
+      </div>
+      {/* 完整逐日数据：图形对读屏隐藏为一张带表头的数据表 */}
+      <table className="sr-only">
+        <caption>翻译趋势明细</caption>
+        <thead>
+          <tr>
+            <th scope="col">日期</th>
+            <th scope="col">翻译次数</th>
+            <th scope="col">字符数</th>
+          </tr>
+        </thead>
+        <tbody>
+          {data.map((d) => (
+            <tr key={d.date_ms}>
+              <th scope="row">{fullDate(d.date_ms)}</th>
+              <td>{d.count}</td>
+              <td>{d.chars}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
   );
 }
 
@@ -164,10 +197,22 @@ function ProviderChart({ byProvider }: { byProvider: StatsResult["by_provider"] 
     [byProvider]
   );
   const total = useMemo(() => data.reduce((s, d) => s + d.count, 0), [data]);
+  const summary = useMemo(() => {
+    if (data.length === 0) return "翻译源分布图：暂无数据";
+    const top = data[0];
+    return `翻译源分布图：${data.length} 个来源共 ${total} 次翻译，最多的是 ${top.name}（${top.count} 次）`;
+  }, [data, total]);
 
   return (
-    <ResponsiveContainer width="100%" height={data.length * 32 + 12}>
-      <BarChart data={data} layout="vertical" margin={{ top: 0, right: 24, left: 0, bottom: 0 }}>
+    <div>
+      <div role="img" aria-label={summary}>
+        <ResponsiveContainer width="100%" height={data.length * 32 + 12}>
+      <BarChart
+        data={data}
+        layout="vertical"
+        accessibilityLayer={false}
+        margin={{ top: 0, right: 24, left: 0, bottom: 0 }}
+      >
         <XAxis type="number" hide allowDecimals={false} />
         <YAxis
           type="category"
@@ -188,7 +233,26 @@ function ProviderChart({ byProvider }: { byProvider: StatsResult["by_provider"] 
           ))}
         </Bar>
       </BarChart>
-    </ResponsiveContainer>
+        </ResponsiveContainer>
+      </div>
+      <table className="sr-only">
+        <caption>翻译源分布明细</caption>
+        <thead>
+          <tr>
+            <th scope="col">翻译源</th>
+            <th scope="col">翻译次数</th>
+          </tr>
+        </thead>
+        <tbody>
+          {data.map((d) => (
+            <tr key={d.name}>
+              <th scope="row">{d.name}</th>
+              <td>{d.count}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
   );
 }
 
