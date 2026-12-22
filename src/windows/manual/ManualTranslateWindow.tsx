@@ -1127,7 +1127,9 @@ function DocumentPanel({
   const canExport = job.state === "completed" || job.state === "partial";
   const metaParts = [
     doc?.total_chars ? `${doc.total_chars.toLocaleString("en-US")} 字符` : null,
-    `${job.translatable} 段待翻译`,
+    job.state === "pending"
+      ? `${job.translatable} 段待翻译`
+      : `共 ${job.total} 段`,
     doc?.page_count ? `${doc.page_count} 页` : null,
     doc?.lossy ? "不保留原版式" : null,
   ].filter(Boolean);

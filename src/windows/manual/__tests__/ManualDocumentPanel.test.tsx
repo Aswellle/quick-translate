@@ -249,6 +249,8 @@ describe("ManualTranslateWindow 文稿面板", () => {
     expect(mockedSegments).toHaveBeenCalledWith("job-1");
     expect(container.textContent).toContain("你好");
     expect(container.textContent).toContain("33%");
+    expect(container.textContent).toContain("共 4 段");
+    expect(container.textContent).not.toContain("段待翻译");
 
     const segCopy = container.querySelector('button[aria-label="复制第 1 段译文"]');
     expect(segCopy, "第 1 段复制按钮必须存在").toBeTruthy();
