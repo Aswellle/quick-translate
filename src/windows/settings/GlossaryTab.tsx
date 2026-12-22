@@ -414,7 +414,7 @@ export function GlossaryTab({
                   type="button"
                   onClick={() => void submit()}
                   disabled={busy || sourceTerm.trim() === "" || targetTerm.trim() === ""}
-                  className="text-[12px] font-medium px-3.5 py-1 rounded-lg bg-[var(--system-blue)] text-white disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                  className="text-[12px] font-medium px-3.5 py-1 rounded-lg bg-[var(--accent-fill)] hover:bg-[var(--accent-fill-hover)] text-white disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-[var(--accent-fill)] transition-colors"
                 >
                   {editingId === null ? "添加术语" : "保存修改"}
                 </button>

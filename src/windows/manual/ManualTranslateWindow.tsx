@@ -82,15 +82,17 @@ const STATE_LABELS: Record<DocumentJobSnapshot["state"], string> = {
   failed: "失败",
 };
 
-/** 状态徽标配色（浅色 / 深色成对）。 */
+/** 状态徽标配色（浅色 / 深色成对）。
+ *  浅色用 700/800 档：10% 同色底纹上 600 档只有 3.9–4.3:1，达不到 4.5:1；
+ *  深色沿用 400 档，在深色表面上均有 5:1 以上。 */
 const STATE_TONES: Record<DocumentJobSnapshot["state"], string> = {
   pending: "bg-[var(--surface-tertiary)] text-[var(--text-secondary)]",
-  running: "bg-blue-500/10 text-blue-600 dark:text-blue-400",
-  paused: "bg-amber-500/10 text-amber-700 dark:text-amber-400",
-  completed: "bg-green-500/10 text-green-700 dark:text-green-400",
-  partial: "bg-orange-500/10 text-orange-700 dark:text-orange-400",
+  running: "bg-blue-500/10 text-blue-700 dark:text-blue-400",
+  paused: "bg-amber-500/10 text-amber-800 dark:text-amber-400",
+  completed: "bg-green-500/10 text-green-800 dark:text-green-400",
+  partial: "bg-orange-500/10 text-orange-800 dark:text-orange-400",
   cancelled: "bg-[var(--surface-tertiary)] text-[var(--text-secondary)]",
-  failed: "bg-red-500/10 text-red-600 dark:text-red-400",
+  failed: "bg-red-500/10 text-red-700 dark:text-red-400",
 };
 
 /** 工作区内的按钮样式（与设置窗口同一套圆角 / 过渡，只缩小尺寸）。 */
@@ -100,11 +102,11 @@ const BTN_SECONDARY =
   "hover:bg-[var(--hover-bg)] transition-colors active:scale-95";
 const BTN_PRIMARY =
   "inline-flex items-center justify-center h-7 px-2.5 rounded-md text-[11.5px] font-medium " +
-  "bg-[var(--system-blue)] text-white hover:bg-[#0071E3] " +
+  "bg-[var(--accent-fill)] text-white hover:bg-[var(--accent-fill-hover)] " +
   "transition-colors active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed";
 const BTN_DANGER =
   "inline-flex items-center justify-center h-7 px-2.5 rounded-md text-[11.5px] font-medium " +
-  "text-red-600 dark:text-red-400 hover:bg-[var(--hover-bg)] transition-colors active:scale-95";
+  "text-red-700 dark:text-red-400 hover:bg-[var(--hover-bg)] transition-colors active:scale-95";
 
 const KBD_CHIP =
   "px-1.5 py-0.5 rounded-md border border-[var(--border-secondary)] " +
@@ -117,9 +119,18 @@ function errorCode(err: unknown): string {
     : "UNKNOWN";
 }
 
-/** 错误码 → 用户可读文案。 */
+/** 错误码 → 用户可读文案。
+ *
+ *  `DOCUMENT_IMPORT_FAILED` 的 message 由后端 ImportError 构造（格式不支持、
+ *  文件过大、扫描件无文本层等，不含文档内容），比通用文案更能指明原因。 */
 function errorText(err: unknown): string {
   const code = errorCode(err);
+  if (code === "DOCUMENT_IMPORT_FAILED" && typeof err === "object" && err) {
+    const message = (err as AppError).message;
+    if (typeof message === "string" && message.trim().length > 0) {
+      return message;
+    }
+  }
   return ERROR_MESSAGES[code] ?? ERROR_MESSAGES["UNKNOWN"];
 }
 
@@ -153,7 +164,6 @@ function ErrorBanner({
 }) {
   return (
     <div
-      role="alert"
       className={[
         "flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2.5 text-[12.5px] leading-relaxed text-red-700 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-300",
         className,
@@ -197,6 +207,11 @@ export function ManualTranslateWindow() {
   const [pendingSensitive, setPendingSensitive] = useState(false);
   const pendingSensitiveText = useRef<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  /** 文本翻译 / 长文本建任务的请求代数：文本或语言变更后，迟到的旧响应一律丢弃。 */
+  const textReq = useRef(0);
+  const longTextReq = useRef(0);
+  /** 长文本建任务在途（与 importFile 的 importing 区分，文本编辑只取消前者）。 */
+  const longTextPending = useRef(false);
 
   // ── 文稿模式 ──
   const [doc, setDoc] = useState<ImportedDocumentInfo | null>(null);
@@ -307,9 +322,26 @@ export function ManualTranslateWindow() {
     };
   }, []);
 
+  /** 作废进行中的文本翻译与长文本建任务：迟到的响应不再写入状态。 */
+  const invalidateTextWork = useCallback(() => {
+    textReq.current += 1;
+    setBusy(false);
+    if (longTextPending.current) {
+      longTextPending.current = false;
+      longTextReq.current += 1;
+      setImporting(false);
+    }
+  }, []);
+
+  // 语言切换后旧语言的结果已不适用：作废在途请求，避免张冠李戴。
+  useEffect(() => {
+    invalidateTextWork();
+  }, [sourceLang, targetLang, invalidateTextWork]);
+
   const runText = useCallback(
     async (force = false) => {
       if (text.trim().length === 0 || busy) return;
+      const req = ++textReq.current;
       setBusy(true);
       setError(null);
       try {
@@ -319,10 +351,12 @@ export function ManualTranslateWindow() {
           sourceLang === "auto" ? undefined : sourceLang,
           force || undefined
         );
+        if (req !== textReq.current) return;
         setResult(r);
         setPendingSensitive(false);
         pendingSensitiveText.current = null;
       } catch (err) {
+        if (req !== textReq.current) return;
         const code = errorCode(err);
         if (code === "SENSITIVE_CONTENT_BLOCKED" && !force) {
           pendingSensitiveText.current = text.trim();
@@ -333,7 +367,7 @@ export function ManualTranslateWindow() {
         }
         setResult(null);
       } finally {
-        setBusy(false);
+        if (req === textReq.current) setBusy(false);
       }
     },
     [text, targetLang, sourceLang, busy]
@@ -355,6 +389,8 @@ export function ManualTranslateWindow() {
   /** 长文本走文稿任务（不截断、分段处理）。 */
   const runLongText = useCallback(async () => {
     if (text.trim().length === 0 || importing) return;
+    const req = ++longTextReq.current;
+    longTextPending.current = true;
     setImporting(true);
     setDocError(null);
     try {
@@ -363,6 +399,14 @@ export function ManualTranslateWindow() {
         targetLang,
         sourceLang === "auto" ? undefined : sourceLang
       );
+      if (req !== longTextReq.current) {
+        // 创建期间文本或语言已变更：丢弃刚创建的任务，不切到文稿模式。
+        void Promise.resolve(discardDocumentJob(info.job_id)).catch(
+          () => undefined
+        );
+        return;
+      }
+      longTextPending.current = false;
       setDoc(info);
       lastRevision.current = 0;
       segmentsReq.current += 1;
@@ -382,9 +426,14 @@ export function ManualTranslateWindow() {
       await startJob(info.job_id);
       setMode("document");
     } catch (err) {
+      if (req !== longTextReq.current) return;
+      longTextPending.current = false;
       setDocError(errorText(err));
     } finally {
-      setImporting(false);
+      if (req === longTextReq.current) {
+        longTextPending.current = false;
+        setImporting(false);
+      }
     }
   }, [text, targetLang, sourceLang, importing, startJob]);
 
@@ -537,13 +586,14 @@ export function ManualTranslateWindow() {
 
   /** 清空文本模式：输入、结果与错误一并清掉，焦点回到书写区。 */
   const clearText = useCallback(() => {
+    invalidateTextWork();
     setText("");
     setResult(null);
     setError(null);
     pendingSensitiveText.current = null;
     setPendingSensitive(false);
     textareaRef.current?.focus();
-  }, []);
+  }, [invalidateTextWork]);
 
   /** 交换源 / 目标语言。源为「自动检测」时无法交换（没有可交换的源语言）。 */
   const swapLanguages = useCallback(() => {
@@ -553,8 +603,32 @@ export function ManualTranslateWindow() {
     setTargetLangChoice(prevSource);
   }, [sourceLang, targetLang]);
 
+  // 稳定的 live region 文案：动态插入的 role 在部分读屏里不可靠，这里始终
+  // 渲染空区域、只更新文本，让状态与错误在变化时被播报。
+  const liveAlert = (mode === "text" ? error : docError) ?? "";
+  const liveStatus = dragActive
+    ? "松开以导入文档"
+    : mode === "text"
+      ? busy
+        ? "正在翻译…"
+        : result && !error
+          ? "翻译完成"
+          : ""
+      : importing
+        ? "正在读取并解析文档…"
+        : job
+          ? `${STATE_LABELS[job.state]}，已完成 ${job.done} / ${job.translatable} 段`
+          : "";
+
   return (
     <div className="relative overflow-hidden flex flex-col h-full bg-[var(--surface-primary)] text-[var(--text-primary)]">
+      <div className="sr-only" role="status">
+        {liveStatus}
+      </div>
+      <div className="sr-only" role="alert">
+        {liveAlert}
+      </div>
+
       {/* ── 顶栏：模式切换 + 语言控制 ── */}
       <header className="px-4 pt-3 pb-3 shrink-0 border-b border-[var(--border-secondary)]">
         <div
@@ -620,14 +694,22 @@ export function ManualTranslateWindow() {
           <button
             type="button"
             onClick={swapLanguages}
-            disabled={sourceLang === "auto"}
+            aria-disabled={sourceLang === "auto" || undefined}
+            aria-describedby={
+              sourceLang === "auto" ? "workspace-swap-hint" : undefined
+            }
             aria-label="交换源语言与目标语言"
             title={
               sourceLang === "auto"
                 ? "先指定源语言后可交换"
                 : "交换源语言与目标语言"
             }
-            className="mb-0.5 inline-flex items-center justify-center w-8 h-8 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--hover-bg)] hover:text-[var(--text-primary)] transition-colors disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-[var(--text-secondary)]"
+            className={[
+              "mb-0.5 inline-flex items-center justify-center w-8 h-8 rounded-lg text-[var(--text-secondary)] transition-colors",
+              sourceLang === "auto"
+                ? "opacity-30 cursor-not-allowed"
+                : "hover:bg-[var(--hover-bg)] hover:text-[var(--text-primary)]",
+            ].join(" ")}
           >
             <svg
               className="w-4 h-4"
@@ -668,6 +750,11 @@ export function ManualTranslateWindow() {
         </div>
       </header>
 
+      {/* 交换按钮禁用原因：不依赖 title 悬停，读屏与键盘用户同样可获知 */}
+      <span id="workspace-swap-hint" className="sr-only">
+        先指定源语言后可交换
+      </span>
+
       {/* ── 内容区：唯一滚动容器（scroll-stable 预留滚动条槽，切模式不抖动） ── */}
       <main className="flex-1 min-h-0 scroll-stable">
         {mode === "text" ? (
@@ -681,7 +768,10 @@ export function ManualTranslateWindow() {
             <textarea
               ref={textareaRef}
               value={text}
-              onChange={(e) => setText(e.target.value)}
+              onChange={(e) => {
+                setText(e.target.value);
+                invalidateTextWork();
+              }}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
                   e.preventDefault();
@@ -725,10 +815,7 @@ export function ManualTranslateWindow() {
             {error && <ErrorBanner message={error} />}
 
             {busy && !error && (
-              <div
-                role="status"
-                className="flex items-center gap-2 rounded-lg bg-[var(--surface-secondary)] px-3 py-2.5 text-[12.5px] text-[var(--text-secondary)]"
-              >
+              <div className="flex items-center gap-2 rounded-lg bg-[var(--surface-secondary)] px-3 py-2.5 text-[12.5px] text-[var(--text-secondary)]">
                 <span
                   className="w-3.5 h-3.5 rounded-full border-2 border-current border-t-transparent animate-spin"
                   aria-hidden="true"
@@ -755,10 +842,7 @@ export function ManualTranslateWindow() {
                     <CopyButton text={result.translated_text} label="复制译文" />
                   </div>
                 </div>
-                <div
-                  role="status"
-                  className="px-3 pb-3 text-[13.5px] leading-[1.8] text-[var(--text-primary)] whitespace-pre-wrap break-words selectable"
-                >
+                <div className="px-3 pb-3 text-[13.5px] leading-[1.8] text-[var(--text-primary)] whitespace-pre-wrap break-words selectable">
                   {result.translated_text}
                 </div>
               </div>
@@ -801,7 +885,7 @@ export function ManualTranslateWindow() {
             disabled={!hasText}
             aria-disabled={submitting || undefined}
             className={[
-              "inline-flex items-center justify-center h-9 px-5 rounded-lg text-[13px] font-medium bg-[var(--system-blue)] text-white shadow-sm transition-all hover:bg-[#0071E3] active:scale-95",
+              "inline-flex items-center justify-center h-9 px-5 rounded-lg text-[13px] font-medium bg-[var(--accent-fill)] text-white shadow-sm transition-all hover:bg-[var(--accent-fill-hover)] active:scale-95",
               "disabled:opacity-40 disabled:cursor-not-allowed disabled:active:scale-100",
               submitting ? "opacity-70 cursor-progress active:scale-100" : "",
             ].join(" ")}
@@ -827,13 +911,10 @@ export function ManualTranslateWindow() {
 
       {/* 拖放落点高亮：原生拖放事件进入窗口时显示 */}
       {dragActive && (
-        <div
-          role="status"
-          className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center bg-[var(--surface-primary)]/85 p-4"
-        >
-          <div className="w-full h-full rounded-xl border-2 border-dashed border-[var(--system-blue)] flex flex-col items-center justify-center gap-2 text-[var(--system-blue)]">
+        <div className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center drag-overlay p-4">
+          <div className="w-full h-full rounded-xl border-2 border-dashed border-[var(--system-blue)] flex flex-col items-center justify-center gap-2 text-[var(--text-primary)]">
             <svg
-              className="w-6 h-6"
+              className="w-6 h-6 text-[var(--system-blue)]"
               viewBox="0 0 24 24"
               fill="none"
               aria-hidden="true"
@@ -1016,15 +1097,12 @@ function DocumentPanel({
               onClick={onImport}
               disabled={importing}
               aria-busy={importing || undefined}
-              className="mt-4 h-8 px-4 rounded-lg text-[12.5px] font-medium bg-[var(--system-blue)] text-white shadow-sm transition-all hover:bg-[#0071E3] active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed"
+              className="mt-4 h-8 px-4 rounded-lg text-[12.5px] font-medium bg-[var(--accent-fill)] text-white shadow-sm transition-all hover:bg-[var(--accent-fill-hover)] active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed"
             >
               {importing ? "导入中…" : "选择文件…"}
             </button>
             {importing && (
-              <p
-                role="status"
-                className="mt-3 flex items-center gap-2 text-[12px] text-[var(--text-secondary)]"
-              >
+              <p className="mt-3 flex items-center gap-2 text-[12px] text-[var(--text-secondary)]">
                 <span
                   className="w-3.5 h-3.5 rounded-full border-2 border-current border-t-transparent animate-spin"
                   aria-hidden="true"
@@ -1049,10 +1127,34 @@ function DocumentPanel({
   const canExport = job.state === "completed" || job.state === "partial";
   const metaParts = [
     doc?.total_chars ? `${doc.total_chars.toLocaleString("en-US")} 字符` : null,
-    `${job.translatable} 段待翻译`,
+    job.state === "pending"
+      ? `${job.translatable} 段待翻译`
+      : `共 ${job.total} 段`,
     doc?.page_count ? `${doc.page_count} 页` : null,
     doc?.lossy ? "不保留原版式" : null,
   ].filter(Boolean);
+
+  // 「复制全部」必须与当前阅读方式一致：译文视图只复制已翻译的段落
+  // （不把未翻译的原文混进去），原文视图复制全部原文，对照视图按
+  // 屏幕顺序复制「译文 + 原文」。
+  const copyAll = (() => {
+    if (viewMode === "source") {
+      return {
+        text: segments.map((s) => s.source_text).join("\n\n"),
+        label: "复制全部原文",
+      };
+    }
+    if (viewMode === "translated") {
+      const parts = segments
+        .map((s) => s.translated_text)
+        .filter((t): t is string => Boolean(t));
+      return { text: parts.join("\n\n"), label: "复制全部译文" };
+    }
+    const parts = segments.map((s) =>
+      [s.translated_text, s.source_text].filter(Boolean).join("\n")
+    );
+    return { text: parts.join("\n\n"), label: "复制全部对照" };
+  })();
 
   return (
     <section
@@ -1062,9 +1164,17 @@ function DocumentPanel({
       className="px-4 pt-3 pb-4"
       aria-label="文稿翻译"
     >
-      {/* 固定区：文件卡片 + 任务操作。sticky 贴在滚动容器顶部 —— 阅读长译文时
-          进度、暂停/取消/导出与状态徽标始终可见，不用滚回顶部。 */}
-      <div className="sticky top-0 z-10 -mx-4 px-4 pt-3 pb-2 bg-[var(--surface-primary)]">
+      {/* 固定区：文件卡片 + 任务操作 + 阅读方式工具条。sticky 贴在滚动容器
+          顶部 —— 阅读长译文时进度、暂停/取消/导出、状态徽标与视图切换/复制
+          全部始终可见，不用滚回顶部。 */}
+      <div
+        className={[
+          "sticky top-0 z-10 -mx-4 px-4 pt-3 pb-2 bg-[var(--surface-primary)]",
+          segments.length > 0
+            ? "border-b border-[var(--border-secondary)] shadow-sm"
+            : "",
+        ].join(" ")}
+      >
         <div className="rounded-xl border border-[var(--border-secondary)] bg-[var(--surface-secondary)] p-3">
           <div className="flex items-center gap-2">
             <svg
@@ -1086,14 +1196,10 @@ function DocumentPanel({
                 strokeLinejoin="round"
               />
             </svg>
-            <p
-              className="min-w-0 flex-1 truncate text-[13px] font-medium"
-              title={job.file_name}
-            >
+            <p className="min-w-0 flex-1 text-[13px] font-medium [overflow-wrap:anywhere]">
               {job.file_name}
             </p>
             <span
-              role="status"
               className={[
                 "inline-flex items-center gap-1.5 shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium",
                 STATE_TONES[job.state],
@@ -1192,9 +1298,11 @@ function DocumentPanel({
               已取消；已完成的段落仍可查看。
             </p>
           )}
-          {job.state === "failed" && job.failed === 0 && (
-            <p className="mt-2 text-[11px] text-red-600 dark:text-red-400">
-              任务未能完成，可清除后重新导入。
+          {job.state === "failed" && (
+            <p className="mt-2 text-[11px] text-red-700 dark:text-red-400">
+              {job.failed > 0
+                ? "全部段落翻译失败；请检查翻译源设置后点击「重试失败段」。"
+                : "任务未能完成，可清除后重新导入。"}
             </p>
           )}
           {job.state === "partial" && (
@@ -1204,12 +1312,10 @@ function DocumentPanel({
           )}
         </div>
         {error && <ErrorBanner message={error} className="mt-2" />}
-      </div>
 
-      {/* 阅读区：译文 / 原文 / 对照（随 main 滚动，上方文件卡片 sticky 固定） */}
-      {segments.length > 0 && (
-        <div className="mt-2 border-t border-[var(--border-secondary)]">
-          <div className="pt-2.5 pb-2 flex items-center gap-2">
+        {/* 阅读方式工具条并入固定区：滚动长译文时切换视图与复制全部始终可达 */}
+        {segments.length > 0 && (
+          <div className="mt-2 pt-2 border-t border-[var(--border-tertiary)] flex items-center gap-2">
             <div
               role="tablist"
               aria-label="阅读方式"
@@ -1254,21 +1360,26 @@ function DocumentPanel({
               {segments.length} 段
             </span>
             <div className="-mr-1 ml-auto">
-              <CopyButton
-                text={segments
-                  .map((s) => s.translated_text ?? s.source_text)
-                  .join("\n\n")}
-                label="复制全部"
-              />
+              {copyAll.text && (
+                <CopyButton
+                  key={viewMode}
+                  text={copyAll.text}
+                  label={copyAll.label}
+                />
+              )}
             </div>
           </div>
+        )}
+      </div>
 
-          <div
-            id="workspace-view-panel"
-            role="tabpanel"
-            aria-labelledby={`workspace-view-tab-${viewMode}`}
-            className="space-y-2"
-          >
+      {/* 阅读区：译文 / 原文 / 对照（随 main 滚动，上方固定区始终可见） */}
+      {segments.length > 0 && (
+        <div
+          id="workspace-view-panel"
+          role="tabpanel"
+          aria-labelledby={`workspace-view-tab-${viewMode}`}
+          className="space-y-2 pt-2"
+        >
             {segments.map((seg) => {
               const copyText =
                 viewMode === "source" ? seg.source_text : seg.translated_text;
@@ -1280,8 +1391,10 @@ function DocumentPanel({
                   <div className="flex items-start gap-1.5">
                     <div className="min-w-0 flex-1">
                       {seg.status === "failed" && (
-                        <p className="mb-1 text-[10.5px] font-medium text-red-600 dark:text-red-400">
-                          此段翻译失败{seg.error_code ? `（${seg.error_code}）` : ""}
+                        <p className="mb-1 text-[10.5px] font-medium text-red-700 dark:text-red-400">
+                          此段翻译失败：
+                          {ERROR_MESSAGES[seg.error_code ?? ""] ??
+                            ERROR_MESSAGES["UNKNOWN"]}
                         </p>
                       )}
                       {viewMode !== "source" && seg.translated_text && (
@@ -1325,7 +1438,6 @@ function DocumentPanel({
                 </article>
               );
             })}
-          </div>
         </div>
       )}
     </section>

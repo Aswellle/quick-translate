@@ -74,16 +74,18 @@ pub async fn import_document_from_path(
 ) -> Result<ImportedDocumentInfo, AppError> {
     let path = std::path::PathBuf::from(path.trim());
     if path.as_os_str().is_empty() {
-        return Err(AppError::ConfigError("未选择文件".to_string()));
+        return Err(AppError::DocumentImportFailed("未选择文件".to_string()));
     }
 
     let meta = std::fs::metadata(&path)
-        .map_err(|e| AppError::ConfigError(format!("无法读取文件: {}", e)))?;
+        .map_err(|e| AppError::DocumentImportFailed(format!("无法读取文件: {}", e)))?;
     if !meta.is_file() {
-        return Err(AppError::ConfigError("所选路径不是常规文件".to_string()));
+        return Err(AppError::DocumentImportFailed(
+            "所选路径不是常规文件".to_string(),
+        ));
     }
     if meta.len() > MAX_IMPORT_BYTES {
-        return Err(AppError::ConfigError(format!(
+        return Err(AppError::DocumentImportFailed(format!(
             "文件过大（上限 {} MB）",
             MAX_IMPORT_BYTES / (1024 * 1024)
         )));
@@ -92,10 +94,10 @@ pub async fn import_document_from_path(
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
-        .ok_or_else(|| AppError::ConfigError("无法解析文件名".to_string()))?;
+        .ok_or_else(|| AppError::DocumentImportFailed("无法解析文件名".to_string()))?;
 
-    let bytes =
-        std::fs::read(&path).map_err(|e| AppError::ConfigError(format!("读取文件失败: {}", e)))?;
+    let bytes = std::fs::read(&path)
+        .map_err(|e| AppError::DocumentImportFailed(format!("读取文件失败: {}", e)))?;
 
     let imported = import_document(&bytes, &file_name).map_err(import_error_to_app)?;
 
@@ -108,8 +110,8 @@ pub async fn import_document_from_path(
     .map(|f| f.segment_extension())
     .unwrap_or("txt");
 
-    let specs =
-        segment_text(&imported.text, ext).map_err(|e| AppError::ConfigError(e.to_string()))?;
+    let specs = segment_text(&imported.text, ext)
+        .map_err(|e| AppError::DocumentImportFailed(e.to_string()))?;
 
     let target = resolve_target_lang(&state, target_lang).await?;
     let source = resolve_source_lang(source_lang)?;
@@ -160,7 +162,8 @@ pub async fn create_text_document_job(
     if text.is_empty() {
         return Err(AppError::EmptyText);
     }
-    let specs = segment_text(&text, "txt").map_err(|e| AppError::ConfigError(e.to_string()))?;
+    let specs =
+        segment_text(&text, "txt").map_err(|e| AppError::DocumentImportFailed(e.to_string()))?;
 
     let target = resolve_target_lang(&state, target_lang).await?;
     let source = resolve_source_lang(source_lang)?;
@@ -461,15 +464,7 @@ async fn sensitive_rule_for(state: &AppState, text: &str) -> Option<String> {
 }
 
 fn import_error_to_app(e: ImportError) -> AppError {
-    match e {
-        ImportError::UnsupportedFormat { .. }
-        | ImportError::TooLarge { .. }
-        | ImportError::ArchiveLimitExceeded
-        | ImportError::MalformedArchive(_)
-        | ImportError::NoTextLayer
-        | ImportError::ParseFailed(_)
-        | ImportError::Segment(_) => AppError::ConfigError(e.to_string()),
-    }
+    AppError::DocumentImportFailed(e.to_string())
 }
 
 fn format_name(f: DocFormat) -> String {
@@ -559,5 +554,26 @@ mod tests {
         assert!(segs
             .iter()
             .all(|s| s.text.chars().count() <= crate::domain::document::SEGMENT_TARGET_CHARS));
+    }
+
+    #[test]
+    fn import_errors_map_to_document_import_failed() {
+        let cases = [
+            ImportError::UnsupportedFormat { ext: "exe".into() },
+            ImportError::TooLarge {
+                bytes: MAX_IMPORT_BYTES + 1,
+            },
+            ImportError::ArchiveLimitExceeded,
+            ImportError::MalformedArchive("bad zip".into()),
+            ImportError::NoTextLayer,
+            ImportError::ParseFailed("PDF 已加密，暂不支持".into()),
+            ImportError::Segment(crate::domain::document::SegmentError::EmptyDocument),
+        ];
+        for err in cases {
+            let expected = err.to_string();
+            let mapped = import_error_to_app(err);
+            assert_eq!(mapped.error_code(), "DOCUMENT_IMPORT_FAILED");
+            assert_eq!(mapped.to_string(), expected, "原始原因必须保留给前端");
+        }
     }
 }

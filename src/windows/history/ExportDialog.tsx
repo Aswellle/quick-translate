@@ -168,13 +168,13 @@ export function ExportDialog({
           <button
             ref={cancelRef}
             onClick={onCancel}
-            className="px-4 py-1.5 rounded-lg text-[12.5px] font-medium border border-[var(--border-primary)] text-[var(--text-secondary)] hover:bg-[var(--hover-bg)] transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--system-blue)]"
+            className="px-4 py-1.5 rounded-lg text-[12.5px] font-medium border border-[var(--border-primary)] text-[var(--text-secondary)] hover:bg-[var(--hover-bg)] transition-colors"
           >
             取消
           </button>
           <button
             onClick={onConfirm}
-            className="px-4 py-1.5 rounded-lg text-[12.5px] font-medium bg-[var(--system-blue)] hover:brightness-110 text-white transition-all active:scale-95 shadow-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--system-blue)]"
+            className="px-4 py-1.5 rounded-lg text-[12.5px] font-medium bg-[var(--accent-fill)] hover:bg-[var(--accent-fill-hover)] text-white transition-all active:scale-95 shadow-sm"
           >
             开始导出
           </button>

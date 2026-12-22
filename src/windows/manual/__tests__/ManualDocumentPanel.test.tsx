@@ -205,6 +205,11 @@ describe("ManualTranslateWindow 文稿面板", () => {
 
     expect(mockedImport).toHaveBeenCalledWith("C:/docs/report.docx", "zh", undefined);
     expect(container.textContent).toContain("report.docx");
+    const fileName = Array.from(container.querySelectorAll("p")).find(
+      (p) => p.textContent === "report.docx"
+    );
+    expect(fileName, "文件卡片必须展示文件名").toBeTruthy();
+    expect(fileName!.className, "长文件名应换行完整显示").not.toContain("truncate");
     expect(container.textContent).toContain("1,234 字符");
     expect(container.textContent).toContain("3 段待翻译");
     expect(container.textContent).toContain("3 页");
@@ -244,6 +249,14 @@ describe("ManualTranslateWindow 文稿面板", () => {
     expect(mockedSegments).toHaveBeenCalledWith("job-1");
     expect(container.textContent).toContain("你好");
     expect(container.textContent).toContain("33%");
+    expect(container.textContent).toContain("共 4 段");
+    expect(container.textContent).not.toContain("段待翻译");
+    // 阅读方式工具条与文件卡片同处 sticky 固定区，正文列表在其外随页面滚动
+    const viewTabs = container.querySelector('[aria-label="阅读方式"]')!;
+    expect(viewTabs.closest(".sticky")).not.toBeNull();
+    expect(
+      container.querySelector('[id="workspace-view-panel"]')!.closest(".sticky")
+    ).toBeNull();
 
     const segCopy = container.querySelector('button[aria-label="复制第 1 段译文"]');
     expect(segCopy, "第 1 段复制按钮必须存在").toBeTruthy();
@@ -251,6 +264,49 @@ describe("ManualTranslateWindow 文稿面板", () => {
       (segCopy as HTMLButtonElement).click();
     });
     expect(mockedCopy).toHaveBeenCalledWith("你好");
+  });
+
+  it("复制全部随阅读方式切换：译文视图不混入未翻译的原文", async () => {
+    mockedPick.mockResolvedValue("C:/docs/report.docx");
+    mockedImport.mockResolvedValue(INFO);
+    const views: DocumentSegmentView[] = [
+      {
+        index: 0,
+        status: "done",
+        source_text: "Hello",
+        translated_text: "你好",
+        error_code: null,
+      },
+      {
+        index: 1,
+        status: "pending",
+        source_text: "World",
+        translated_text: null,
+        error_code: null,
+      },
+    ];
+    mockedSegments.mockResolvedValue(views);
+
+    render();
+    openDocumentTab();
+    clickByText(container, "选择文件…");
+    await flush();
+    emitProgress(snap({ revision: 2, state: "running", done: 1, progress: 33 }));
+    await flush();
+
+    clickByText(container, "复制全部译文");
+    await flush();
+    expect(mockedCopy).toHaveBeenLastCalledWith("你好");
+
+    clickByText(container, "原文");
+    clickByText(container, "复制全部原文");
+    await flush();
+    expect(mockedCopy).toHaveBeenLastCalledWith("Hello\n\nWorld");
+
+    clickByText(container, "对照");
+    clickByText(container, "复制全部对照");
+    await flush();
+    expect(mockedCopy).toHaveBeenLastCalledWith("你好\nHello\n\nWorld");
   });
 
   it("清除有进展的任务前弹出确认，确认后丢弃并回到空状态", async () => {
@@ -272,6 +328,49 @@ describe("ManualTranslateWindow 文稿面板", () => {
     await flush();
     expect(mockedDiscard).toHaveBeenCalledWith("job-1");
     expect(container.textContent).toContain("从本机导入文档开始翻译");
+  });
+
+  it("失败段展示可读原因而不是原始错误码，全部失败时给出可操作提示", async () => {
+    mockedPick.mockResolvedValue("C:/docs/report.docx");
+    mockedImport.mockResolvedValue(INFO);
+    mockedSegments.mockResolvedValue([
+      {
+        index: 0,
+        status: "failed",
+        source_text: "Hello",
+        translated_text: null,
+        error_code: "TIMEOUT",
+      },
+    ]);
+    render();
+    openDocumentTab();
+    clickByText(container, "选择文件…");
+    await flush();
+
+    emitProgress(
+      snap({ revision: 2, state: "failed", done: 0, failed: 3, progress: 0 })
+    );
+    await flush();
+
+    expect(container.textContent).toContain("此段翻译失败：翻译超时，请重试");
+    expect(container.textContent).not.toContain("（TIMEOUT）");
+    expect(container.textContent).toContain("全部段落翻译失败");
+    expect(container.textContent).toContain("重试失败段");
+  });
+
+  it("导入失败展示后端给出的具体原因，而不是笼统的配置错误", async () => {
+    mockedPick.mockResolvedValue("C:/docs/scan.pdf");
+    mockedImport.mockRejectedValue({
+      code: "DOCUMENT_IMPORT_FAILED",
+      message: "文档中没有可提取的文本（扫描件暂不支持 OCR）",
+    });
+    render();
+    openDocumentTab();
+    clickByText(container, "选择文件…");
+    await flush();
+
+    expect(container.textContent).toContain("扫描件暂不支持 OCR");
+    expect(container.textContent).not.toContain("配置错误");
   });
 
   it("拖放文件：悬停显示落点提示，松开即导入并切到文稿模式", async () => {

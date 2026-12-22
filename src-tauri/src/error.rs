@@ -82,6 +82,12 @@ pub enum AppError {
     #[error("配置错误：{0}")]
     ConfigError(String),
 
+    /// 文档导入失败：不支持的格式、文件过大、压缩包损坏、扫描件无可提取
+    /// 文本、解析或分段失败等。与 ConfigError 分开，前端据此展示可操作的
+    /// 原因（而不是笼统的「配置错误」）。
+    #[error("{0}")]
+    DocumentImportFailed(String),
+
     /// 配置已持久化，但至少一个副作用（快捷键注册、自启动、provider
     /// 重建等）未生效。与 ConfigError 分开：前端不能把「已保存但未生效」
     /// 当成「保存失败」而回滚草稿，否则界面会与数据库里已落盘的配置漂移。
@@ -133,6 +139,7 @@ impl AppError {
             Self::StorageUnavailable => "STORAGE_UNAVAILABLE",
             Self::DatabaseMigration { .. } => "DB_MIGRATION_FAILED",
             Self::ConfigError(_) => "CONFIG_ERROR",
+            Self::DocumentImportFailed(_) => "DOCUMENT_IMPORT_FAILED",
             Self::ConfigSideEffectFailed(_) => "CONFIG_SIDE_EFFECT_FAILED",
             Self::WindowError(_) => "WINDOW_ERROR",
             Self::CryptoError(_) => "CRYPTO_ERROR",

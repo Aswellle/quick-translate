@@ -39,11 +39,13 @@
   /* 对比度校准（WCAG AA ≥ 4.5:1 for body, ≥ 3:1 for large/hint text）：
      secondary 深一档保证正文级辅助文本可读；tertiary 用于元信息，
      #86868B ≈3.4:1 在玻璃材质上几乎不可读（实机验证 2026-10-20），
-     提到 #6E6E73（≈5.0:1）。 */
+     提到 #6E6E73（≈5.0:1）。
+     placeholder 同样按 4.5:1 校准：原 #A1A1A6 在白底/--surface-secondary
+     上只有 2.5–2.8:1，输入提示几乎看不清；#6E6E73 为 5.07 / 4.66:1。 */
   --text-primary:         #1D1D1F;
   --text-secondary:       #515154;
   --text-tertiary:        #6E6E73;
-  --text-placeholder:     #A1A1A6;
+  --text-placeholder:     #6E6E73;
 
   /* ── Border / Divider ── */
   --border-primary:       rgba(0, 0, 0, 0.1);
@@ -57,11 +59,24 @@
   --hover-bg:             rgba(0, 0, 0, 0.04);
   --active-bg:            rgba(0, 0, 0, 0.08);
   --focus-ring:           rgba(0, 122, 255, 0.35);
+  /* 键盘焦点轮廓的实色（与 --focus-ring 的柔光晕分开：光晕只做输入框
+     聚焦的视觉强调，轮廓必须达到 WCAG 1.4.11 的 ≥3:1）。
+     实测 #007AFF：白底 4.02、--surface-secondary 3.69、--surface-tertiary 3.37。 */
+  --focus-ring-color:     var(--system-blue);
   /* CopyButton 的 hover 文字色。抽成独立 token 是因为浮窗要把它提到
      本表面的主文字色（--popup-text-primary），而 history 窗口必须继续
      用全局 --text-primary —— 深色下两者不是同一个值（#F5F5F7 / #FFFFFF），
      直接用 --popup-text-primary 会顺手改掉 history 的 hover。 */
   --copy-hover-text:      var(--text-primary);
+  /* 实心按钮填充色：白字压在上面要达到 WCAG AA 的 4.5:1。
+     macOS 系统蓝 #007AFF 只有 4.02:1；深一档 #0071E3 = 4.70:1，
+     hover #0066CC = 5.57:1。系统红 #FF3B30 只有 3.55:1；
+     #DC2626 = 4.83:1，hover #B91C1C = 6.47:1。
+     深色主题沿用同一组值：文字与填充的对比只取决于两者本身。 */
+  --accent-fill:          #0071E3;
+  --accent-fill-hover:    #0066CC;
+  --danger-fill:          #DC2626;
+  --danger-fill-hover:    #B91C1C;
 
   /* ── Popup / Card ── */
   /* 玻璃层与阅读层是两套独立的配方，不要合并：
@@ -129,7 +144,9 @@
   --text-primary:         #F5F5F7;
   --text-secondary:       #C0C0C5;
   --text-tertiary:        #98989D;
-  --text-placeholder:     #6E6E73;
+  /* 深色占位符：#6E6E73 在 --surface-secondary 上只有 2.75:1；
+     提到 #98989D 后为 5.93（--surface-primary）/ 4.85（--surface-secondary）。 */
+  --text-placeholder:     #98989D;
 
   --border-primary:       rgba(255, 255, 255, 0.12);
   --border-secondary:     rgba(255, 255, 255, 0.08);
@@ -141,6 +158,9 @@
   --hover-bg:             rgba(255, 255, 255, 0.06);
   --active-bg:            rgba(255, 255, 255, 0.10);
   --focus-ring:           rgba(0, 122, 255, 0.45);
+  /* 深色表面更暗：#007AFF 在 --surface-tertiary 上只有 2.83:1，提亮一档。
+     实测 #4DA3FF：#1C1C1E 6.48、#2C2C2E 5.31、#3A3A3C 4.32。 */
+  --focus-ring-color:     #4DA3FF;
 
   --popup-glass-tint:    rgba(28, 28, 30, 0.16);
   --popup-glass-edge:    rgba(255, 255, 255, 0.14);
@@ -215,6 +235,14 @@ html, body, #root {
   overflow-y: auto;
   scrollbar-gutter: stable;
   overflow-anchor: none;
+}
+
+/* 拖放落点遮罩：--surface-primary 的 85% 不透明度。
+   Tailwind 3.4 的 `bg-[var(--surface-primary)]/85` 不会生成规则（任意值 +
+   透明度修饰符对 var() 无效），所以直接写 color-mix，并先声明纯色兜底。 */
+.drag-overlay {
+  background-color: var(--surface-primary);
+  background-color: color-mix(in srgb, var(--surface-primary) 85%, transparent);
 }
 
 /* ============================================================
@@ -570,7 +598,7 @@ html, body, #root {
 .traffic-light:active:not(:disabled) { transform: scale(0.9); filter: brightness(0.9); }
 
 .traffic-light:focus-visible {
-  outline: 2px solid var(--focus-ring);
+  outline: 2px solid var(--focus-ring-color);
   outline-offset: 2px;
 }
 
@@ -626,9 +654,12 @@ html, body, #root {
  * 无法判断焦点在哪，WCAG 2.4.7 的「可见焦点」形同虚设。
  *
  * 用 :focus-visible 而非 :focus：鼠标点击后不该让焦点环常驻。输入框自己
- * 的 :focus 规则（边框 + 光晕）优先级更高，不受这条影响。 */
+ * 的 :focus 规则（边框 + 光晕）优先级更高，不受这条影响。
+ *
+ * 轮廓用实色 --focus-ring-color 而不是半透明 --focus-ring：0.35/0.45
+ * 透明蓝在白底/深底上只有 1.5–1.8:1，键盘用户很难看清焦点在哪。 */
 :focus-visible {
-  outline: 2px solid var(--focus-ring);
+  outline: 2px solid var(--focus-ring-color);
   outline-offset: 2px;
 }
 .input-field::placeholder { color: var(--text-placeholder); }
@@ -694,14 +725,14 @@ select.workspace-select:focus {
   border-radius: var(--radius-sm);
   font-size: 0.875rem;
   font-weight: 500;
-  background-color: var(--system-blue);
+  background-color: var(--accent-fill);
   color: #FFFFFF;
   transition: background-color 150ms, transform 100ms var(--ease-spring);
   cursor: pointer;
   border: none;
   letter-spacing: -0.01em;
 }
-.btn-primary:hover  { background-color: #0071E3; }
+.btn-primary:hover  { background-color: var(--accent-fill-hover); }
 .btn-primary:active { transform: scale(0.97); }
 .btn-primary:disabled { opacity: 0.4; cursor: not-allowed; transform: none; }
 

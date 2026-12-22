@@ -250,7 +250,7 @@ function MainUpdateButton({
   };
   const accent =
     phase.state === "ready" || phase.state === "available"
-      ? "bg-[var(--system-blue)] text-white hover:brightness-110 shadow-sm"
+      ? "bg-[var(--accent-fill)] text-white hover:bg-[var(--accent-fill-hover)] shadow-sm"
       : "border border-[var(--border-primary)] text-[var(--text-secondary)] hover:bg-[var(--hover-bg)]";
 
   return (
