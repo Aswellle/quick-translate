@@ -258,6 +258,17 @@ export function HistoryWindow() {
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const hasPrev = page > 0;
   const hasNext = page + 1 < totalPages;
+  // 计数文案覆盖全部分页条件：来源/语言对/翻译源筛选激活时不能继续
+  // 显示「共 N 条记录」，否则用户会误以为看到的是全库总量。
+  const hasDimensionFilter =
+    sourceFilter !== null || languagePairFilter !== null || providerFilter !== null;
+  const countLabel = searchQuery
+    ? `${total} 条匹配结果`
+    : starredOnly
+      ? `${total} 条收藏${hasDimensionFilter ? "（已筛选）" : ""}`
+      : hasDimensionFilter
+        ? `${total} 条符合当前筛选`
+        : `共 ${total} 条记录`;
 
   return (
     <div className="flex flex-col h-screen bg-[var(--bg-secondary)] dark:bg-[var(--bg-primary)] text-[var(--text-primary)] select-none">
@@ -271,11 +282,7 @@ export function HistoryWindow() {
             翻译历史
           </h1>
           <p className="text-[12px] text-[var(--text-secondary)] mt-0.5">
-            {searchQuery
-              ? `${total} 条匹配结果`
-              : starredOnly
-              ? `${total} 条收藏`
-              : `共 ${total} 条记录`}
+            {countLabel}
           </p>
         </div>
         <div className="flex items-center gap-2">
