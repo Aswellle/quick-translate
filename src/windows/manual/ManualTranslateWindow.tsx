@@ -1288,9 +1288,11 @@ function DocumentPanel({
               已取消；已完成的段落仍可查看。
             </p>
           )}
-          {job.state === "failed" && job.failed === 0 && (
+          {job.state === "failed" && (
             <p className="mt-2 text-[11px] text-red-700 dark:text-red-400">
-              任务未能完成，可清除后重新导入。
+              {job.failed > 0
+                ? "全部段落翻译失败；请检查翻译源设置后点击「重试失败段」。"
+                : "任务未能完成，可清除后重新导入。"}
             </p>
           )}
           {job.state === "partial" && (
@@ -1378,7 +1380,9 @@ function DocumentPanel({
                     <div className="min-w-0 flex-1">
                       {seg.status === "failed" && (
                         <p className="mb-1 text-[10.5px] font-medium text-red-700 dark:text-red-400">
-                          此段翻译失败{seg.error_code ? `（${seg.error_code}）` : ""}
+                          此段翻译失败：
+                          {ERROR_MESSAGES[seg.error_code ?? ""] ??
+                            ERROR_MESSAGES["UNKNOWN"]}
                         </p>
                       )}
                       {viewMode !== "source" && seg.translated_text && (

@@ -322,6 +322,34 @@ describe("ManualTranslateWindow 文稿面板", () => {
     expect(container.textContent).toContain("从本机导入文档开始翻译");
   });
 
+  it("失败段展示可读原因而不是原始错误码，全部失败时给出可操作提示", async () => {
+    mockedPick.mockResolvedValue("C:/docs/report.docx");
+    mockedImport.mockResolvedValue(INFO);
+    mockedSegments.mockResolvedValue([
+      {
+        index: 0,
+        status: "failed",
+        source_text: "Hello",
+        translated_text: null,
+        error_code: "TIMEOUT",
+      },
+    ]);
+    render();
+    openDocumentTab();
+    clickByText(container, "选择文件…");
+    await flush();
+
+    emitProgress(
+      snap({ revision: 2, state: "failed", done: 0, failed: 3, progress: 0 })
+    );
+    await flush();
+
+    expect(container.textContent).toContain("此段翻译失败：翻译超时，请重试");
+    expect(container.textContent).not.toContain("（TIMEOUT）");
+    expect(container.textContent).toContain("全部段落翻译失败");
+    expect(container.textContent).toContain("重试失败段");
+  });
+
   it("导入失败展示后端给出的具体原因，而不是笼统的配置错误", async () => {
     mockedPick.mockResolvedValue("C:/docs/scan.pdf");
     mockedImport.mockRejectedValue({
