@@ -346,14 +346,22 @@ const STEP_ORDER: Array<{ id: Step; label: string }> = [
 function StepDots({ step }: { step: Step }) {
   const idx = STEP_ORDER.findIndex(s => s.id === step);
   return (
-    <div className="relative z-10 flex items-center justify-center gap-2 pt-4 pb-1">
+    <ol
+      aria-label="配置进度"
+      className="relative z-10 flex items-center justify-center gap-2 pt-4 pb-1 list-none"
+    >
       {STEP_ORDER.map((s, i) => {
         const done = i < idx;
         const active = i === idx;
         return (
-          <div key={s.id} className="flex items-center gap-2">
+          <li
+            key={s.id}
+            aria-current={active ? "step" : undefined}
+            className="flex items-center gap-2"
+          >
             <div className="flex items-center gap-1.5">
               <div
+                aria-hidden="true"
                 className={[
                   "w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-bold transition-all duration-300",
                   done
@@ -379,15 +387,18 @@ function StepDots({ step }: { step: Step }) {
               </span>
             </div>
             {i < STEP_ORDER.length - 1 && (
-              <div className={[
-                "w-6 h-px transition-colors duration-300",
-                done ? "bg-[var(--system-green)]/60" : "bg-[var(--border-primary)]",
-              ].join(" ")} />
+              <div
+                aria-hidden="true"
+                className={[
+                  "w-6 h-px transition-colors duration-300",
+                  done ? "bg-[var(--system-green)]/60" : "bg-[var(--border-primary)]",
+                ].join(" ")}
+              />
             )}
-          </div>
+          </li>
         );
       })}
-    </div>
+    </ol>
   );
 }
 
@@ -464,6 +475,19 @@ function StepChoose({
   onSkip: () => void;
 }) {
   const selectedMeta = PROVIDERS.find(p => p.id === selected)!;
+  const providerIds = PROVIDERS.map((p) => p.id as ProviderId);
+  const handleRadioKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, current: ProviderId) => {
+    const idx = providerIds.indexOf(current);
+    let next: ProviderId | null = null;
+    if (e.key === "ArrowRight" || e.key === "ArrowDown") next = providerIds[(idx + 1) % providerIds.length];
+    else if (e.key === "ArrowLeft" || e.key === "ArrowUp") next = providerIds[(idx - 1 + providerIds.length) % providerIds.length];
+    else if (e.key === "Home") next = providerIds[0];
+    else if (e.key === "End") next = providerIds[providerIds.length - 1];
+    if (next === null) return;
+    e.preventDefault();
+    onSelect(next);
+    document.getElementById(`onboarding-provider-${next}`)?.focus();
+  };
   return (
     <div className="px-6 py-5 space-y-4 min-h-full flex flex-col">
       <div>
@@ -475,13 +499,19 @@ function StepChoose({
         </p>
       </div>
 
-      <div className="space-y-2 flex-1">
+      <div className="space-y-2 flex-1" role="radiogroup" aria-label="翻译服务">
         {PROVIDERS.map((p) => {
           const isSelected = selected === p.id;
           return (
             <button
               key={p.id}
+              id={`onboarding-provider-${p.id}`}
+              type="button"
+              role="radio"
+              aria-checked={isSelected}
+              tabIndex={isSelected ? 0 : -1}
               onClick={() => onSelect(p.id as ProviderId)}
+              onKeyDown={(e) => handleRadioKeyDown(e, p.id as ProviderId)}
               className={[
                 "w-full text-left p-3 rounded-xl border-2 transition-all duration-150",
                 isSelected
@@ -506,10 +536,13 @@ function StepChoose({
                 <div className="flex items-center gap-2 shrink-0">
                   <span className="text-[11.5px] text-[var(--text-secondary)]">{p.freeQuota}</span>
                   {/* 选中对勾 */}
-                  <span className={[
-                    "w-[18px] h-[18px] rounded-full flex items-center justify-center transition-all duration-150",
-                    isSelected ? "bg-[var(--accent-fill)] scale-100" : "bg-transparent scale-0",
-                  ].join(" ")}>
+                  <span
+                    aria-hidden="true"
+                    className={[
+                      "w-[18px] h-[18px] rounded-full flex items-center justify-center transition-all duration-150",
+                      isSelected ? "bg-[var(--accent-fill)] scale-100" : "bg-transparent scale-0",
+                    ].join(" ")}
+                  >
                     <svg className="w-2.5 h-2.5 text-white" viewBox="0 0 12 12" fill="none">
                       <path d="M2.5 6l2.5 2.5L9.5 3.5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
                     </svg>
