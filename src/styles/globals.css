@@ -57,6 +57,10 @@
   --hover-bg:             rgba(0, 0, 0, 0.04);
   --active-bg:            rgba(0, 0, 0, 0.08);
   --focus-ring:           rgba(0, 122, 255, 0.35);
+  /* 键盘焦点轮廓的实色（与 --focus-ring 的柔光晕分开：光晕只做输入框
+     聚焦的视觉强调，轮廓必须达到 WCAG 1.4.11 的 ≥3:1）。
+     实测 #007AFF：白底 4.02、--surface-secondary 3.69、--surface-tertiary 3.37。 */
+  --focus-ring-color:     var(--system-blue);
   /* CopyButton 的 hover 文字色。抽成独立 token 是因为浮窗要把它提到
      本表面的主文字色（--popup-text-primary），而 history 窗口必须继续
      用全局 --text-primary —— 深色下两者不是同一个值（#F5F5F7 / #FFFFFF），
@@ -141,6 +145,9 @@
   --hover-bg:             rgba(255, 255, 255, 0.06);
   --active-bg:            rgba(255, 255, 255, 0.10);
   --focus-ring:           rgba(0, 122, 255, 0.45);
+  /* 深色表面更暗：#007AFF 在 --surface-tertiary 上只有 2.83:1，提亮一档。
+     实测 #4DA3FF：#1C1C1E 6.48、#2C2C2E 5.31、#3A3A3C 4.32。 */
+  --focus-ring-color:     #4DA3FF;
 
   --popup-glass-tint:    rgba(28, 28, 30, 0.16);
   --popup-glass-edge:    rgba(255, 255, 255, 0.14);
@@ -570,7 +577,7 @@ html, body, #root {
 .traffic-light:active:not(:disabled) { transform: scale(0.9); filter: brightness(0.9); }
 
 .traffic-light:focus-visible {
-  outline: 2px solid var(--focus-ring);
+  outline: 2px solid var(--focus-ring-color);
   outline-offset: 2px;
 }
 
@@ -626,9 +633,12 @@ html, body, #root {
  * 无法判断焦点在哪，WCAG 2.4.7 的「可见焦点」形同虚设。
  *
  * 用 :focus-visible 而非 :focus：鼠标点击后不该让焦点环常驻。输入框自己
- * 的 :focus 规则（边框 + 光晕）优先级更高，不受这条影响。 */
+ * 的 :focus 规则（边框 + 光晕）优先级更高，不受这条影响。
+ *
+ * 轮廓用实色 --focus-ring-color 而不是半透明 --focus-ring：0.35/0.45
+ * 透明蓝在白底/深底上只有 1.5–1.8:1，键盘用户很难看清焦点在哪。 */
 :focus-visible {
-  outline: 2px solid var(--focus-ring);
+  outline: 2px solid var(--focus-ring-color);
   outline-offset: 2px;
 }
 .input-field::placeholder { color: var(--text-placeholder); }
