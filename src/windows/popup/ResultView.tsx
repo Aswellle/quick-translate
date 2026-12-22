@@ -43,7 +43,7 @@ export function ResultView({ result, showKeyboardHint = false }: ResultViewProps
           {targetLang}
         </span>
         {result.truncated && (
-          <span className="ml-auto text-[10px] text-orange-500 dark:text-orange-400 bg-orange-50 dark:bg-orange-950/30 px-1.5 py-0.5 rounded-md font-medium">
+          <span className="ml-auto text-[10px] text-[var(--warning-badge-text)] bg-[var(--warning-badge-bg)] px-1.5 py-0.5 rounded-md font-medium">
             已截断
           </span>
         )}

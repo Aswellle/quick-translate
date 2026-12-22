@@ -111,7 +111,7 @@ export function ConfirmDialog({
       >
         <div className="flex items-center gap-3">
           <div className="w-10 h-10 rounded-full bg-red-50 dark:bg-red-950/30 flex items-center justify-center shrink-0">
-            <svg className="w-5 h-5 text-red-500" viewBox="0 0 20 20" fill="none">
+            <svg className="w-5 h-5 text-[var(--status-danger-text)]" viewBox="0 0 20 20" fill="none">
               <path d="M9 11V7m0 6v.5M5.07 16h9.86A2 2 0 0016.8 13L11.9 4a2 2 0 00-3.8 0L3.2 13a2 2 0 001.87 3z" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
             </svg>
           </div>

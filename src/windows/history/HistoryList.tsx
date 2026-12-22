@@ -161,7 +161,7 @@ const RecordCard = memo(function RecordCard({
           {/* 收藏星标 + 展开箭头 */}
           <div className="flex items-center gap-1.5 mt-0.5 flex-shrink-0">
             {record.is_starred && (
-              <svg className="w-3.5 h-3.5 text-yellow-400" viewBox="0 0 16 16" fill="currentColor">
+              <svg className="w-3.5 h-3.5 text-[var(--star-text)]" viewBox="0 0 16 16" fill="currentColor">
                 <path d="M8 1.5l1.75 3.5 3.9.57-2.82 2.74.66 3.88L8 10.35l-3.49 1.84.66-3.88-2.82-2.74 3.9-.57L8 1.5z" />
               </svg>
             )}
@@ -231,8 +231,8 @@ const RecordCard = memo(function RecordCard({
                 className={[
                   "inline-flex items-center gap-1 px-2 py-1 rounded-md text-[12px] transition-colors",
                   record.is_starred
-                    ? "text-yellow-500 hover:text-yellow-600 hover:bg-yellow-50 dark:hover:bg-yellow-950/20"
-                    : "text-[var(--text-secondary)] hover:text-yellow-600 dark:hover:text-yellow-500 hover:bg-yellow-50 dark:hover:bg-yellow-950/20",
+                    ? "text-[var(--star-text)] hover:bg-[var(--star-active-bg)]"
+                    : "text-[var(--text-secondary)] hover:text-[var(--star-text)] hover:bg-[var(--star-active-bg)]",
                 ].join(" ")}
               >
                 <svg className="w-3 h-3" viewBox="0 0 16 16" fill={record.is_starred ? "currentColor" : "none"}>
@@ -242,7 +242,7 @@ const RecordCard = memo(function RecordCard({
               </button>
               <button
                 onClick={() => onDelete(record.id)}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[12px] text-[var(--text-secondary)] hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-950/20 transition-colors"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[12px] text-[var(--text-secondary)] hover:text-[var(--status-danger-text)] hover:bg-red-50 dark:hover:bg-red-950/20 transition-colors"
               >
                 <svg className="w-3 h-3" viewBox="0 0 16 16" fill="none">
                   <path d="M2 4h12M5 4V2.5A.5.5 0 015.5 2h5a.5.5 0 01.5.5V4M6 7v5M10 7v5M3 4l1 9.5A.5.5 0 004.5 14h7a.5.5 0 00.5-.5L13 4" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" />

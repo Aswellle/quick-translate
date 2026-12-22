@@ -319,7 +319,7 @@ export function HistoryWindow() {
               "flex items-center gap-1.5 text-[12px] px-3 py-1.5 rounded-lg transition-all",
               total === 0
                 ? "text-[var(--text-secondary)] cursor-not-allowed opacity-50"
-                : "text-red-500 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/20 active:scale-95",
+                : "text-[var(--status-danger-text)] hover:bg-red-50 dark:hover:bg-red-950/20 active:scale-95",
             ].join(" ")}
           >
             <svg className="w-3.5 h-3.5" viewBox="0 0 16 16" fill="none">
@@ -344,7 +344,7 @@ export function HistoryWindow() {
           className={[
             "flex-shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] border transition-all",
             starredOnly
-              ? "border-yellow-400/70 text-yellow-500 bg-yellow-50/80 dark:bg-yellow-950/20 shadow-sm"
+              ? "border-[var(--star-active-border)] text-[var(--star-text)] bg-[var(--star-active-bg)] shadow-sm"
               : "border-[var(--border-primary)] text-[var(--text-secondary)] hover:bg-[var(--hover-bg)] hover:text-[var(--text-primary)]",
           ].join(" ")}
         >

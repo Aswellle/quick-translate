@@ -361,7 +361,7 @@ export function GlossaryTab({
       </div>
 
       {pairInvalid ? (
-        <p className="text-[12px] text-red-500 px-1">源语言与目标语言不能相同。</p>
+        <p className="text-[12px] text-[var(--status-danger-text)] px-1">源语言与目标语言不能相同。</p>
       ) : (
         <>
           {/* 新增 / 编辑 */}
@@ -420,7 +420,7 @@ export function GlossaryTab({
                 </button>
               </div>
             </div>
-            {formError && <p className="text-[11px] text-red-500">{formError}</p>}
+            {formError && <p className="text-[11px] text-[var(--status-danger-text)]">{formError}</p>}
             <p className="text-[10.5px] text-[var(--text-tertiary)] leading-relaxed">
               「区分大小写」随术语保存并参与导出；DeepL 当前按其自身的术语匹配规则处理大小写，
               该选项不会改变服务商行为。
@@ -484,7 +484,7 @@ export function GlossaryTab({
                           term: `${entry.source_term} → ${entry.target_term}`,
                         })
                       }
-                      className="text-[11px] px-2 py-1.5 rounded border border-[var(--border-primary)] hover:bg-[var(--hover-bg)] text-red-500"
+                      className="text-[11px] px-2 py-1.5 rounded border border-[var(--border-primary)] hover:bg-[var(--hover-bg)] text-[var(--status-danger-text)]"
                     >
                       删除
                     </button>
@@ -533,7 +533,7 @@ export function GlossaryTab({
             <button
               type="button"
               onClick={() => setConfirmClear(true)}
-              className="ml-auto text-[12px] px-3 py-1 rounded-lg border border-[var(--border-primary)] hover:bg-[var(--hover-bg)] text-red-500"
+              className="ml-auto text-[12px] px-3 py-1 rounded-lg border border-[var(--border-primary)] hover:bg-[var(--hover-bg)] text-[var(--status-danger-text)]"
             >
               清空该语言对
             </button>

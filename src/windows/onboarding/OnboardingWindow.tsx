@@ -345,9 +345,9 @@ function StepDots({ step }: { step: Step }) {
                 className={[
                   "w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-bold transition-all duration-300",
                   done
-                    ? "bg-[var(--system-green)] text-white"
+                    ? "bg-[var(--success-fill)] text-white"
                     : active
-                      ? "bg-[var(--system-blue)] text-white scale-110"
+                      ? "bg-[var(--accent-fill)] text-white scale-110"
                       : "bg-[var(--surface-tertiary)] dark:bg-[var(--surface-secondary)] text-[var(--text-secondary)]",
                 ].join(" ")}
               >
@@ -486,7 +486,7 @@ function StepChoose({
                   />
                   <span className="text-[13.5px] font-medium text-[var(--text-primary)] truncate">{p.name}</span>
                   {p.id === "google" && (
-                    <span className="text-[10.5px] font-medium bg-[var(--system-green)]/10 text-green-600 dark:text-green-500 px-1.5 py-px rounded-full shrink-0">
+                    <span className="text-[10.5px] font-medium bg-[var(--system-green)]/10 text-[var(--status-success-text)] px-1.5 py-px rounded-full shrink-0">
                       免配置
                     </span>
                   )}
@@ -496,7 +496,7 @@ function StepChoose({
                   {/* 选中对勾 */}
                   <span className={[
                     "w-[18px] h-[18px] rounded-full flex items-center justify-center transition-all duration-150",
-                    isSelected ? "bg-[var(--system-blue)] scale-100" : "bg-transparent scale-0",
+                    isSelected ? "bg-[var(--accent-fill)] scale-100" : "bg-transparent scale-0",
                   ].join(" ")}>
                     <svg className="w-2.5 h-2.5 text-white" viewBox="0 0 12 12" fill="none">
                       <path d="M2.5 6l2.5 2.5L9.5 3.5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
@@ -546,7 +546,7 @@ function StepConfigure({
           配置 {provider.name}
         </h2>
         <p className="text-[12px] text-[var(--text-secondary)] mt-1 flex items-center gap-1">
-          <svg className="w-3 h-3 text-[var(--system-green)]" viewBox="0 0 16 16" fill="none">
+          <svg className="w-3 h-3 text-[var(--status-success-text)]" viewBox="0 0 16 16" fill="none">
             <rect x="3" y="7" width="10" height="7" rx="1.5" stroke="currentColor" strokeWidth="1.4" />
             <path d="M5.5 7V5a2.5 2.5 0 015 0v2" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
           </svg>
@@ -566,7 +566,7 @@ function StepConfigure({
           <ol className="space-y-1.5">
             {provider.setupSteps.map((step, i) => (
               <li key={i} className="text-[12px] text-[var(--text-secondary)] flex gap-2 leading-relaxed">
-                <span className="shrink-0 w-5 h-5 rounded-full bg-[var(--system-blue)]/10 text-[var(--system-blue)] text-[11px] font-bold flex items-center justify-center mt-0.5">
+                <span className="shrink-0 w-5 h-5 rounded-full bg-[var(--system-blue)]/10 text-[var(--link-text)] text-[11px] font-bold flex items-center justify-center mt-0.5">
                   {i + 1}
                 </span>
                 {step}
@@ -576,7 +576,7 @@ function StepConfigure({
           {provider.setupUrl && (
             <button
               onClick={() => openUrl(provider.setupUrl)}
-              className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--system-blue)] hover:underline mt-1"
+              className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--link-text)] hover:underline mt-1"
             >
               前往控制台获取
               <svg className="w-3 h-3" viewBox="0 0 12 12" fill="none">
@@ -670,17 +670,17 @@ function StepTest({
         ].join(" ")}>
           {testStatus === "idle"    && "🔌"}
           {showSpinner && (
-            <svg className="w-8 h-8 text-[var(--system-blue)] animate-spin" viewBox="0 0 24 24" fill="none">
+            <svg className="w-8 h-8 text-[var(--link-text)] animate-spin" viewBox="0 0 24 24" fill="none">
               <circle cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="2" strokeDasharray="60" strokeDashoffset="20" />
             </svg>
           )}
           {testStatus === "ok"      && (
-            <svg className="w-9 h-9 text-green-500 animate-checkmark" viewBox="0 0 24 24" fill="none">
+            <svg className="w-9 h-9 text-[var(--status-success-text)] animate-checkmark" viewBox="0 0 24 24" fill="none">
               <path d="M5 12l5 5 9-9" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
           )}
           {testStatus === "fail"    && (
-            <svg className="w-8 h-8 text-red-500" viewBox="0 0 24 24" fill="none">
+            <svg className="w-8 h-8 text-[var(--status-danger-text)]" viewBox="0 0 24 24" fill="none">
               <path d="M6 6l12 12M18 6L6 18" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
             </svg>
           )}
@@ -688,7 +688,7 @@ function StepTest({
         <div className="text-center space-y-1">
           <p className={[
             "text-[14px] font-medium transition-colors duration-300",
-            testStatus === "ok" ? "text-green-600 dark:text-green-500" : "text-[var(--text-primary)]",
+            testStatus === "ok" ? "text-[var(--status-success-text)]" : "text-[var(--text-primary)]",
           ].join(" ")}>
             {testStatus === "idle"    && "一切就绪"}
             {showSpinner              && `正在连接 ${provider.name}…`}
@@ -706,7 +706,7 @@ function StepTest({
           {testStatus === "fail" && provider.setupUrl && (
             <button
               onClick={() => openUrl(provider.setupUrl)}
-              className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--system-blue)] hover:underline"
+              className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--link-text)] hover:underline"
             >
               打开 {provider.name} 控制台核对密钥
               <svg className="w-3 h-3" viewBox="0 0 12 12" fill="none">
@@ -769,7 +769,7 @@ function StepDone({
     <div className="flex flex-col items-center justify-center h-full px-10 py-12 text-center gap-6">
       {/* 成功图标 */}
       <div className="w-20 h-20 rounded-full bg-gradient-to-br from-green-50 to-emerald-100 dark:from-green-950/40 dark:to-emerald-950/40 flex items-center justify-center shadow-glow-green">
-        <svg className="w-10 h-10 text-green-500" viewBox="0 0 40 40" fill="none">
+        <svg className="w-10 h-10 text-[var(--status-success-text)]" viewBox="0 0 40 40" fill="none">
           <path d="M8 20l8 8 16-16" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
         </svg>
       </div>
@@ -793,7 +793,7 @@ function StepDone({
           { n: 3, text: "译文浮窗在光标旁弹出" },
         ].map(({ n, text }) => (
           <div key={n} className="flex items-center gap-3 text-[12.5px] text-[var(--text-secondary)]">
-            <div className="w-6 h-6 rounded-full bg-[var(--system-blue)]/10 text-[var(--system-blue)] text-[11px] font-bold flex items-center justify-center shrink-0">
+            <div className="w-6 h-6 rounded-full bg-[var(--system-blue)]/10 text-[var(--link-text)] text-[11px] font-bold flex items-center justify-center shrink-0">
               {n}
             </div>
             {text}

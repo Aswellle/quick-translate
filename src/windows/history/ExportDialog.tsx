@@ -100,7 +100,7 @@ export function ExportDialog({
       >
         <div className="flex items-center gap-2.5">
           <div className="w-9 h-9 rounded-xl bg-[var(--system-blue)]/10 flex items-center justify-center shrink-0">
-            <svg className="w-4.5 h-4.5 text-[var(--system-blue)]" style={{ width: 18, height: 18 }} viewBox="0 0 16 16" fill="none">
+            <svg className="w-4.5 h-4.5 text-[var(--link-text)]" style={{ width: 18, height: 18 }} viewBox="0 0 16 16" fill="none">
               <path d="M8 2v8M5 7l3 3 3-3" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
               <path d="M3 12v1.5A1.5 1.5 0 004.5 15h7a1.5 1.5 0 001.5-1.5V12" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
             </svg>
@@ -160,7 +160,7 @@ export function ExportDialog({
           </p>
           <p className="text-[11px] text-[var(--text-tertiary)] mt-1 font-mono break-all">
             {fileName.replace(/\.(md|html|json)$/, "")}
-            <span className="text-[var(--system-blue)]">{activeExt}</span>
+            <span className="text-[var(--link-text)]">{activeExt}</span>
           </p>
         </div>
 

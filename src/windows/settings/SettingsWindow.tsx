@@ -592,7 +592,7 @@ export function SettingsWindow({
         ) : saveStatus === "ok" ? (
           <p
             key={saveStatusText + "-ok"}
-            className="text-[11.5px] font-medium text-green-600 dark:text-green-500 flex items-center gap-1 animate-fade-in truncate"
+            className="text-[11.5px] font-medium text-[var(--status-success-text)] flex items-center gap-1 animate-fade-in truncate"
           >
             <svg className="w-3 h-3 shrink-0" viewBox="0 0 16 16" fill="none">
               <path d="M3 8.5l3.5 3.5 6.5-7" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
@@ -602,7 +602,7 @@ export function SettingsWindow({
         ) : (
           <p
             key={saveStatusText + "-err"}
-            className="text-[11.5px] font-medium text-red-500 flex items-center gap-1 animate-fade-in truncate"
+            className="text-[11.5px] font-medium text-[var(--status-danger-text)] flex items-center gap-1 animate-fade-in truncate"
           >
             <svg className="w-3 h-3 shrink-0" viewBox="0 0 16 16" fill="none">
               <circle cx="8" cy="8" r="6" stroke="currentColor" strokeWidth="1.5" />
@@ -974,7 +974,7 @@ function Dashboard({
           <button
             type="button"
             onClick={() => onNavigate("provider")}
-            className="shrink-0 text-[11.5px] font-medium px-2.5 py-1 rounded-md bg-amber-50 dark:bg-amber-950/25 text-amber-600 dark:text-amber-500 hover:brightness-95 transition-colors"
+            className="shrink-0 text-[11.5px] font-medium px-2.5 py-1 rounded-md bg-amber-50 dark:bg-amber-950/25 text-[var(--status-warning-text)] hover:brightness-95 transition-colors"
           >
             {degradedProviders.length} 个翻译源异常
           </button>
@@ -1296,8 +1296,8 @@ function componentStateLabel(state: string): { text: string; tone: "ok" | "warn"
 }
 
 const RUNTIME_TONE_CLASS: Record<string, string> = {
-  ok: "text-green-600 dark:text-green-500",
-  warn: "text-amber-600 dark:text-amber-500",
+  ok: "text-[var(--status-success-text)]",
+  warn: "text-[var(--status-warning-text)]",
   muted: "text-[var(--text-secondary)]",
 };
 
@@ -1466,7 +1466,7 @@ function ProviderTab({
               无需配置
             </span>
           </div>
-          <span className="text-[12px] text-green-600 dark:text-green-500 flex items-center gap-1">
+          <span className="text-[12px] text-[var(--status-success-text)] flex items-center gap-1">
             <svg className="w-3.5 h-3.5" viewBox="0 0 16 16" fill="none">
               <path d="M3 8.5l3.5 3.5 6.5-7" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
@@ -1614,7 +1614,7 @@ function ProviderCard({
           <span className="text-[13px] font-medium text-[var(--text-primary)]">{provider.name}</span>
           <span
             className="text-[11px] text-white px-1.5 py-px rounded-full font-semibold"
-            style={{ backgroundColor: provider.dotColor }}
+            style={{ backgroundColor: provider.badgeFill }}
           >
             {provider.badge}
           </span>
@@ -1629,7 +1629,7 @@ function ProviderCard({
               );
             })()}
           {testResult === true && (
-            <span className="text-[11.5px] font-medium text-green-600 dark:text-green-500 flex items-center gap-0.5">
+            <span className="text-[11.5px] font-medium text-[var(--status-success-text)] flex items-center gap-0.5">
               <svg className="w-3 h-3" viewBox="0 0 16 16" fill="none">
                 <path d="M3 8.5l3.5 3.5 6.5-7" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
               </svg>
@@ -1637,7 +1637,7 @@ function ProviderCard({
             </span>
           )}
           {testResult === false && (
-            <span className="text-[11.5px] font-medium text-red-500">验证失败</span>
+            <span className="text-[11.5px] font-medium text-[var(--status-danger-text)]">验证失败</span>
           )}
         </div>
         <div className="flex items-center gap-2.5">
@@ -1667,7 +1667,7 @@ function ProviderCard({
               </p>
               {provider.setupSteps.map((s, i) => (
                 <p key={i} className="text-[12px] text-[var(--text-secondary)] flex gap-1.5 leading-relaxed">
-                  <span className="text-[var(--system-blue)] font-bold shrink-0 mt-0.5">{i + 1}.</span>
+                  <span className="text-[var(--link-text)] font-bold shrink-0 mt-0.5">{i + 1}.</span>
                   {s}
                 </p>
               ))}
@@ -1675,7 +1675,7 @@ function ProviderCard({
                 <button
                   type="button"
                   onClick={() => openUrl(provider.setupUrl).catch(console.error)}
-                  className="text-[12px] text-[var(--system-blue)] hover:underline inline-flex items-center gap-0.5 mt-0.5 font-medium"
+                  className="text-[12px] text-[var(--link-text)] hover:underline inline-flex items-center gap-0.5 mt-0.5 font-medium"
                 >
                   前往控制台
                   <svg className="w-3 h-3" viewBox="0 0 12 12" fill="none">
@@ -1808,12 +1808,12 @@ function HotkeyRow({
         <div
           className={[
             "text-[11px] mt-0.5 leading-relaxed",
-            status.error ? "text-red-500" : "text-[var(--text-tertiary)]",
+            status.error ? "text-[var(--status-danger-text)]" : "text-[var(--text-tertiary)]",
           ].join(" ")}
         >
           {recording ? "请按下组合键…（Esc 取消，Backspace 清除）" : stateText}
         </div>
-        {hint && <div className="text-[11px] mt-0.5 text-orange-500">{hint}</div>}
+        {hint && <div className="text-[11px] mt-0.5 text-[var(--status-warning-text)]">{hint}</div>}
       </div>
       <div className="flex items-center gap-2 shrink-0">
         <kbd className="px-2 py-1 rounded-md bg-[var(--surface-secondary)] border border-[var(--border-primary)] text-[11px] font-mono text-[var(--text-secondary)]">

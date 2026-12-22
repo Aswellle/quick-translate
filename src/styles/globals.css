@@ -77,6 +77,34 @@
   --accent-fill-hover:    #0066CC;
   --danger-fill:          #DC2626;
   --danger-fill-hover:    #B91C1C;
+  /* 成功实心填充：向导完成勾选等白图标/白字压在其上。
+     #34C759 只有 2.22:1，压到 #15803D 后为 5.02:1。 */
+  --success-fill:         #15803D;
+
+  /* ── 语义状态文字色 ──
+     直接渲染在页面/卡片表面上的状态文本与链接。原始 Tailwind 500/600 档
+     在浅色表面上不足 4.5:1（green-500 白底 2.28、red-500 白底 3.76、
+     amber-600 白底 3.19、#007AFF 白底 4.02 / 卡片 3.47）。统一按实测
+     ≥4.5:1 取值（含着色底）：
+       success #166534：白 7.13 / --surface-secondary 6.55 / 卡片 6.89
+       danger  #B91C1C：白 6.47 / --surface-secondary 5.94 / 卡片 6.26
+       warning #92400E：白 7.09 / amber-50 6.84 / yellow-100 6.37
+       link    #0058B3：白 6.89 / --surface-secondary 6.33 / --surface-tertiary 6.00，
+               blue/10 着色底 6.06 */
+  --status-success-text:  #166534;
+  --status-danger-text:   #B91C1C;
+  --status-warning-text:  #92400E;
+  --link-text:            #0058B3;
+
+  /* 收藏（星标）语义色：星形图标与「已收藏」按钮文字/背景。 */
+  --star-text:            #92400E;
+  --star-active-bg:       #FEF3C7;
+  --star-active-border:   #D97706;
+
+  /* 警示徽标（浮窗「已截断」等）：自带不透明底色，在任意玻璃背景上都可读。
+     浅色 #92400E on #FEF3C7 = 6.37:1；深色 #FDE68A on #422006 = 11.70:1。 */
+  --warning-badge-bg:     #FEF3C7;
+  --warning-badge-text:   #92400E;
 
   /* ── Popup / Card ── */
   /* 玻璃层与阅读层是两套独立的配方，不要合并：
@@ -161,6 +189,24 @@
   /* 深色表面更暗：#007AFF 在 --surface-tertiary 上只有 2.83:1，提亮一档。
      实测 #4DA3FF：#1C1C1E 6.48、#2C2C2E 5.31、#3A3A3C 4.32。 */
   --focus-ring-color:     #4DA3FF;
+
+  /* 深色表面上的同名状态文字色，对 --surface-primary / secondary / tertiary
+     与卡片表面实测 ≥4.5:1：
+       success #4ADE80：6.51–9.76
+       danger  #FCA5A5：5.98–8.96（#F87171 在 tertiary 上只有 4.10）
+       warning #FBBF24：6.80–10.19
+       link    #5CB0FF：4.92–7.38 */
+  --status-success-text:  #4ADE80;
+  --status-danger-text:   #FCA5A5;
+  --status-warning-text:  #FBBF24;
+  --link-text:            #5CB0FF;
+
+  --star-text:            #FACC15;
+  --star-active-bg:       rgba(250, 204, 21, 0.12);
+  --star-active-border:   rgba(250, 204, 21, 0.45);
+
+  --warning-badge-bg:     #422006;
+  --warning-badge-text:   #FDE68A;
 
   --popup-glass-tint:    rgba(28, 28, 30, 0.16);
   --popup-glass-edge:    rgba(255, 255, 255, 0.14);

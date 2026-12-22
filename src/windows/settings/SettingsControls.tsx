@@ -105,8 +105,8 @@ export function ToggleRow({
             className={[
               "text-[11.5px] font-medium animate-fade-in",
               status.ok
-                ? "text-green-600 dark:text-green-500"
-                : "text-red-500",
+                ? "text-[var(--status-success-text)]"
+                : "text-[var(--status-danger-text)]",
             ].join(" ")}
           >
             {status.text}

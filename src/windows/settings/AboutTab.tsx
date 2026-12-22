@@ -205,19 +205,19 @@ function StatusLine({ phase }: { phase: UpdatePhase }) {
     case "checking":
       return <p className={`${base} text-[var(--text-secondary)]`}>正在检查更新…</p>;
     case "latest":
-      return <p className={`${base} text-green-600 dark:text-green-500`}>当前已为最新版，无需升级</p>;
+      return <p className={`${base} text-[var(--status-success-text)]`}>当前已为最新版，无需升级</p>;
     case "available":
-      return <p className={`${base} text-[var(--system-blue)] font-medium`}>检查到新版本 {phase.version}</p>;
+      return <p className={`${base} text-[var(--link-text)] font-medium`}>检查到新版本 {phase.version}</p>;
     case "downloading":
       return <p className={`${base} text-[var(--text-secondary)]`}>正在下载 {phase.version}…</p>;
     case "ready":
       return (
-        <p className={`${base} text-green-600 dark:text-green-500`}>
+        <p className={`${base} text-[var(--status-success-text)]`}>
           {phase.version} 已就绪，点击「立即安装」完成升级
         </p>
       );
     case "error":
-      return <p className={`${base} text-red-500`}>{phase.message}</p>;
+      return <p className={`${base} text-[var(--status-danger-text)]`}>{phase.message}</p>;
   }
 }
 

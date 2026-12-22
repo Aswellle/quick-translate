@@ -25,13 +25,16 @@ export const SUPPORTED_LANGUAGES = [
   { code: "ar",    name: "العربية",   flag: "🇸🇦" },
 ] as const;
 
-/** 翻译源完整元数据（用于设置面板与引导向导） */
+/** 翻译源完整元数据（用于设置面板与引导向导）。
+ *  badgeFill 是徽标实心底色，白字压在其上必须 ≥4.5:1（旧 Tailwind 500 档
+ *  只有 2.2–4.1:1，已统一加深）：blue #0058B3 6.89、purple #7E22CE 6.98、
+ *  red #DC2626 4.83、green #15803D 5.02、gray #636366 5.99。 */
 export const PROVIDERS = [
   {
     id: "tencent",
     name: "腾讯翻译",
     badge: "推荐",
-    badgeColor: "bg-blue-500",
+    badgeFill: "#0058B3",
     dotColor: "#007AFF",
     freeQuota: "500 万字符/月",
     validationNote: "验证会发送一次极短的测试翻译（计入当月额度）",
@@ -54,7 +57,7 @@ export const PROVIDERS = [
     id: "deepl",
     name: "DeepL",
     badge: "高质量",
-    badgeColor: "bg-purple-500",
+    badgeFill: "#7E22CE",
     dotColor: "#AF52DE",
     freeQuota: "50 万字符/月",
     validationNote: "验证查询 DeepL 用量接口，不消耗字符额度",
@@ -76,7 +79,7 @@ export const PROVIDERS = [
     id: "baidu",
     name: "百度翻译",
     badge: "中文优化",
-    badgeColor: "bg-red-500",
+    badgeFill: "#DC2626",
     dotColor: "#FF3B30",
     freeQuota: "100 万字符/月",
     validationNote: "验证会发送一次极短的测试翻译（计入当月额度）",
@@ -99,7 +102,7 @@ export const PROVIDERS = [
     id: "youdao",
     name: "有道翻译",
     badge: "备用",
-    badgeColor: "bg-green-500",
+    badgeFill: "#15803D",
     dotColor: "#34C759",
     freeQuota: "按量计费",
     validationNote: "验证会发送一次极短的测试翻译（消耗赠送额度）",
@@ -122,7 +125,7 @@ export const PROVIDERS = [
     id: "google",
     name: "Google Translate",
     badge: "免费无限",
-    badgeColor: "bg-gray-500",
+    badgeFill: "#636366",
     dotColor: "#8E8E93",
     freeQuota: "无限制（非官方）",
     validationNote: "无需配置凭证，无需验证",

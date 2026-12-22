@@ -47,8 +47,8 @@ export function providerStateLabel(
 }
 
 export const STATE_TONE_CLASS: Record<ProviderStateTone, string> = {
-  ok: "text-green-500",
-  warn: "text-amber-500",
-  err: "text-red-500",
+  ok: "text-[var(--status-success-text)]",
+  warn: "text-[var(--status-warning-text)]",
+  err: "text-[var(--status-danger-text)]",
   muted: "text-[var(--text-secondary)]",
 };
