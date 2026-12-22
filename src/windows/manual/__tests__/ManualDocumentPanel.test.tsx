@@ -251,6 +251,12 @@ describe("ManualTranslateWindow 文稿面板", () => {
     expect(container.textContent).toContain("33%");
     expect(container.textContent).toContain("共 4 段");
     expect(container.textContent).not.toContain("段待翻译");
+    // 阅读方式工具条与文件卡片同处 sticky 固定区，正文列表在其外随页面滚动
+    const viewTabs = container.querySelector('[aria-label="阅读方式"]')!;
+    expect(viewTabs.closest(".sticky")).not.toBeNull();
+    expect(
+      container.querySelector('[id="workspace-view-panel"]')!.closest(".sticky")
+    ).toBeNull();
 
     const segCopy = container.querySelector('button[aria-label="复制第 1 段译文"]');
     expect(segCopy, "第 1 段复制按钮必须存在").toBeTruthy();

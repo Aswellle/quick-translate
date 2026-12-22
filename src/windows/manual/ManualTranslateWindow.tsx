@@ -1164,9 +1164,17 @@ function DocumentPanel({
       className="px-4 pt-3 pb-4"
       aria-label="文稿翻译"
     >
-      {/* 固定区：文件卡片 + 任务操作。sticky 贴在滚动容器顶部 —— 阅读长译文时
-          进度、暂停/取消/导出与状态徽标始终可见，不用滚回顶部。 */}
-      <div className="sticky top-0 z-10 -mx-4 px-4 pt-3 pb-2 bg-[var(--surface-primary)]">
+      {/* 固定区：文件卡片 + 任务操作 + 阅读方式工具条。sticky 贴在滚动容器
+          顶部 —— 阅读长译文时进度、暂停/取消/导出、状态徽标与视图切换/复制
+          全部始终可见，不用滚回顶部。 */}
+      <div
+        className={[
+          "sticky top-0 z-10 -mx-4 px-4 pt-3 pb-2 bg-[var(--surface-primary)]",
+          segments.length > 0
+            ? "border-b border-[var(--border-secondary)] shadow-sm"
+            : "",
+        ].join(" ")}
+      >
         <div className="rounded-xl border border-[var(--border-secondary)] bg-[var(--surface-secondary)] p-3">
           <div className="flex items-center gap-2">
             <svg
@@ -1304,12 +1312,10 @@ function DocumentPanel({
           )}
         </div>
         {error && <ErrorBanner message={error} className="mt-2" />}
-      </div>
 
-      {/* 阅读区：译文 / 原文 / 对照（随 main 滚动，上方文件卡片 sticky 固定） */}
-      {segments.length > 0 && (
-        <div className="mt-2 border-t border-[var(--border-secondary)]">
-          <div className="pt-2.5 pb-2 flex items-center gap-2">
+        {/* 阅读方式工具条并入固定区：滚动长译文时切换视图与复制全部始终可达 */}
+        {segments.length > 0 && (
+          <div className="mt-2 pt-2 border-t border-[var(--border-tertiary)] flex items-center gap-2">
             <div
               role="tablist"
               aria-label="阅读方式"
@@ -1363,13 +1369,17 @@ function DocumentPanel({
               )}
             </div>
           </div>
+        )}
+      </div>
 
-          <div
-            id="workspace-view-panel"
-            role="tabpanel"
-            aria-labelledby={`workspace-view-tab-${viewMode}`}
-            className="space-y-2"
-          >
+      {/* 阅读区：译文 / 原文 / 对照（随 main 滚动，上方固定区始终可见） */}
+      {segments.length > 0 && (
+        <div
+          id="workspace-view-panel"
+          role="tabpanel"
+          aria-labelledby={`workspace-view-tab-${viewMode}`}
+          className="space-y-2 pt-2"
+        >
             {segments.map((seg) => {
               const copyText =
                 viewMode === "source" ? seg.source_text : seg.translated_text;
@@ -1428,7 +1438,6 @@ function DocumentPanel({
                 </article>
               );
             })}
-          </div>
         </div>
       )}
     </section>
