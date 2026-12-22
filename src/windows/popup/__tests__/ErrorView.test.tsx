@@ -42,6 +42,9 @@ describe("ErrorView 恢复操作分流", () => {
       expect(btn, `${code} 必须出现前往设置按钮`).not.toBeNull();
       // 可访问名不依赖 hover：按钮文本本身就是 accessible name
       expect(btn!.textContent).toContain("前往设置");
+      // 凭证未修复时重试仍会失败，不能同时承诺「重新复制即可重试」
+      expect(container.textContent).not.toContain("重新复制文字即可重试");
+      expect(container.textContent).toContain("在设置中修复后再复制文字");
     }
   });
 
