@@ -59,7 +59,7 @@ export function CopyButton({
         "hover:bg-[var(--hover-bg)] active:bg-[var(--active-bg)]",
         "active:scale-95",
         copied
-          ? "text-green-600 dark:text-green-400"
+          ? "text-green-800 dark:text-green-400"
           : "text-[var(--text-secondary)] hover:text-[var(--copy-hover-text)]",
         className,
       ].join(" ")}

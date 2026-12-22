@@ -82,15 +82,17 @@ const STATE_LABELS: Record<DocumentJobSnapshot["state"], string> = {
   failed: "失败",
 };
 
-/** 状态徽标配色（浅色 / 深色成对）。 */
+/** 状态徽标配色（浅色 / 深色成对）。
+ *  浅色用 700/800 档：10% 同色底纹上 600 档只有 3.9–4.3:1，达不到 4.5:1；
+ *  深色沿用 400 档，在深色表面上均有 5:1 以上。 */
 const STATE_TONES: Record<DocumentJobSnapshot["state"], string> = {
   pending: "bg-[var(--surface-tertiary)] text-[var(--text-secondary)]",
-  running: "bg-blue-500/10 text-blue-600 dark:text-blue-400",
-  paused: "bg-amber-500/10 text-amber-700 dark:text-amber-400",
-  completed: "bg-green-500/10 text-green-700 dark:text-green-400",
-  partial: "bg-orange-500/10 text-orange-700 dark:text-orange-400",
+  running: "bg-blue-500/10 text-blue-700 dark:text-blue-400",
+  paused: "bg-amber-500/10 text-amber-800 dark:text-amber-400",
+  completed: "bg-green-500/10 text-green-800 dark:text-green-400",
+  partial: "bg-orange-500/10 text-orange-800 dark:text-orange-400",
   cancelled: "bg-[var(--surface-tertiary)] text-[var(--text-secondary)]",
-  failed: "bg-red-500/10 text-red-600 dark:text-red-400",
+  failed: "bg-red-500/10 text-red-700 dark:text-red-400",
 };
 
 /** 工作区内的按钮样式（与设置窗口同一套圆角 / 过渡，只缩小尺寸）。 */
@@ -104,7 +106,7 @@ const BTN_PRIMARY =
   "transition-colors active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed";
 const BTN_DANGER =
   "inline-flex items-center justify-center h-7 px-2.5 rounded-md text-[11.5px] font-medium " +
-  "text-red-600 dark:text-red-400 hover:bg-[var(--hover-bg)] transition-colors active:scale-95";
+  "text-red-700 dark:text-red-400 hover:bg-[var(--hover-bg)] transition-colors active:scale-95";
 
 const KBD_CHIP =
   "px-1.5 py-0.5 rounded-md border border-[var(--border-secondary)] " +
@@ -1193,7 +1195,7 @@ function DocumentPanel({
             </p>
           )}
           {job.state === "failed" && job.failed === 0 && (
-            <p className="mt-2 text-[11px] text-red-600 dark:text-red-400">
+            <p className="mt-2 text-[11px] text-red-700 dark:text-red-400">
               任务未能完成，可清除后重新导入。
             </p>
           )}
@@ -1280,7 +1282,7 @@ function DocumentPanel({
                   <div className="flex items-start gap-1.5">
                     <div className="min-w-0 flex-1">
                       {seg.status === "failed" && (
-                        <p className="mb-1 text-[10.5px] font-medium text-red-600 dark:text-red-400">
+                        <p className="mb-1 text-[10.5px] font-medium text-red-700 dark:text-red-400">
                           此段翻译失败{seg.error_code ? `（${seg.error_code}）` : ""}
                         </p>
                       )}
