@@ -11,23 +11,28 @@ import { toast } from "@/components/ToastManager";
 import type { TranslationRecord } from "@/lib/commands";
 
 const TRUNCATE_LEN = 110;
+/** 命中点前保留的上下文字符数：命中词必须落在单行/两行可见区的开头，
+ *  不能被末尾的 truncate / line-clamp 裁掉。 */
+const CONTEXT_BEFORE = 12;
+const CONTEXT_AFTER = 24;
 
 /**
- * 命中感知截断：搜索时把命中词移到可见区，而不是死板地取前 110 字。
+ * 命中感知截断：搜索时把命中词移到可见区开头，而不是死板地取前 110 字。
  *
  * 修复前的问题：搜索「季度报告」时，如果命中出现在第 300 字，列表里
  * 那一行只显示前 80 字 —— 用户看到一条结果却看不到它为什么匹配，
- * 只能逐条展开确认。命中感知截断让高亮词一定落在可见窗口内。
+ * 只能逐条展开确认。命中点前只留一小段（而不是 1/3 窗口）：折叠视图的
+ * 原文行是单行 truncate、译文行是两行 line-clamp，窗口太大时命中词仍会
+ * 被末尾裁掉。
  */
-function truncateAround(text: string, query: string, len = TRUNCATE_LEN) {
+export function truncateAround(text: string, query: string, len = TRUNCATE_LEN) {
   if (text.length <= len) return text;
   const q = query.trim().toLowerCase();
   if (!q) return text.slice(0, len) + "…";
   const idx = text.toLowerCase().indexOf(q);
   if (idx < 0) return text.slice(0, len) + "…";
-  // 命中点前留 1/3 上下文，保证命中词落在中前部且不被截断
-  const start = Math.max(0, idx - Math.floor(len / 3));
-  const end = Math.min(text.length, start + len);
+  const start = Math.max(0, idx - CONTEXT_BEFORE);
+  const end = Math.min(text.length, Math.max(start + len, idx + q.length + CONTEXT_AFTER));
   const prefix = start > 0 ? "…" : "";
   const suffix = end < text.length ? "…" : "";
   return prefix + text.slice(start, end) + suffix;
