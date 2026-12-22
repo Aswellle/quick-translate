@@ -237,6 +237,14 @@ html, body, #root {
   overflow-anchor: none;
 }
 
+/* 拖放落点遮罩：--surface-primary 的 85% 不透明度。
+   Tailwind 3.4 的 `bg-[var(--surface-primary)]/85` 不会生成规则（任意值 +
+   透明度修饰符对 var() 无效），所以直接写 color-mix，并先声明纯色兜底。 */
+.drag-overlay {
+  background-color: var(--surface-primary);
+  background-color: color-mix(in srgb, var(--surface-primary) 85%, transparent);
+}
+
 /* ============================================================
    Popup Container — Liquid Glass
    ============================================================ */

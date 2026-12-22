@@ -883,11 +883,11 @@ export function ManualTranslateWindow() {
       {dragActive && (
         <div
           role="status"
-          className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center bg-[var(--surface-primary)]/85 p-4"
+          className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center drag-overlay p-4"
         >
-          <div className="w-full h-full rounded-xl border-2 border-dashed border-[var(--system-blue)] flex flex-col items-center justify-center gap-2 text-[var(--system-blue)]">
+          <div className="w-full h-full rounded-xl border-2 border-dashed border-[var(--system-blue)] flex flex-col items-center justify-center gap-2 text-[var(--text-primary)]">
             <svg
-              className="w-6 h-6"
+              className="w-6 h-6 text-[var(--system-blue)]"
               viewBox="0 0 24 24"
               fill="none"
               aria-hidden="true"
