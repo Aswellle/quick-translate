@@ -466,7 +466,7 @@ export function SettingsWindow({
         <button
           type="button"
           onClick={retryLoad}
-          className="px-4 py-1.5 rounded-lg text-[12.5px] font-medium bg-[var(--system-blue)] text-white hover:brightness-110 transition-all active:scale-95"
+          className="px-4 py-1.5 rounded-lg text-[12.5px] font-medium bg-[var(--accent-fill)] text-white hover:bg-[var(--accent-fill-hover)] transition-all active:scale-95"
         >
           重试
         </button>
@@ -1262,7 +1262,7 @@ function UnconfiguredBanner({
       </div>
       <button
         onClick={onNavigate}
-        className="shrink-0 text-[12px] font-medium px-3 py-1.5 rounded-lg bg-[var(--system-blue)] text-white hover:bg-[#0071E3] active:scale-95 transition-all"
+        className="shrink-0 text-[12px] font-medium px-3 py-1.5 rounded-lg bg-[var(--accent-fill)] text-white hover:bg-[var(--accent-fill-hover)] active:scale-95 transition-all"
       >
         前往配置
       </button>

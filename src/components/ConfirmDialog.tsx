@@ -87,13 +87,13 @@ export function ConfirmDialog({
           <button
             ref={cancelRef}
             onClick={onCancel}
-            className="px-4 py-1.5 rounded-lg text-[12.5px] font-medium border border-[var(--border-primary)] text-[var(--text-secondary)] hover:bg-[var(--hover-bg)] transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--system-blue)]"
+            className="px-4 py-1.5 rounded-lg text-[12.5px] font-medium border border-[var(--border-primary)] text-[var(--text-secondary)] hover:bg-[var(--hover-bg)] transition-colors"
           >
             取消
           </button>
           <button
             onClick={onConfirm}
-            className="px-4 py-1.5 rounded-lg text-[12.5px] font-medium bg-[var(--system-red)] hover:bg-[#E62E24] text-white transition-all active:scale-95 shadow-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--system-red)]"
+            className="px-4 py-1.5 rounded-lg text-[12.5px] font-medium bg-[var(--danger-fill)] hover:bg-[var(--danger-fill-hover)] text-white transition-all active:scale-95 shadow-sm"
           >
             {confirmLabel}
           </button>

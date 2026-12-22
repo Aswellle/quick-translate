@@ -119,7 +119,7 @@ export function ToastItem({
         <button
           type="button"
           onClick={handleAction}
-          className="ml-1 shrink-0 px-2 py-0.5 rounded-md text-[11.5px] font-medium bg-[var(--system-blue)] hover:brightness-110 text-white transition-all active:scale-95"
+          className="ml-1 shrink-0 px-2 py-0.5 rounded-md text-[11.5px] font-medium bg-[var(--accent-fill)] hover:bg-[var(--accent-fill-hover)] text-white transition-all active:scale-95"
         >
           {action.label}
         </button>

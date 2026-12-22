@@ -66,6 +66,15 @@
      用全局 --text-primary —— 深色下两者不是同一个值（#F5F5F7 / #FFFFFF），
      直接用 --popup-text-primary 会顺手改掉 history 的 hover。 */
   --copy-hover-text:      var(--text-primary);
+  /* 实心按钮填充色：白字压在上面要达到 WCAG AA 的 4.5:1。
+     macOS 系统蓝 #007AFF 只有 4.02:1；深一档 #0071E3 = 4.70:1，
+     hover #0066CC = 5.57:1。系统红 #FF3B30 只有 3.55:1；
+     #DC2626 = 4.83:1，hover #B91C1C = 6.47:1。
+     深色主题沿用同一组值：文字与填充的对比只取决于两者本身。 */
+  --accent-fill:          #0071E3;
+  --accent-fill-hover:    #0066CC;
+  --danger-fill:          #DC2626;
+  --danger-fill-hover:    #B91C1C;
 
   /* ── Popup / Card ── */
   /* 玻璃层与阅读层是两套独立的配方，不要合并：
@@ -704,14 +713,14 @@ select.workspace-select:focus {
   border-radius: var(--radius-sm);
   font-size: 0.875rem;
   font-weight: 500;
-  background-color: var(--system-blue);
+  background-color: var(--accent-fill);
   color: #FFFFFF;
   transition: background-color 150ms, transform 100ms var(--ease-spring);
   cursor: pointer;
   border: none;
   letter-spacing: -0.01em;
 }
-.btn-primary:hover  { background-color: #0071E3; }
+.btn-primary:hover  { background-color: var(--accent-fill-hover); }
 .btn-primary:active { transform: scale(0.97); }
 .btn-primary:disabled { opacity: 0.4; cursor: not-allowed; transform: none; }
 

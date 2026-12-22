@@ -100,7 +100,7 @@ const BTN_SECONDARY =
   "hover:bg-[var(--hover-bg)] transition-colors active:scale-95";
 const BTN_PRIMARY =
   "inline-flex items-center justify-center h-7 px-2.5 rounded-md text-[11.5px] font-medium " +
-  "bg-[var(--system-blue)] text-white hover:bg-[#0071E3] " +
+  "bg-[var(--accent-fill)] text-white hover:bg-[var(--accent-fill-hover)] " +
   "transition-colors active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed";
 const BTN_DANGER =
   "inline-flex items-center justify-center h-7 px-2.5 rounded-md text-[11.5px] font-medium " +
@@ -801,7 +801,7 @@ export function ManualTranslateWindow() {
             disabled={!hasText}
             aria-disabled={submitting || undefined}
             className={[
-              "inline-flex items-center justify-center h-9 px-5 rounded-lg text-[13px] font-medium bg-[var(--system-blue)] text-white shadow-sm transition-all hover:bg-[#0071E3] active:scale-95",
+              "inline-flex items-center justify-center h-9 px-5 rounded-lg text-[13px] font-medium bg-[var(--accent-fill)] text-white shadow-sm transition-all hover:bg-[var(--accent-fill-hover)] active:scale-95",
               "disabled:opacity-40 disabled:cursor-not-allowed disabled:active:scale-100",
               submitting ? "opacity-70 cursor-progress active:scale-100" : "",
             ].join(" ")}
@@ -1016,7 +1016,7 @@ function DocumentPanel({
               onClick={onImport}
               disabled={importing}
               aria-busy={importing || undefined}
-              className="mt-4 h-8 px-4 rounded-lg text-[12.5px] font-medium bg-[var(--system-blue)] text-white shadow-sm transition-all hover:bg-[#0071E3] active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed"
+              className="mt-4 h-8 px-4 rounded-lg text-[12.5px] font-medium bg-[var(--accent-fill)] text-white shadow-sm transition-all hover:bg-[var(--accent-fill-hover)] active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed"
             >
               {importing ? "导入中…" : "选择文件…"}
             </button>

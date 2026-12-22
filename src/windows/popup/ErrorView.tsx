@@ -56,7 +56,7 @@ export function ErrorView({ code, message }: ErrorViewProps) {
           <button
             type="button"
             onClick={goSettings}
-            className="px-3 py-1.5 rounded-lg text-[12px] font-medium bg-[var(--system-blue)] hover:brightness-110 text-white transition-all active:scale-95 shadow-sm"
+            className="px-3 py-1.5 rounded-lg text-[12px] font-medium bg-[var(--accent-fill)] hover:bg-[var(--accent-fill-hover)] text-white transition-all active:scale-95 shadow-sm"
           >
             前往设置
           </button>
