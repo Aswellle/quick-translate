@@ -12,7 +12,8 @@ import confetti from "canvas-confetti";
 import {
   setConfigBatch, validateProvider, completeOnboarding, openUrl,
 } from "@/lib/commands";
-import { PROVIDERS, type ProviderId } from "@/lib/constants";
+import { PROVIDERS, SUPPORTED_LANGUAGES, type ProviderId } from "@/lib/constants";
+import { isMacPlatform } from "@/lib/hotkeys";
 import { toast } from "@/components/ToastManager";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 
@@ -423,7 +424,7 @@ function StepWelcome({ onNext }: { onNext: () => void }) {
       {/* Feature pills */}
       <div className="flex items-center gap-2 flex-wrap justify-center">
         {[
-          { icon: "🌍", label: "11 种语言" },
+          { icon: "🌍", label: `${SUPPORTED_LANGUAGES.length} 种语言` },
           { icon: "⚡", label: "秒级响应" },
           { icon: "🔒", label: "密钥本地加密" },
         ].map(({ icon, label }) => (
@@ -800,7 +801,7 @@ function StepDone({
       <div className="w-full max-w-[280px] space-y-2 text-left">
         {[
           { n: 1, text: "在任意应用中选中文字" },
-          { n: 2, text: "按下 Ctrl+C 复制" },
+          { n: 2, text: isMacPlatform() ? "按下 ⌘C 复制" : "按下 Ctrl+C 复制" },
           { n: 3, text: "译文浮窗在光标旁弹出" },
         ].map(({ n, text }) => (
           <div key={n} className="flex items-center gap-3 text-[12.5px] text-[var(--text-secondary)]">
