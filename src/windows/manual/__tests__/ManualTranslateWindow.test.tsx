@@ -48,10 +48,25 @@ vi.mock("@tauri-apps/api/event", () => ({
   },
 }));
 
-import { translateText, createTextDocumentJob } from "@/lib/commands";
+import {
+  translateText,
+  createTextDocumentJob,
+  discardDocumentJob,
+} from "@/lib/commands";
 
 const mockedTranslate = vi.mocked(translateText);
 const mockedCreateJob = vi.mocked(createTextDocumentJob);
+const mockedDiscard = vi.mocked(discardDocumentJob);
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
 
 function setInput(container: HTMLElement, value: string) {
   const textarea = container.querySelector("textarea")!;
@@ -408,5 +423,133 @@ describe("ManualTranslateWindow", () => {
     render();
     setInput(container, "abc");
     expect(container.textContent).toContain("3 / 5000 字符");
+  });
+
+  it("翻译在途时修改文本：旧请求的迟到结果被丢弃，且可立即再次翻译", async () => {
+    const first = deferred<{
+      source_text: string;
+      translated_text: string;
+      detected_source_lang: string;
+      target_lang: string;
+      provider: string;
+      duration_ms: number;
+      truncated: boolean;
+    }>();
+    mockedTranslate
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce({
+        source_text: "new",
+        translated_text: "新结果",
+        detected_source_lang: "en",
+        target_lang: "zh",
+        provider: "deepl",
+        duration_ms: 5,
+        truncated: false,
+      });
+    render();
+    setInput(container, "old");
+    act(() => {
+      submitButton(container).click();
+    });
+    expect(submitButton(container).getAttribute("aria-disabled")).toBe("true");
+
+    // 修改文本作废在途请求：忙碌状态解除
+    setInput(container, "new");
+    expect(submitButton(container).getAttribute("aria-disabled")).toBeNull();
+
+    // 旧请求此刻才返回，不得覆盖当前界面
+    await act(async () => {
+      first.resolve({
+        source_text: "old",
+        translated_text: "旧结果",
+        detected_source_lang: "en",
+        target_lang: "zh",
+        provider: "deepl",
+        duration_ms: 5,
+        truncated: false,
+      });
+    });
+    expect(container.textContent).not.toContain("旧结果");
+
+    await act(async () => {
+      submitButton(container).click();
+    });
+    expect(mockedTranslate).toHaveBeenLastCalledWith("new", "zh", undefined, undefined);
+    expect(container.textContent).toContain("新结果");
+  });
+
+  it("翻译在途时清空：迟到结果不写回", async () => {
+    const pending = deferred<{
+      source_text: string;
+      translated_text: string;
+      detected_source_lang: string;
+      target_lang: string;
+      provider: string;
+      duration_ms: number;
+      truncated: boolean;
+    }>();
+    mockedTranslate.mockReturnValueOnce(pending.promise);
+    render();
+    setInput(container, "hello");
+    act(() => {
+      submitButton(container).click();
+    });
+    const clear = Array.from(container.querySelectorAll("button")).find(
+      (b) => (b.textContent ?? "").trim() === "清空"
+    );
+    expect(clear).toBeTruthy();
+    act(() => {
+      clear!.click();
+    });
+    await act(async () => {
+      pending.resolve({
+        source_text: "hello",
+        translated_text: "迟到译文",
+        detected_source_lang: "en",
+        target_lang: "zh",
+        provider: "deepl",
+        duration_ms: 5,
+        truncated: false,
+      });
+    });
+    expect(container.textContent).not.toContain("迟到译文");
+    expect((container.querySelector("textarea") as HTMLTextAreaElement).value).toBe("");
+  });
+
+  it("长文本建任务在途时修改文本：丢弃已创建的任务，不切到文稿模式", async () => {
+    const pending = deferred<{
+      job_id: string;
+      file_name: string;
+      format: string;
+      page_count: null;
+      total_segments: number;
+      translatable_segments: number;
+      total_chars: number;
+      lossy: boolean;
+    }>();
+    mockedCreateJob.mockReturnValueOnce(pending.promise);
+    mockedDiscard.mockResolvedValue(true);
+    render();
+    setInput(container, "a".repeat(MANUAL_MAX_CHARS + 10));
+    act(() => {
+      submitButton(container).click();
+    });
+    setInput(container, "short");
+
+    await act(async () => {
+      pending.resolve({
+        job_id: "job-stale",
+        file_name: "文本",
+        format: "text",
+        page_count: null,
+        total_segments: 3,
+        translatable_segments: 3,
+        total_chars: MANUAL_MAX_CHARS + 10,
+        lossy: false,
+      });
+    });
+
+    expect(mockedDiscard).toHaveBeenCalledWith("job-stale");
+    expect(container.querySelector("textarea"), "仍停留在文本模式").toBeTruthy();
   });
 });

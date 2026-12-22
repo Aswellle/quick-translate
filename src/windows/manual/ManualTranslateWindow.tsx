@@ -199,6 +199,11 @@ export function ManualTranslateWindow() {
   const [pendingSensitive, setPendingSensitive] = useState(false);
   const pendingSensitiveText = useRef<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  /** 文本翻译 / 长文本建任务的请求代数：文本或语言变更后，迟到的旧响应一律丢弃。 */
+  const textReq = useRef(0);
+  const longTextReq = useRef(0);
+  /** 长文本建任务在途（与 importFile 的 importing 区分，文本编辑只取消前者）。 */
+  const longTextPending = useRef(false);
 
   // ── 文稿模式 ──
   const [doc, setDoc] = useState<ImportedDocumentInfo | null>(null);
@@ -309,9 +314,26 @@ export function ManualTranslateWindow() {
     };
   }, []);
 
+  /** 作废进行中的文本翻译与长文本建任务：迟到的响应不再写入状态。 */
+  const invalidateTextWork = useCallback(() => {
+    textReq.current += 1;
+    setBusy(false);
+    if (longTextPending.current) {
+      longTextPending.current = false;
+      longTextReq.current += 1;
+      setImporting(false);
+    }
+  }, []);
+
+  // 语言切换后旧语言的结果已不适用：作废在途请求，避免张冠李戴。
+  useEffect(() => {
+    invalidateTextWork();
+  }, [sourceLang, targetLang, invalidateTextWork]);
+
   const runText = useCallback(
     async (force = false) => {
       if (text.trim().length === 0 || busy) return;
+      const req = ++textReq.current;
       setBusy(true);
       setError(null);
       try {
@@ -321,10 +343,12 @@ export function ManualTranslateWindow() {
           sourceLang === "auto" ? undefined : sourceLang,
           force || undefined
         );
+        if (req !== textReq.current) return;
         setResult(r);
         setPendingSensitive(false);
         pendingSensitiveText.current = null;
       } catch (err) {
+        if (req !== textReq.current) return;
         const code = errorCode(err);
         if (code === "SENSITIVE_CONTENT_BLOCKED" && !force) {
           pendingSensitiveText.current = text.trim();
@@ -335,7 +359,7 @@ export function ManualTranslateWindow() {
         }
         setResult(null);
       } finally {
-        setBusy(false);
+        if (req === textReq.current) setBusy(false);
       }
     },
     [text, targetLang, sourceLang, busy]
@@ -357,6 +381,8 @@ export function ManualTranslateWindow() {
   /** 长文本走文稿任务（不截断、分段处理）。 */
   const runLongText = useCallback(async () => {
     if (text.trim().length === 0 || importing) return;
+    const req = ++longTextReq.current;
+    longTextPending.current = true;
     setImporting(true);
     setDocError(null);
     try {
@@ -365,6 +391,14 @@ export function ManualTranslateWindow() {
         targetLang,
         sourceLang === "auto" ? undefined : sourceLang
       );
+      if (req !== longTextReq.current) {
+        // 创建期间文本或语言已变更：丢弃刚创建的任务，不切到文稿模式。
+        void Promise.resolve(discardDocumentJob(info.job_id)).catch(
+          () => undefined
+        );
+        return;
+      }
+      longTextPending.current = false;
       setDoc(info);
       lastRevision.current = 0;
       segmentsReq.current += 1;
@@ -384,9 +418,14 @@ export function ManualTranslateWindow() {
       await startJob(info.job_id);
       setMode("document");
     } catch (err) {
+      if (req !== longTextReq.current) return;
+      longTextPending.current = false;
       setDocError(errorText(err));
     } finally {
-      setImporting(false);
+      if (req === longTextReq.current) {
+        longTextPending.current = false;
+        setImporting(false);
+      }
     }
   }, [text, targetLang, sourceLang, importing, startJob]);
 
@@ -539,13 +578,14 @@ export function ManualTranslateWindow() {
 
   /** 清空文本模式：输入、结果与错误一并清掉，焦点回到书写区。 */
   const clearText = useCallback(() => {
+    invalidateTextWork();
     setText("");
     setResult(null);
     setError(null);
     pendingSensitiveText.current = null;
     setPendingSensitive(false);
     textareaRef.current?.focus();
-  }, []);
+  }, [invalidateTextWork]);
 
   /** 交换源 / 目标语言。源为「自动检测」时无法交换（没有可交换的源语言）。 */
   const swapLanguages = useCallback(() => {
@@ -683,7 +723,10 @@ export function ManualTranslateWindow() {
             <textarea
               ref={textareaRef}
               value={text}
-              onChange={(e) => setText(e.target.value)}
+              onChange={(e) => {
+                setText(e.target.value);
+                invalidateTextWork();
+              }}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
                   e.preventDefault();
