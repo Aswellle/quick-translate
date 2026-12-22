@@ -450,7 +450,7 @@ export function GlossaryTab({
               /* 读取失败必须与空态分离：toast 一闪而过，若落回「还没有
                  术语」空态，已有 30 条术语的用户会信以为真并重复录入 */
               <div className="px-3 py-4 flex items-center justify-between gap-3">
-                <p className="text-[12px] text-[var(--popup-text-primary)] leading-relaxed">
+                <p className="text-[12px] text-[var(--text-primary)] leading-relaxed">
                   术语表读取失败：{loadError}
                 </p>
                 <button
