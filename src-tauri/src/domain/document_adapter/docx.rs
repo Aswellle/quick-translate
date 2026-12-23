@@ -654,4 +654,37 @@ mod tests {
         results[0].source_text = "tampered".to_string();
         assert!(doc.rebuild(&results).is_err());
     }
+
+    #[test]
+    fn docx_accepts_strict_ooxml_namespace() {
+        let strict_ns = "http://purl.oclc.org/ooxml/wordprocessingml/main";
+        let document = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="{strict_ns}"><w:body>
+<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Strict text</w:t></w:r></w:p>
+</w:body></w:document>"#
+        );
+        let content_types = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
+        let bytes = build_docx(&[
+            ("[Content_Types].xml", content_types.as_bytes()),
+            ("word/document.xml", document.as_bytes()),
+        ]);
+        let doc = StructuredDocument::analyze(&bytes, "strict.docx").unwrap();
+        assert_eq!(doc.units.len(), 1);
+        assert_eq!(doc.units[0].source_text, "Strict text");
+        let results = vec![UnitResult::done(&doc.units[0], "严格文本")];
+        let artifact = doc.rebuild(&results).unwrap();
+        let mut archive =
+            zip::ZipArchive::new(std::io::Cursor::new(artifact.bytes.as_slice())).unwrap();
+        let mut out_xml = String::new();
+        std::io::Read::read_to_string(
+            &mut archive.by_name("word/document.xml").unwrap(),
+            &mut out_xml,
+        )
+        .unwrap();
+        assert!(out_xml.contains(strict_ns));
+        assert!(out_xml.contains("严格文本"));
+        let reanalyzed = StructuredDocument::analyze(&artifact.bytes, "out.docx").unwrap();
+        assert_eq!(reanalyzed.units[0].source_text, "严格文本");
+    }
 }
