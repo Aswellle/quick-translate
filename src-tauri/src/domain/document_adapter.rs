@@ -433,7 +433,7 @@ impl StructuredDocument {
         }
         if analysis.units.len() > crate::domain::document::MAX_SEGMENTS {
             return Err(AdapterError::ParseFailed(format!(
-                "可翻译文本块过多（{} 个，上限 {}）",
+                "可翻译文本块过多（{} 个，上限 {}），请拆分文档后重试",
                 analysis.units.len(),
                 crate::domain::document::MAX_SEGMENTS
             )));
@@ -773,4 +773,22 @@ pub(crate) fn dedup_warnings(items: Vec<DocumentWarning>) -> Vec<DocumentWarning
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StructuredDocument;
+    use crate::domain::document::MAX_SEGMENTS;
+
+    #[test]
+    fn analyze_rejects_too_many_units_with_split_hint() {
+        let mut text = String::with_capacity((MAX_SEGMENTS + 1) * 3);
+        for _ in 0..=MAX_SEGMENTS {
+            text.push_str("x\n\n");
+        }
+        let err = StructuredDocument::analyze(text.as_bytes(), "many.txt").unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("可翻译文本块过多"));
+        assert!(message.contains("拆分文档后重试"));
+    }
 }
