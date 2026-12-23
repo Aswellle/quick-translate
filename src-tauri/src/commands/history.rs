@@ -193,12 +193,173 @@ pub(crate) async fn write_export_file(
         dedupe_path(target)
     };
 
-    std::fs::write(&target, contents.as_bytes())
-        .map_err(|e| AppError::ConfigError(format!("写入导出文件失败: {}", e)))?;
+    let bytes_len = contents.len();
+    let write_target = target.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        std::fs::write(&write_target, contents.as_bytes())
+    })
+    .await
+    .map_err(|e| AppError::ConfigError(format!("写入导出文件任务失败: {}", e)))?
+    .map_err(|e| AppError::ConfigError(format!("写入导出文件失败: {}", e)))?;
 
     let written = target.to_string_lossy().to_string();
-    tracing::info!(event = "export_written", "[export] 已导出到 {}", written);
+    tracing::info!(
+        event = "export_written",
+        bytes = bytes_len,
+        "[export] 已导出文件"
+    );
     Ok(Some(written))
+}
+
+/// 结构保留文档导出的体积上限（含压缩容器重新打包后的字节）。
+const DOCUMENT_EXPORT_MAX_BYTES: usize = 128 * 1024 * 1024;
+
+/// 写出结构保留文档的二进制产物。
+///
+/// 与历史导出一致：纯文件名校验、目录内落点校验、同名自动加时间戳、
+/// 绝不覆盖已有文件或源文件；写入采用同目录临时文件 + flush + sync +
+/// 原子 rename，失败时清理临时文件。日志不记录绝对路径。
+pub(crate) async fn write_document_export_file(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    file_name: String,
+    bytes: Vec<u8>,
+    source_path: Option<std::path::PathBuf>,
+    dialog_extension: String,
+) -> Result<Option<String>, AppError> {
+    use tauri_plugin_dialog::DialogExt;
+
+    if bytes.len() > DOCUMENT_EXPORT_MAX_BYTES {
+        return Err(AppError::DocumentExportFailed(
+            "导出文件超出大小上限".to_string(),
+        ));
+    }
+    ensure_plain_file_name(&file_name)?;
+
+    let export_dir = state
+        .config
+        .read()
+        .await
+        .get("export_dir")
+        .unwrap_or_default();
+
+    let target = if export_dir.trim().is_empty() {
+        let ext = dialog_extension.clone();
+        let dialog = app
+            .dialog()
+            .file()
+            .add_filter("导出文档", &[ext.as_str()])
+            .set_file_name(&file_name);
+        let picked = tauri::async_runtime::spawn_blocking(move || dialog.blocking_save_file())
+            .await
+            .map_err(|e| AppError::DocumentExportFailed(format!("保存对话框任务失败: {}", e)))?;
+        let picked_path = match picked {
+            Some(path) => path
+                .into_path()
+                .map_err(|e| AppError::DocumentExportFailed(format!("无法解析所选路径: {}", e)))?,
+            None => return Ok(None),
+        };
+        // 扩展名由后端强制：用户手输无扩展名或其它扩展名时改写为产物扩展名，
+        // 绝不出现「内容是 DOCX、文件名却是 .txt」的静默错配。
+        let picked_path = with_expected_extension(picked_path, &dialog_extension);
+        if let Some(src) = &source_path {
+            if same_path(&picked_path, src) {
+                return Err(AppError::DocumentExportFailed(
+                    "不能覆盖源文件，请选择其它保存位置".to_string(),
+                ));
+            }
+        }
+        dedupe_path(picked_path)
+    } else {
+        let target = std::path::Path::new(&export_dir).join(&file_name);
+        if !target.starts_with(&export_dir) {
+            return Err(AppError::DocumentExportFailed(
+                "导出路径越出保存目录".to_string(),
+            ));
+        }
+        let target = dedupe_path(target);
+        if let Some(src) = &source_path {
+            if same_path(&target, src) {
+                return Err(AppError::DocumentExportFailed(
+                    "不能覆盖源文件，请更换导出文件名或导出目录".to_string(),
+                ));
+            }
+        }
+        target
+    };
+
+    let bytes_len = bytes.len();
+    let write_target = target.clone();
+    tauri::async_runtime::spawn_blocking(move || atomic_write_file(&write_target, &bytes))
+        .await
+        .map_err(|e| AppError::DocumentExportFailed(format!("导出写入任务失败: {}", e)))??;
+    tracing::info!(
+        event = "document_export_written",
+        bytes = bytes_len,
+        extension = dialog_extension.as_str(),
+        "[export] 结构保留文档已导出"
+    );
+    Ok(Some(target.to_string_lossy().to_string()))
+}
+
+fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    fn norm(p: &std::path::Path) -> Option<std::path::PathBuf> {
+        if let Ok(c) = std::fs::canonicalize(p) {
+            return Some(c);
+        }
+        let parent = p.parent().and_then(|d| std::fs::canonicalize(d).ok())?;
+        Some(parent.join(p.file_name()?))
+    }
+    let (Some(na), Some(nb)) = (norm(a), norm(b)) else {
+        return false;
+    };
+    if na == nb {
+        return true;
+    }
+    cfg!(windows)
+        && na
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&nb.to_string_lossy())
+}
+
+/// 把保存对话框返回的路径规范成后端产物扩展名；大小写不敏感比较。
+fn with_expected_extension(path: std::path::PathBuf, extension: &str) -> std::path::PathBuf {
+    if path
+        .extension()
+        .map(|e| e.to_string_lossy().eq_ignore_ascii_case(extension))
+        .unwrap_or(false)
+    {
+        return path;
+    }
+    path.with_extension(extension)
+}
+
+fn atomic_write_file(target: &std::path::Path, bytes: &[u8]) -> Result<(), AppError> {
+    use std::io::Write;
+    let parent = target
+        .parent()
+        .ok_or_else(|| AppError::DocumentExportFailed("导出路径没有父目录".to_string()))?;
+    let temp = parent.join(format!(".qt-export-{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| -> Result<(), std::io::Error> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, target)?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&temp);
+        return Err(AppError::DocumentExportFailed(format!(
+            "写入导出文件失败（请检查磁盘空间与目录权限）: {}",
+            e
+        )));
+    }
+    Ok(())
 }
 
 /// 校验 file_name 是纯文件名（不含任何路径分量）。
@@ -390,6 +551,139 @@ mod tests {
     }
 
     // ── dedupe_path：已存在的导出不静默覆盖 ─────────────────────────────
+
+    #[test]
+    fn dialog_extension_is_forced_to_backend_artifact() {
+        assert_eq!(
+            with_expected_extension(std::path::PathBuf::from("report"), "docx"),
+            std::path::PathBuf::from("report.docx")
+        );
+        assert_eq!(
+            with_expected_extension(std::path::PathBuf::from("report.txt"), "pdf"),
+            std::path::PathBuf::from("report.pdf")
+        );
+        assert_eq!(
+            with_expected_extension(std::path::PathBuf::from("report.DOCX"), "docx"),
+            std::path::PathBuf::from("report.DOCX")
+        );
+    }
+
+    #[test]
+    fn atomic_write_replaces_target_and_leaves_no_temp_file() {
+        let dir = std::env::temp_dir().join(format!("qt-atomic-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("report.pdf");
+        atomic_write_file(&target, b"new content").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new content");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".qt-export-"))
+            .collect();
+        assert!(leftovers.is_empty(), "成功导出不应遗留临时文件");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_cleans_temp_when_target_cannot_be_replaced() {
+        let dir = std::env::temp_dir().join(format!("qt-atomic-{}", uuid::Uuid::new_v4()));
+        let target = dir.join("occupied");
+        std::fs::create_dir_all(&target).unwrap();
+        let err = atomic_write_file(&target, b"data").unwrap_err();
+        assert!(matches!(err, AppError::DocumentExportFailed(_)));
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".qt-export-"))
+            .collect();
+        assert!(leftovers.is_empty(), "失败导出必须清理临时文件");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows ACL 只读目录故障注入：用系统 `icacls` 拒绝当前用户的写权限，
+    /// 验证真实 OS 权限错误会映射为 `DocumentExportFailed` 且不遗留临时文件。
+    #[cfg(windows)]
+    #[test]
+    fn atomic_write_reports_permission_denied_when_directory_is_read_only() {
+        struct AclGuard {
+            dir: std::path::PathBuf,
+            sid: String,
+        }
+        impl Drop for AclGuard {
+            fn drop(&mut self) {
+                let icacls = std::path::Path::new(
+                    &std::env::var_os("SystemRoot").expect("SystemRoot 应存在"),
+                )
+                .join("System32")
+                .join("icacls.exe");
+                let rule = format!("*{}", self.sid);
+                let _ = std::process::Command::new(icacls)
+                    .arg(&self.dir)
+                    .args(["/remove:d", rule.as_str()])
+                    .output();
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        let system_root = std::env::var_os("SystemRoot").expect("SystemRoot 应存在");
+        let whoami = std::path::Path::new(&system_root)
+            .join("System32")
+            .join("whoami.exe");
+        let icacls = std::path::Path::new(&system_root)
+            .join("System32")
+            .join("icacls.exe");
+        let who = std::process::Command::new(&whoami)
+            .args(["/user", "/fo", "csv", "/nh"])
+            .output()
+            .expect("应能调用 whoami 获取当前用户 SID");
+        let stdout = String::from_utf8_lossy(&who.stdout);
+        let sid = stdout
+            .lines()
+            .next()
+            .and_then(|line| line.split(',').nth(1))
+            .map(|s| s.trim().trim_matches('"').to_string())
+            .filter(|s| s.starts_with("S-1-"))
+            .expect("whoami 输出应包含当前用户 SID");
+
+        let dir = std::env::temp_dir().join(format!("qt-acl-deny-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = AclGuard {
+            dir: dir.clone(),
+            sid: sid.clone(),
+        };
+        let status = std::process::Command::new(&icacls)
+            .arg(&dir)
+            .args(["/deny", &format!("*{}:(OI)(CI)(WD,AD,WEA,WA)", sid)])
+            .output()
+            .expect("应能调用 icacls 设置拒绝写 ACL");
+        assert!(status.status.success(), "icacls 设置拒绝写 ACL 应成功");
+
+        // 先确认故障注入生效：普通创建也被系统拒绝。
+        let probe = std::fs::write(dir.join("probe.tmp"), b"x");
+        assert!(
+            matches!(probe, Err(ref e) if e.kind() == std::io::ErrorKind::PermissionDenied),
+            "只读目录应拒绝文件创建: {probe:?}"
+        );
+
+        let target = dir.join("report.pdf");
+        let err = atomic_write_file(&target, b"data").unwrap_err();
+        match err {
+            AppError::DocumentExportFailed(message) => {
+                assert!(
+                    message.contains("写入导出文件失败"),
+                    "权限错误应带明确的导出失败说明: {message}"
+                );
+            }
+            other => panic!("期望 DocumentExportFailed，得到 {other:?}"),
+        }
+        assert!(!target.exists(), "失败时不应创建目标文件");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".qt-export-"))
+            .collect();
+        assert!(leftovers.is_empty(), "权限失败时不应遗留临时文件");
+    }
 
     #[test]
     fn missing_target_keeps_its_name() {

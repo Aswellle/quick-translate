@@ -3548,6 +3548,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pulldown-cmark"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b"
+dependencies = [
+ "bitflags 2.11.0",
+ "memchr",
+ "unicase",
+]
+
+[[package]]
 name = "pxfm"
 version = "0.1.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3577,12 +3588,15 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "core-graphics",
+ "encoding_rs",
  "hex",
  "hmac",
+ "lopdf",
  "md-5",
  "objc2",
  "objc2-app-kit",
  "pdf-extract",
+ "pulldown-cmark",
  "quick-xml",
  "rand 0.8.5",
  "reqwest 0.12.28",
@@ -5704,6 +5718,12 @@ dependencies = [
  "tempfile",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "unicase"
+version = "2.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
 
 [[package]]
 name = "unicode-bidi"

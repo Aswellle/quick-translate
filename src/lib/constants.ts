@@ -173,6 +173,7 @@ export const ERROR_MESSAGES: Record<string, string> = {
   // 后端导入失败的具体原因（格式不支持、文件过大、扫描件无文本层等）
   // 会随 message 一并下发，工作区优先展示它；这里是缺失时的兜底文案。
   DOCUMENT_IMPORT_FAILED: "无法导入文档，请确认文件格式与大小后重试",
+  DOCUMENT_EXPORT_FAILED: "无法导出文档，请确认原文件未被占用且字体/格式受支持",
   CONFIG_SIDE_EFFECT_FAILED: "设置已保存，但部分项未能生效，请重试",
   // 计划第 52 节：error code ≠ user message。以下错误码原先缺席，
   // 会把 Rust 的 to_string() 原样漏进浮窗/设置面板。

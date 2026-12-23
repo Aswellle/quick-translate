@@ -14,8 +14,11 @@ use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter, State};
 
-use crate::domain::document::{segment_text, DocumentJob, JobSnapshot, JobState};
-use crate::domain::document_import::{import_document, DocFormat, ImportError, MAX_IMPORT_BYTES};
+use crate::domain::document::{
+    segment_text, DocumentJob, JobSnapshot, JobState, SegmentKind, SegmentSpec,
+};
+use crate::domain::document_adapter::{DocumentWarning, StructurePreservation, StructuredDocument};
+use crate::domain::document_import::MAX_IMPORT_BYTES;
 use crate::error::AppError;
 use crate::state::AppState;
 use crate::system::document::{DocumentJobManager, EngineSegmentTranslator, JobEvent};
@@ -30,8 +33,18 @@ pub struct ImportedDocumentInfo {
     pub total_segments: usize,
     pub translatable_segments: usize,
     pub total_chars: usize,
-    /// 该格式是否为有损导入（DOCX/PDF 不保留原版式）
+    /// 兼容字段：是否只能导出纯文本（RTF 本轮为纯文本回退）
     pub lossy: bool,
+    /// 后端控制的导出扩展名（不含点）。
+    pub export_extension: String,
+    /// 结构保留等级。
+    pub structure_preservation: StructurePreservation,
+    /// 是否支持同格式结构保留导出。
+    pub supports_same_format_export: bool,
+    /// 导入阶段确定的已知限制与版式风险。
+    pub warnings: Vec<DocumentWarning>,
+    /// 适配器补充说明。
+    pub notes: Vec<String>,
 }
 
 /// 文稿事件名。前端据此监听。
@@ -45,10 +58,13 @@ pub const EVENT_DOCUMENT_PROGRESS: &str = "document-progress";
 #[tauri::command]
 pub async fn pick_document_file(app: AppHandle) -> Result<Option<String>, AppError> {
     use tauri_plugin_dialog::DialogExt;
-    let dialog = app
-        .dialog()
-        .file()
-        .add_filter("文档", &["txt", "md", "markdown", "docx", "pdf"]);
+    let dialog = app.dialog().file().add_filter(
+        "文档",
+        &[
+            "txt", "md", "markdown", "docx", "pdf", "html", "htm", "xhtml", "epub", "odt", "rtf",
+            "pptx", "xlsx",
+        ],
+    );
     let picked = tauri::async_runtime::spawn_blocking(move || dialog.blocking_pick_file())
         .await
         .map_err(|e| AppError::ConfigError(format!("文件选择器任务失败: {}", e)))?;
@@ -72,77 +88,113 @@ pub async fn import_document_from_path(
     target_lang: Option<String>,
     source_lang: Option<String>,
 ) -> Result<ImportedDocumentInfo, AppError> {
-    let path = std::path::PathBuf::from(path.trim());
-    if path.as_os_str().is_empty() {
+    let path_buf = std::path::PathBuf::from(path.trim());
+    if path_buf.as_os_str().is_empty() {
         return Err(AppError::DocumentImportFailed("未选择文件".to_string()));
     }
-
-    let meta = std::fs::metadata(&path)
-        .map_err(|e| AppError::DocumentImportFailed(format!("无法读取文件: {}", e)))?;
-    if !meta.is_file() {
-        return Err(AppError::DocumentImportFailed(
-            "所选路径不是常规文件".to_string(),
-        ));
-    }
-    if meta.len() > MAX_IMPORT_BYTES {
-        return Err(AppError::DocumentImportFailed(format!(
-            "文件过大（上限 {} MB）",
-            MAX_IMPORT_BYTES / (1024 * 1024)
-        )));
-    }
-
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .ok_or_else(|| AppError::DocumentImportFailed("无法解析文件名".to_string()))?;
-
-    let bytes = std::fs::read(&path)
-        .map_err(|e| AppError::DocumentImportFailed(format!("读取文件失败: {}", e)))?;
-
-    let imported = import_document(&bytes, &file_name).map_err(import_error_to_app)?;
-
-    let ext = DocFormat::from_extension(
-        path.extension()
-            .map(|e| e.to_string_lossy().to_string())
-            .unwrap_or_default()
-            .as_str(),
-    )
-    .map(|f| f.segment_extension())
-    .unwrap_or("txt");
-
-    let specs = segment_text(&imported.text, ext)
-        .map_err(|e| AppError::DocumentImportFailed(e.to_string()))?;
-
     let target = resolve_target_lang(&state, target_lang).await?;
     let source = resolve_source_lang(source_lang)?;
 
+    // 文件读取、解析、ZIP/XML/PDF 分析全部放到阻塞线程池，避免占用
+    // Tokio 异步 worker；源文件仍只由后端读取。
+    type ParsedImport = (
+        String,
+        Arc<StructuredDocument>,
+        Vec<SegmentSpec>,
+        usize,
+        String,
+    );
+    let parsed = tauri::async_runtime::spawn_blocking(move || -> Result<ParsedImport, AppError> {
+        let path = path_buf;
+        let meta = std::fs::metadata(&path)
+            .map_err(|e| AppError::DocumentImportFailed(format!("无法读取文件: {}", e)))?;
+        if !meta.is_file() {
+            return Err(AppError::DocumentImportFailed(
+                "所选路径不是常规文件".to_string(),
+            ));
+        }
+        if meta.len() > MAX_IMPORT_BYTES {
+            return Err(AppError::DocumentImportFailed(format!(
+                "文件过大（上限 {} MB）",
+                MAX_IMPORT_BYTES / (1024 * 1024)
+            )));
+        }
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .ok_or_else(|| AppError::DocumentImportFailed("无法解析文件名".to_string()))?;
+        let bytes = std::fs::read(&path)
+            .map_err(|e| AppError::DocumentImportFailed(format!("读取文件失败: {}", e)))?;
+        let structured = StructuredDocument::analyze_owned(bytes, &file_name)
+            .map_err(|e| AppError::DocumentImportFailed(e.to_string()))?;
+        let specs: Vec<SegmentSpec> = structured
+            .units
+            .iter()
+            .map(|u| SegmentSpec {
+                kind: SegmentKind::Translate,
+                text: u.source_text.clone(),
+            })
+            .collect();
+        let total_chars: usize = structured
+            .units
+            .iter()
+            .map(|u| u.source_text.chars().count())
+            .sum();
+        let sensitive_text = structured
+            .units
+            .iter()
+            .map(|u| u.source_text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        Ok((
+            file_name,
+            Arc::new(structured),
+            specs,
+            total_chars,
+            sensitive_text,
+        ))
+    })
+    .await
+    .map_err(|e| AppError::DocumentImportFailed(format!("文档解析任务失败: {}", e)))??;
+
+    let (file_name, structured, specs, total_chars, sensitive_text) = parsed;
+
     let job_id = uuid::Uuid::new_v4().to_string();
-    let job = DocumentJob::new(
+    let source_path = Some(std::path::PathBuf::from(path.trim()));
+    let job = DocumentJob::new_structured(
         job_id.clone(),
         file_name.clone(),
         target,
         source,
         specs.clone(),
+        structured.clone(),
+        source_path,
     );
-    let total_chars = imported.text.chars().count();
 
     let manager = state.documents.clone();
     manager
-        .register_with_sensitivity(job, sensitive_rule_for(&state, &imported.text).await)
+        .register_with_sensitivity(job, sensitive_rule_for(&state, &sensitive_text).await)
         .await;
 
+    let caps = &structured.manifest.capabilities;
     let info = ImportedDocumentInfo {
         job_id,
         file_name,
-        format: format_name(imported.format),
-        page_count: imported.page_count,
+        format: structured.manifest.format.clone(),
+        page_count: caps.page_count,
         total_segments: specs.len(),
         translatable_segments: specs
             .iter()
-            .filter(|s| s.kind == crate::domain::document::SegmentKind::Translate)
+            .filter(|s| s.kind == SegmentKind::Translate)
             .count(),
         total_chars,
-        lossy: imported.format.is_lossy(),
+        lossy: !caps.supports_same_format_export
+            || caps.structure_preservation == StructurePreservation::TextOnly,
+        export_extension: structured.manifest.export_extension.clone(),
+        structure_preservation: caps.structure_preservation,
+        supports_same_format_export: caps.supports_same_format_export,
+        warnings: structured.manifest.warnings.clone(),
+        notes: caps.notes.clone(),
     };
     Ok(info)
 }
@@ -192,6 +244,11 @@ pub async fn create_text_document_job(
             .count(),
         total_chars,
         lossy: false,
+        export_extension: "txt".to_string(),
+        structure_preservation: StructurePreservation::TextOnly,
+        supports_same_format_export: false,
+        warnings: Vec::new(),
+        notes: Vec::new(),
     })
 }
 
@@ -432,10 +489,43 @@ pub async fn export_document_to_file(
         ));
     }
 
-    let contents = handle.render_export().await?;
+    // 结构保留任务：按原格式重建二进制文档，扩展名由后端强制控制。
+    if let Some(artifact) = handle.build_structured_export().await? {
+        let source_path = handle.source_path().await;
+        let safe_name = structured_export_file_name(&file_name, &artifact.extension)?;
+        let extension = artifact.extension.clone();
+        return crate::commands::history::write_document_export_file(
+            &app,
+            &state,
+            safe_name,
+            artifact.bytes,
+            source_path,
+            extension,
+        )
+        .await;
+    }
 
-    // 与历史导出共用同一条写文件实现（路径防线只有一份）
+    let contents = handle.render_export().await?;
+    // 纯文本任务（文本模式）沿用文本导出实现
     crate::commands::history::write_export_file(&app, &state, file_name, contents).await
+}
+
+/// 根据后端确定的导出扩展名规范化纯文件名；前端传入的扩展名不可信。
+fn structured_export_file_name(file_name: &str, extension: &str) -> Result<String, AppError> {
+    crate::commands::history::ensure_plain_file_name(file_name)?;
+    if extension.is_empty() || !extension.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(AppError::DocumentExportFailed(
+            "导出扩展名不合法".to_string(),
+        ));
+    }
+    let stem = std::path::Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("译文");
+    let candidate = format!("{}.{}", stem, extension);
+    crate::commands::history::ensure_plain_file_name(&candidate)?;
+    Ok(candidate)
 }
 
 // ── 内部辅助 ────────────────────────────────────────────────────────────
@@ -463,18 +553,9 @@ async fn sensitive_rule_for(state: &AppState, text: &str) -> Option<String> {
     }
 }
 
-fn import_error_to_app(e: ImportError) -> AppError {
+#[cfg(test)]
+fn import_error_to_app(e: crate::domain::document_import::ImportError) -> AppError {
     AppError::DocumentImportFailed(e.to_string())
-}
-
-fn format_name(f: DocFormat) -> String {
-    match f {
-        DocFormat::PlainText => "txt",
-        DocFormat::Markdown => "md",
-        DocFormat::Docx => "docx",
-        DocFormat::Pdf => "pdf",
-    }
-    .to_string()
 }
 
 async fn resolve_target_lang(
@@ -557,17 +638,32 @@ mod tests {
     }
 
     #[test]
+    fn structured_export_name_forces_backend_extension() {
+        assert_eq!(
+            structured_export_file_name("report-译文.txt", "pdf").unwrap(),
+            "report-译文.pdf"
+        );
+        assert_eq!(
+            structured_export_file_name("report", "docx").unwrap(),
+            "report.docx"
+        );
+        assert!(structured_export_file_name("../evil.txt", "md").is_err());
+    }
+
+    #[test]
     fn import_errors_map_to_document_import_failed() {
         let cases = [
-            ImportError::UnsupportedFormat { ext: "exe".into() },
-            ImportError::TooLarge {
+            crate::domain::document_import::ImportError::UnsupportedFormat { ext: "exe".into() },
+            crate::domain::document_import::ImportError::TooLarge {
                 bytes: MAX_IMPORT_BYTES + 1,
             },
-            ImportError::ArchiveLimitExceeded,
-            ImportError::MalformedArchive("bad zip".into()),
-            ImportError::NoTextLayer,
-            ImportError::ParseFailed("PDF 已加密，暂不支持".into()),
-            ImportError::Segment(crate::domain::document::SegmentError::EmptyDocument),
+            crate::domain::document_import::ImportError::ArchiveLimitExceeded,
+            crate::domain::document_import::ImportError::MalformedArchive("bad zip".into()),
+            crate::domain::document_import::ImportError::NoTextLayer,
+            crate::domain::document_import::ImportError::ParseFailed("PDF 已加密，暂不支持".into()),
+            crate::domain::document_import::ImportError::Segment(
+                crate::domain::document::SegmentError::EmptyDocument,
+            ),
         ];
         for err in cases {
             let expected = err.to_string();

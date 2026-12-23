@@ -88,6 +88,11 @@ pub enum AppError {
     #[error("{0}")]
     DocumentImportFailed(String),
 
+    /// 文档结构保留导出失败：锚点校验、重建、字体无法表示译文、
+    /// 目标路径越界或写盘失败等。不会静默降级为其它扩展名。
+    #[error("{0}")]
+    DocumentExportFailed(String),
+
     /// 配置已持久化，但至少一个副作用（快捷键注册、自启动、provider
     /// 重建等）未生效。与 ConfigError 分开：前端不能把「已保存但未生效」
     /// 当成「保存失败」而回滚草稿，否则界面会与数据库里已落盘的配置漂移。
@@ -140,6 +145,7 @@ impl AppError {
             Self::DatabaseMigration { .. } => "DB_MIGRATION_FAILED",
             Self::ConfigError(_) => "CONFIG_ERROR",
             Self::DocumentImportFailed(_) => "DOCUMENT_IMPORT_FAILED",
+            Self::DocumentExportFailed(_) => "DOCUMENT_EXPORT_FAILED",
             Self::ConfigSideEffectFailed(_) => "CONFIG_SIDE_EFFECT_FAILED",
             Self::WindowError(_) => "WINDOW_ERROR",
             Self::CryptoError(_) => "CRYPTO_ERROR",

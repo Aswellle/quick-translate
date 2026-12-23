@@ -139,6 +139,44 @@ impl JobHandle {
         Ok(rt.job.render_export())
     }
 
+    /// 是否为结构保留任务。
+    pub async fn is_structured(&self) -> bool {
+        self.runtime.lock().await.job.structured.is_some()
+    }
+
+    /// 源文件路径（仅用于导出时禁止覆盖源文件；不回传前端）。
+    pub async fn source_path(&self) -> Option<std::path::PathBuf> {
+        self.runtime.lock().await.job.source_path.clone()
+    }
+
+    /// 生成结构保留导出产物；纯文本任务返回 None。
+    pub async fn build_structured_export(
+        &self,
+    ) -> Result<Option<crate::domain::document_adapter::ExportArtifact>, AppError> {
+        // 锁内只取轻量输入（Arc 源文档 + 结果快照），ZIP/XML/PDF 重建与
+        // 校验放到阻塞线程池，避免压缩大文档时占住 Tokio 异步 worker。
+        let input = {
+            let rt = self.runtime.lock().await;
+            rt.job
+                .ensure_exportable()
+                .map_err(|e| AppError::DocumentExportFailed(e.to_string()))?;
+            rt.job
+                .structured
+                .clone()
+                .map(|structured| (structured, rt.job.unit_results()))
+        };
+        let Some((structured, results)) = input else {
+            return Ok(None);
+        };
+        let artifact = tokio::task::spawn_blocking(move || structured.rebuild(&results))
+            .await
+            .map_err(|e| AppError::DocumentExportFailed(format!("文档重建任务失败: {}", e)))?;
+        match artifact {
+            Ok(artifact) => Ok(Some(artifact)),
+            Err(e) => Err(AppError::DocumentExportFailed(e.to_string())),
+        }
+    }
+
     /// 该任务是否需要用户显式放行才能开始翻译。
     ///
     /// 返回 Some(规则代码) 表示建任务时扫到了敏感形态，且当前没有有效的
