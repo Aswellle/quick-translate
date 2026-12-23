@@ -1334,6 +1334,12 @@ struct LineGroup {
     ops: Vec<(usize, String)>,
 }
 
+struct CollisionLine<'a> {
+    along: f64,
+    perp: f64,
+    id: &'a str,
+}
+
 /// 只跟踪文本矩阵状态，记录每个文本显示操作最终的 `Tm * CTM` 矩阵。
 /// 矩阵状态迁移必须与 `extract_page_ops` 保持一致，用于在写回前获取每个
 /// 文本单元的起点与基线位置，检测译文是否侵入同一基线上的相邻文本。
@@ -1933,7 +1939,7 @@ impl DocumentAdapter for PdfAdapter {
             };
             let mut content = page_content(&doc, *page_id)?;
             let positions = collect_text_op_positions(&content);
-            let mut page_lines: Vec<(f64, f64, &str)> = Vec::new();
+            let mut collision_groups: HashMap<(i64, i64), Vec<CollisionLine<'_>>> = HashMap::new();
             if let Some(page_units) = units_by_page.get(&(*page_num as usize)) {
                 for unit in page_units {
                     let TextAnchor::Pdf { ops, .. } = &unit.anchor else {
@@ -1945,30 +1951,70 @@ impl DocumentAdapter for PdfAdapter {
                     let Some(matrix) = positions.get(&first_op.object_index) else {
                         continue;
                     };
-                    if matrix[0].is_finite()
-                        && matrix[0] > 0.01
-                        && matrix[1].abs() <= 0.05
-                        && matrix[4].is_finite()
-                        && matrix[5].is_finite()
-                    {
-                        page_lines.push((matrix[5], matrix[4], unit.id.as_str()));
+                    if !matrix.iter().all(|value| value.is_finite()) {
+                        continue;
                     }
+                    let direction_scale = (matrix[0] * matrix[0] + matrix[1] * matrix[1]).sqrt();
+                    if !direction_scale.is_finite() || direction_scale <= 0.01 {
+                        continue;
+                    }
+                    let dir_x = matrix[0] / direction_scale;
+                    let dir_y = matrix[1] / direction_scale;
+                    if !dir_x.is_finite() || !dir_y.is_finite() {
+                        continue;
+                    }
+                    let origin_x = matrix[4];
+                    let origin_y = matrix[5];
+                    let key = (
+                        (dir_x * 1000.0).round() as i64,
+                        (dir_y * 1000.0).round() as i64,
+                    );
+                    collision_groups
+                        .entry(key)
+                        .or_default()
+                        .push(CollisionLine {
+                            along: dir_x * origin_x + dir_y * origin_y,
+                            perp: dir_x * origin_y - dir_y * origin_x,
+                            id: unit.id.as_str(),
+                        });
                 }
             }
             let mut collision_limits: HashMap<&str, f64> = HashMap::new();
-            for &(y, x, id) in &page_lines {
-                let next_start = page_lines
-                    .iter()
-                    .filter(|&&(other_y, other_x, other_id)| {
-                        other_id != id
-                            && (other_y - y).abs() <= LINE_TOLERANCE
-                            && other_x > x + 0.01
-                    })
-                    .map(|&(_, other_x, _)| other_x - x)
-                    .filter(|distance| distance.is_finite() && *distance > 0.01)
-                    .min_by(|a, b| a.total_cmp(b));
-                if let Some(distance) = next_start {
-                    collision_limits.insert(id, distance);
+            let mut buckets: HashMap<i64, Vec<&CollisionLine<'_>>> = HashMap::new();
+            for group in collision_groups.values() {
+                buckets.clear();
+                for line in group {
+                    let bucket = (line.perp / LINE_TOLERANCE).floor() as i64;
+                    buckets.entry(bucket).or_default().push(line);
+                }
+                for bucket_lines in buckets.values_mut() {
+                    bucket_lines.sort_by(|a, b| a.along.total_cmp(&b.along));
+                }
+                for line in group {
+                    let bucket = (line.perp / LINE_TOLERANCE).floor() as i64;
+                    let mut next_start: Option<f64> = None;
+                    for candidate_bucket in [bucket - 1, bucket, bucket + 1] {
+                        let Some(candidates) = buckets.get(&candidate_bucket) else {
+                            continue;
+                        };
+                        let start = candidates
+                            .partition_point(|candidate| candidate.along <= line.along + 0.01);
+                        for candidate in &candidates[start..] {
+                            let distance = candidate.along - line.along;
+                            if next_start.is_some_and(|best| distance >= best) {
+                                break;
+                            }
+                            if candidate.id != line.id
+                                && (candidate.perp - line.perp).abs() <= LINE_TOLERANCE
+                            {
+                                next_start = Some(distance);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(distance) = next_start {
+                        collision_limits.insert(line.id, distance);
+                    }
                 }
             }
             let (fonts, _) = page_font_codecs(&doc, *page_id);
@@ -2144,21 +2190,20 @@ impl DocumentAdapter for PdfAdapter {
                 let combined = matrix_mul(tm, ctm);
                 let current_size_num = current_size.as_ref().and_then(operand_number);
                 let current_metrics = current_font.as_ref().and_then(|name| metrics.get(name));
+                let direction_scale =
+                    (combined[0] * combined[0] + combined[1] * combined[1]).sqrt();
                 let collision_limit = collision_limits.get(unit.id.as_str()).copied();
-                let collision_size = current_size_num.unwrap_or(12.0) * combined[0];
+                let collision_size = current_size_num.unwrap_or(12.0) * direction_scale;
                 let collision_risk = |width: f64| {
                     collision_limit.is_some_and(|limit| {
-                        combined[0].is_finite()
-                            && combined[0] > 0.01
-                            && combined[1].abs() <= 0.05
+                        direction_scale.is_finite()
+                            && direction_scale > 0.01
                             && collision_size.is_finite()
                             && collision_size > 0.0
                             && width.is_finite()
                             && width > limit + 0.01
                     })
                 };
-                let direction_scale =
-                    (combined[0] * combined[0] + combined[1] * combined[1]).sqrt();
                 let fit_for = |fallback: Option<FallbackKind>,
                                metrics: Option<&FontMetrics>|
                  -> Option<TextFit> {
@@ -2418,7 +2463,7 @@ impl DocumentAdapter for PdfAdapter {
             warnings.push(DocumentWarning::new(
                 "pdf_text_collision_risk",
                 format!(
-                    "有 {} 个文本单元因译文较长，估算宽度超过同一基线上相邻文本的起始位置，可能与相邻栏/单元格文字重叠，请导出后检查版式",
+                    "有 {} 个文本单元因译文较长，沿文本方向估算宽度超过同一基线上相邻文本的起始位置，可能与相邻栏/单元格文字重叠，请导出后检查版式",
                     collision_units
                 ),
             ));
@@ -3362,6 +3407,28 @@ mod tests {
         let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
         let texts: Vec<&str> = out.units.iter().map(|u| u.source_text.as_str()).collect();
         assert_eq!(texts, vec!["Uno", "Dos", "Tres"]);
+    }
+
+    #[test]
+    fn pdf_vertical_text_collision_reports_risk() {
+        let pdf = pdf_with_media_box(
+            "BT /F1 12 Tf 0 1 -1 0 100 100 Tm (Low) Tj 0 1 -1 0 100 150 Tm (High) Tj ET",
+            [0, 0, 300, 200],
+        );
+        let doc = StructuredDocument::analyze(&pdf, "vertical-collide.pdf").unwrap();
+        assert_eq!(doc.units.len(), 2);
+        let results = vec![
+            UnitResult::done(
+                &doc.units[0],
+                "translated vertical text repeated beyond neighbor",
+            ),
+            UnitResult::done(&doc.units[1], "High"),
+        ];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_collision_risk"));
     }
 
     #[test]
