@@ -151,6 +151,12 @@ impl FontCodec {
     }
 }
 
+/// 加密 PDF 的 `/Encrypt` 既可能是间接引用（lopdf `is_encrypted` 可识别），
+/// 也可能直接内联在 trailer 中；两者都必须拒绝，不能误报为无页面。
+fn pdf_is_encrypted(doc: &Document) -> bool {
+    doc.is_encrypted() || doc.trailer.get(b"Encrypt").is_ok()
+}
+
 fn load_pdf(source: &[u8]) -> Result<Document, AdapterError> {
     if !source.starts_with(b"%PDF-") {
         return Err(AdapterError::MalformedArchive(
@@ -216,6 +222,26 @@ fn pdf_has_signature(doc: &Document) -> bool {
         Object::Dictionary(dict) => dict_is_signature(dict),
         _ => false,
     })
+}
+
+fn format_page_list(pages: &[usize]) -> String {
+    const MAX_LISTED: usize = 12;
+    if pages.len() <= MAX_LISTED {
+        return format!(
+            "第 {} 页",
+            pages
+                .iter()
+                .map(|p| p.to_string())
+                .collect::<Vec<_>>()
+                .join("、")
+        );
+    }
+    let head = pages[..MAX_LISTED]
+        .iter()
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>()
+        .join("、");
+    format!("第 {} 页等共 {} 页", head, pages.len())
 }
 
 fn parse_hex_bytes(token: &str) -> Option<Vec<u8>> {
@@ -629,6 +655,210 @@ fn fallback_encoding(text: &str, base_font: Option<&[u8]>) -> (FallbackKind, Vec
     }
 }
 
+/// 字号缩放下限：低于原字号 60% 时不再继续缩小，改为保留最小字号并给出
+/// 溢出风险警告。没有字符 bbox/真实字体度量时，这是可预期、可测试的保守值。
+const MIN_FONT_SCALE: f64 = 0.6;
+/// 宽度估算保留 2% 安全余量，避免不同阅读器字宽取整造成贴边裁切。
+const WIDTH_SAFETY: f64 = 0.98;
+
+/// Helvetica 标准字宽（ASCII 32..=126，单位 1/1000 em）。
+/// 仅用于版式估算，不改变 PDF 字体资源；其它字符使用保守近似。
+const HELVETICA_ASCII_WIDTHS: [u16; 95] = [
+    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, // 32..41
+    389, 584, 278, 333, 278, 278, 556, 556, 556, 556, // 42..51
+    556, 556, 556, 556, 556, 556, 278, 278, 584, 584, // 52..61
+    584, 556, 1015, 667, 667, 722, 722, 667, 611, 778, // 62..71
+    722, 278, 500, 667, 556, 833, 722, 778, 667, 778, // 72..81
+    722, 667, 611, 722, 667, 944, 667, 667, 611, 278, // 82..91
+    278, 278, 469, 556, 333, 556, 556, 500, 556, 556, // 92..101
+    278, 556, 556, 222, 222, 500, 222, 833, 556, 556, // 102..111
+    556, 556, 333, 500, 278, 556, 500, 722, 500, 500, // 112..121
+    500, 334, 260, 334, 584, // 122..126
+];
+
+fn is_wide_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x1100..=0x115F
+            | 0x2E80..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE4F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x20000..=0x3FFFD
+    )
+}
+
+fn char_width_em(ch: char, fallback: Option<FallbackKind>) -> f64 {
+    match fallback {
+        Some(FallbackKind::Helvetica(_)) => {
+            let code = ch as u32;
+            if (32..=126).contains(&code) {
+                f64::from(HELVETICA_ASCII_WIDTHS[(code - 32) as usize]) / 1000.0
+            } else if is_wide_char(ch) {
+                1.0
+            } else {
+                0.556
+            }
+        }
+        Some(FallbackKind::CjkUcs2) | Some(FallbackKind::CjkUtf16) => {
+            if ch.is_ascii() {
+                0.5
+            } else {
+                1.0
+            }
+        }
+        None => {
+            let code = ch as u32;
+            if (32..=126).contains(&code) {
+                f64::from(HELVETICA_ASCII_WIDTHS[(code - 32) as usize]) / 1000.0
+            } else if is_wide_char(ch) {
+                1.0
+            } else {
+                0.556
+            }
+        }
+    }
+}
+
+fn estimate_text_width(text: &str, font_size: f64, fallback: Option<FallbackKind>) -> f64 {
+    text.chars()
+        .map(|ch| char_width_em(ch, fallback))
+        .sum::<f64>()
+        * font_size
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TextFit {
+    scale: f64,
+    overflow: bool,
+}
+
+/// 按页面右边界估算当前行可用宽度，返回字号缩放比例。
+/// 只处理水平正向文本矩阵；旋转/斜排或缺少页面边界时返回 None（保持原样）。
+fn fit_text_scale(
+    text: &str,
+    font_size: f64,
+    matrix: [f64; 6],
+    page_right: Option<f64>,
+    fallback: Option<FallbackKind>,
+) -> Option<TextFit> {
+    if !font_size.is_finite() || font_size <= 0.0 {
+        return None;
+    }
+    let right = page_right?;
+    // matrix[0] 是文本 x 轴在用户空间的缩放/方向；仅处理水平正向文本。
+    if !matrix[0].is_finite() || matrix[0] <= 0.01 || matrix[1].abs() > 0.05 {
+        return None;
+    }
+    let start_x = matrix[4];
+    if !start_x.is_finite() || start_x >= right {
+        return None;
+    }
+    let effective_size = font_size * matrix[0];
+    // 预留页面边缘安全余量；即使原文本身已超出页面，也按页面可用宽度缩小译文。
+    let limit = (right - start_x) * WIDTH_SAFETY;
+    if limit <= 1.0 {
+        return None;
+    }
+    let width = estimate_text_width(text, effective_size, fallback);
+    if width <= limit + 0.01 {
+        return Some(TextFit {
+            scale: 1.0,
+            overflow: false,
+        });
+    }
+    let ratio = limit / width;
+    let overflow = ratio < MIN_FONT_SCALE;
+    Some(TextFit {
+        scale: ratio.clamp(MIN_FONT_SCALE, 1.0),
+        overflow,
+    })
+}
+
+fn object_number(doc: &Document, obj: &Object) -> Option<f64> {
+    match doc.dereference(obj) {
+        Ok((_, value)) => operand_number(value),
+        Err(_) => operand_number(obj),
+    }
+}
+
+fn box_right(doc: &Document, obj: &Object) -> Option<f64> {
+    let resolved = match doc.dereference(obj) {
+        Ok((_, value)) => value,
+        Err(_) => obj,
+    };
+    let array = resolved.as_array().ok()?;
+    if array.len() < 4 {
+        return None;
+    }
+    let x1 = object_number(doc, &array[0])?;
+    let x2 = object_number(doc, &array[2])?;
+    Some(x1.max(x2))
+}
+
+/// 读取页面 CropBox/MediaBox（含 Parent 继承）的右边界。
+fn page_right_bound(doc: &Document, page_id: ObjectId) -> Option<f64> {
+    let mut current = doc.get_dictionary(page_id).ok()?.clone();
+    let mut seen = HashSet::new();
+    for _ in 0..64 {
+        for key in [b"CropBox".as_slice(), b"MediaBox".as_slice()] {
+            if let Ok(obj) = current.get(key) {
+                if let Some(right) = box_right(doc, obj) {
+                    return Some(right);
+                }
+            }
+        }
+        let Some(parent) = current
+            .get(b"Parent")
+            .ok()
+            .and_then(|o| o.as_reference().ok())
+        else {
+            break;
+        };
+        if !seen.insert(parent) {
+            break;
+        }
+        let Ok(parent_dict) = doc.get_dictionary(parent) else {
+            break;
+        };
+        current = parent_dict.clone();
+    }
+    None
+}
+
+/// 读取页面继承的 Rotate 属性（角度，缺失时为 0）。
+fn page_rotation(doc: &Document, page_id: ObjectId) -> i64 {
+    let mut current = match doc.get_dictionary(page_id) {
+        Ok(dict) => dict.clone(),
+        Err(_) => return 0,
+    };
+    let mut seen = HashSet::new();
+    for _ in 0..64 {
+        if let Ok(obj) = current.get(b"Rotate") {
+            if let Some(angle) = object_number(doc, obj) {
+                return angle.round() as i64;
+            }
+        }
+        let Some(parent) = current
+            .get(b"Parent")
+            .ok()
+            .and_then(|o| o.as_reference().ok())
+        else {
+            break;
+        };
+        if !seen.insert(parent) {
+            break;
+        }
+        let Ok(parent_dict) = doc.get_dictionary(parent) else {
+            break;
+        };
+        current = parent_dict.clone();
+    }
+    0
+}
+
 fn set_show_text(
     op: &mut lopdf::content::Operation,
     kind: &ShowKind,
@@ -891,9 +1121,16 @@ fn operand_matrix(op: &lopdf::content::Operation) -> Option<[f64; 6]> {
     Some(out)
 }
 
+struct LineGroup {
+    y: f64,
+    x_end: f64,
+    ops: Vec<(usize, String)>,
+}
+
 /// 遍历一页内容流，按文本显示操作提取单元（需先获得页面字体表）。
 /// 同一基线（同一行）上的连续文本显示操作聚合为一个可翻译单元，避免把
-/// PDF 的单词/字距切分成碎片导致逐片翻译和写回重叠。
+/// PDF 的单词/字距切分成碎片导致逐片翻译和写回重叠；同一基线上水平间隔
+/// 过大（例如双栏同一行）时拆分为独立单元，避免两栏文字被合并后丢失一栏。
 fn extract_page_ops(
     doc: &Document,
     page_id: ObjectId,
@@ -901,10 +1138,11 @@ fn extract_page_ops(
     fonts: &BTreeMap<Vec<u8>, FontCodec>,
     content: &Content<Vec<lopdf::content::Operation>>,
 ) -> (Vec<PageTextLine>, usize) {
-    let mut groups: Vec<(f64, Vec<(usize, String)>)> = Vec::new();
+    let mut groups: Vec<LineGroup> = Vec::new();
     let mut unmapped = 0usize;
     let mut current_font: Option<Vec<u8>> = None;
-    let mut font_stack: Vec<Option<Vec<u8>>> = Vec::new();
+    let mut current_size = 12.0f64;
+    let mut font_stack: Vec<(Option<Vec<u8>>, f64)> = Vec::new();
     let mut ctm = IDENTITY;
     let mut ctm_stack: Vec<[f64; 6]> = Vec::new();
     let mut tm = IDENTITY;
@@ -914,12 +1152,14 @@ fn extract_page_ops(
     for (op_index, op) in content.operations.iter().enumerate() {
         match op.operator.as_str() {
             "q" => {
-                font_stack.push(current_font.clone());
+                font_stack.push((current_font.clone(), current_size));
                 ctm_stack.push(ctm);
                 continue;
             }
             "Q" => {
-                current_font = font_stack.pop().unwrap_or(None);
+                let (font, size) = font_stack.pop().unwrap_or((None, 12.0));
+                current_font = font;
+                current_size = size;
                 ctm = ctm_stack.pop().unwrap_or(IDENTITY);
                 continue;
             }
@@ -937,6 +1177,11 @@ fn extract_page_ops(
             "Tf" => {
                 if let Some(Object::Name(name)) = op.operands.first() {
                     current_font = Some(name.clone());
+                }
+                if let Some(size) = op.operands.get(1).and_then(operand_number) {
+                    if size.is_finite() && size > 0.0 {
+                        current_size = size;
+                    }
                 }
                 continue;
             }
@@ -1002,21 +1247,43 @@ fn extract_page_ops(
         }
         let combined = matrix_mul(tm, ctm);
         let baseline_y = combined[5];
+        let start_x = combined[4];
+        let horizontal =
+            combined[0].is_finite() && combined[0].abs() > 0.01 && combined[1].abs() <= 0.05;
+        let effective_size = if horizontal {
+            current_size * combined[0].abs()
+        } else {
+            0.0
+        };
+        let width = if horizontal {
+            estimate_text_width(&decoded, effective_size, None)
+        } else {
+            0.0
+        };
+        let x_end = start_x + width;
+        let gap_limit = (effective_size * 1.5).max(12.0);
         let is_whitespace_only = spacing.text.is_empty();
-        if let Some((last_y, ops)) = groups.last_mut() {
-            if (baseline_y - *last_y).abs() <= LINE_TOLERANCE {
-                ops.push((op_index, decoded));
+        if let Some(group) = groups.last_mut() {
+            let same_line = (baseline_y - group.y).abs() <= LINE_TOLERANCE;
+            let close_enough = !horizontal || start_x - group.x_end <= gap_limit;
+            if same_line && close_enough {
+                group.x_end = group.x_end.max(x_end);
+                group.ops.push((op_index, decoded));
                 continue;
             }
         }
         if is_whitespace_only {
             continue;
         }
-        groups.push((baseline_y, vec![(op_index, decoded)]));
+        groups.push(LineGroup {
+            y: baseline_y,
+            x_end,
+            ops: vec![(op_index, decoded)],
+        });
     }
 
     let mut lines = Vec::with_capacity(groups.len());
-    for (_y, ops) in groups {
+    for LineGroup { ops, .. } in groups {
         let mut raw = String::new();
         for (_, decoded) in &ops {
             raw.push_str(decoded);
@@ -1059,7 +1326,7 @@ impl DocumentAdapter for PdfAdapter {
 
     fn analyze(&self, source: &[u8], _file_name: &str) -> Result<AdapterAnalysis, AdapterError> {
         let doc = load_pdf(source)?;
-        if doc.is_encrypted() {
+        if pdf_is_encrypted(&doc) {
             return Err(AdapterError::EncryptedDocument);
         }
         let pages = doc.get_pages();
@@ -1070,7 +1337,7 @@ impl DocumentAdapter for PdfAdapter {
         let mut warnings = Vec::new();
         let mut unmapped_total = 0usize;
         let mut unsupported_font_names = 0usize;
-        let mut no_text_pages = 0usize;
+        let mut no_text_pages: Vec<usize> = Vec::new();
         let signed = pdf_has_signature(&doc);
         for (page_num, page_id) in &pages {
             let content = page_content(&doc, *page_id)?;
@@ -1080,7 +1347,7 @@ impl DocumentAdapter for PdfAdapter {
                 extract_page_ops(&doc, *page_id, *page_num as usize, &fonts, &content);
             unmapped_total += unmapped;
             if page_ops.is_empty() && unmapped == 0 {
-                no_text_pages += 1;
+                no_text_pages.push(*page_num as usize);
             }
             for line in page_ops {
                 let id = unit_id("pdf", "", units.len());
@@ -1122,12 +1389,13 @@ impl DocumentAdapter for PdfAdapter {
                 "部分 PDF 字体编码（如带 Differences 的编码）暂不支持安全重写，对应文字已保留原文",
             ));
         }
-        if no_text_pages > 0 {
+        if !no_text_pages.is_empty() {
             warnings.push(DocumentWarning::new(
                 "pdf_pages_without_text",
                 format!(
-                    "有 {} 页未检测到可翻译文本（可能为扫描页、纯图片页或空白页），这些页面保持原样",
-                    no_text_pages
+                    "有 {} 页未检测到可翻译文本（{}，可能为扫描页、纯图片页或空白页），这些页面保持原样",
+                    no_text_pages.len(),
+                    format_page_list(&no_text_pages)
                 ),
             ));
         }
@@ -1139,7 +1407,7 @@ impl DocumentAdapter for PdfAdapter {
         }
         warnings.push(DocumentWarning::new(
             "pdf_layout_partial",
-            "PDF 页面版式保留（文本型文件，译文保持原位置与行结构，不自动换行或缩小字号，过长译文可能超出页面）；原字体无法表示译文时改用 PDF 标准替代字体，不保证像素级一致",
+            "PDF 页面版式保留（文本型文件，译文保持原位置与行结构，水平文本过长时会优先自动缩小字号至原字号的 60% 下限（旋转/竖排文本不缩放），不自动换行；最小字号下仍可能超出页面）；原字体无法表示译文时改用 PDF 标准替代字体，不保证像素级一致",
         ));
         let parts = vec![PackagePartSummary {
             path: String::new(),
@@ -1183,7 +1451,7 @@ impl DocumentAdapter for PdfAdapter {
         }
 
         let mut doc = load_pdf(source)?;
-        if doc.is_encrypted() {
+        if pdf_is_encrypted(&doc) {
             return Err(AdapterError::EncryptedDocument);
         }
         let pages = doc.get_pages();
@@ -1201,6 +1469,9 @@ impl DocumentAdapter for PdfAdapter {
         let mut patched_units = 0usize;
         let mut fallback_units = 0usize;
         let mut attempted_units = 0usize;
+        let mut scaled_units = 0usize;
+        let mut overflow_units = 0usize;
+        let mut min_scale = 1.0f64;
         let mut page_updates: Vec<PageUpdate> = Vec::new();
 
         for (page_num, page_id) in &pages {
@@ -1210,6 +1481,10 @@ impl DocumentAdapter for PdfAdapter {
             let mut content = page_content(&doc, *page_id)?;
             let (fonts, _) = page_font_codecs(&doc, *page_id);
             let base_fonts = page_font_base_fonts(&doc, *page_id);
+            // 旋转页面的视觉右边界不在用户空间 x 轴上，无法用简单右边界
+            // 估算宽度；仅对未旋转页面启用自动缩小，避免错误压缩字号。
+            let page_right = page_right_bound(&doc, *page_id)
+                .filter(|_| page_rotation(&doc, *page_id).rem_euclid(360) == 0);
             let mut used_names: std::collections::BTreeSet<Vec<u8>> =
                 fonts.keys().cloned().collect();
             let mut next_fallback_name = 1usize;
@@ -1219,6 +1494,11 @@ impl DocumentAdapter for PdfAdapter {
             let mut current_font: Option<Vec<u8>> = None;
             let mut current_size: Option<Object> = None;
             let mut font_stack: Vec<(Option<Vec<u8>>, Option<Object>)> = Vec::new();
+            let mut ctm = IDENTITY;
+            let mut ctm_stack: Vec<[f64; 6]> = Vec::new();
+            let mut tm = IDENTITY;
+            let mut tlm = IDENTITY;
+            let mut leading = 0.0f64;
             let mut applied_here = false;
             let mut op_units: HashMap<usize, (usize, &TextUnit, &String)> = HashMap::new();
             for (unit, translated) in items {
@@ -1248,12 +1528,25 @@ impl DocumentAdapter for PdfAdapter {
                 match op.operator.as_str() {
                     "q" => {
                         font_stack.push((current_font.clone(), current_size.clone()));
+                        ctm_stack.push(ctm);
                         continue;
                     }
                     "Q" => {
                         let (font, size) = font_stack.pop().unwrap_or((None, None));
                         current_font = font;
                         current_size = size;
+                        ctm = ctm_stack.pop().unwrap_or(IDENTITY);
+                        continue;
+                    }
+                    "cm" => {
+                        if let Some(m) = operand_matrix(op) {
+                            ctm = matrix_mul(m, ctm);
+                        }
+                        continue;
+                    }
+                    "BT" => {
+                        tm = IDENTITY;
+                        tlm = IDENTITY;
                         continue;
                     }
                     "Tf" => {
@@ -1264,6 +1557,40 @@ impl DocumentAdapter for PdfAdapter {
                             current_size = Some(size.clone());
                         }
                         continue;
+                    }
+                    "Tm" => {
+                        if let Some(m) = operand_matrix(op) {
+                            tm = m;
+                            tlm = m;
+                        }
+                        continue;
+                    }
+                    "Td" | "TD" => {
+                        let tx = op.operands.first().and_then(operand_number);
+                        let ty = op.operands.get(1).and_then(operand_number);
+                        if let (Some(tx), Some(ty)) = (tx, ty) {
+                            tlm = matrix_mul(matrix_translate(tx, ty), tlm);
+                            tm = tlm;
+                            if op.operator == "TD" {
+                                leading = -ty;
+                            }
+                        }
+                        continue;
+                    }
+                    "TL" => {
+                        if let Some(value) = op.operands.first().and_then(operand_number) {
+                            leading = value;
+                        }
+                        continue;
+                    }
+                    "T*" => {
+                        tlm = matrix_mul(matrix_translate(0.0, -leading), tlm);
+                        tm = tlm;
+                        continue;
+                    }
+                    "'" | "\"" => {
+                        tlm = matrix_mul(matrix_translate(0.0, -leading), tlm);
+                        tm = tlm;
                     }
                     _ => {}
                 }
@@ -1322,10 +1649,41 @@ impl DocumentAdapter for PdfAdapter {
                     single_line(translated),
                     unit.trailing_ws
                 );
+                let combined = matrix_mul(tm, ctm);
+                let current_size_num = current_size.as_ref().and_then(operand_number);
+                let fit_for = |fallback: Option<FallbackKind>| -> Option<TextFit> {
+                    let size = current_size_num?;
+                    current_size.as_ref()?;
+                    fit_text_scale(&replacement_text, size, combined, page_right, fallback)
+                };
                 if let Some(encoded) = codec.encode(&replacement_text) {
+                    let mut fit: Option<(f64, TextFit)> = None;
+                    if let (Some(size_val), Some(result)) = (current_size_num, fit_for(None)) {
+                        if result.scale < 0.999 {
+                            fit = Some((size_val, result));
+                        }
+                    }
                     if set_show_text(op, &kind, encoded, false) {
                         applied_here = true;
                         patched_units += 1;
+                        if let (Some(font_name), Some((size_val, result))) =
+                            (current_font.clone(), fit)
+                        {
+                            let new_size = (size_val * result.scale) as f32;
+                            let prefix = Operation::new(
+                                "Tf",
+                                vec![Object::Name(font_name.clone()), Object::Real(new_size)],
+                            );
+                            let suffix = current_size.clone().map(|orig| {
+                                Operation::new("Tf", vec![Object::Name(font_name), orig])
+                            });
+                            insertions.insert(op_index, (Some(prefix), suffix));
+                            scaled_units += 1;
+                            min_scale = min_scale.min(result.scale);
+                            if result.overflow {
+                                overflow_units += 1;
+                            }
+                        }
                     }
                     continue;
                 }
@@ -1338,6 +1696,7 @@ impl DocumentAdapter for PdfAdapter {
                     .and_then(|name| base_fonts.get(name))
                     .map(|v| v.as_slice());
                 let (fallback_kind, encoded) = fallback_encoding(&replacement_text, base);
+                let fit = fit_for(Some(fallback_kind));
                 let fallback_name = if let Some((_, existing)) =
                     fallbacks.iter().find(|(k, _)| *k == fallback_kind)
                 {
@@ -1354,7 +1713,16 @@ impl DocumentAdapter for PdfAdapter {
                     name
                 };
                 if set_show_text(op, &kind, encoded, true) {
-                    let size = current_size.clone().unwrap_or(Object::Integer(12));
+                    let (size, scaled) = match fit {
+                        Some(result) if result.scale < 0.999 => {
+                            let base_size = current_size_num.unwrap_or(12.0);
+                            (
+                                Object::Real((base_size * result.scale) as f32),
+                                Some(result),
+                            )
+                        }
+                        _ => (current_size.clone().unwrap_or(Object::Integer(12)), None),
+                    };
                     let prefix = Operation::new("Tf", vec![Object::Name(fallback_name), size]);
                     let suffix = match (&current_font, &current_size) {
                         (Some(font), Some(size)) => Some(Operation::new(
@@ -1367,6 +1735,13 @@ impl DocumentAdapter for PdfAdapter {
                     applied_here = true;
                     patched_units += 1;
                     fallback_units += 1;
+                    if let Some(result) = scaled {
+                        scaled_units += 1;
+                        min_scale = min_scale.min(result.scale);
+                        if result.overflow {
+                            overflow_units += 1;
+                        }
+                    }
                 }
             }
 
@@ -1448,6 +1823,25 @@ impl DocumentAdapter for PdfAdapter {
                 ),
             ));
         }
+        if scaled_units > 0 {
+            warnings.push(DocumentWarning::new(
+                "pdf_text_scaled",
+                format!(
+                    "有 {} 个文本单元因译文较长已自动缩小字号（最小至原字号的 {}%），未自动换行",
+                    scaled_units,
+                    (min_scale * 100.0).round() as u32
+                ),
+            ));
+        }
+        if overflow_units > 0 {
+            warnings.push(DocumentWarning::new(
+                "pdf_text_overflow_risk",
+                format!(
+                    "有 {} 个文本单元在最小字号下仍可能超出页面可用宽度，已按最小字号输出，请导出后检查版式",
+                    overflow_units
+                ),
+            ));
+        }
         Ok(ExportArtifact {
             extension: manifest.export_extension.clone(),
             mime_type: manifest.mime_type.clone(),
@@ -1484,7 +1878,14 @@ impl DocumentAdapter for PdfAdapter {
             let d2 = new
                 .get_dictionary(*id2)
                 .map_err(|_| AdapterError::ExportFailed("PDF 导出页面对象损坏".to_string()))?;
-            for key in [b"MediaBox".as_slice(), b"CropBox", b"Rotate", b"UserUnit"] {
+            for key in [
+                b"MediaBox".as_slice(),
+                b"CropBox",
+                b"Rotate",
+                b"UserUnit",
+                b"StructParents",
+                b"Tabs",
+            ] {
                 let a = d1.get(key).ok();
                 let b = d2.get(key).ok();
                 if !objects_equivalent(&orig, a, &new, b) {
@@ -1518,6 +1919,24 @@ impl DocumentAdapter for PdfAdapter {
             return Err(AdapterError::ExportFailed(
                 "PDF 书签/大纲发生变化".to_string(),
             ));
+        }
+        let catalog_orig = pdf_catalog(&orig)?;
+        let catalog_new = pdf_catalog(&new)?;
+        for key in [
+            b"AcroForm".as_slice(),
+            b"StructTreeRoot",
+            b"MarkInfo",
+            b"Metadata",
+            b"Lang",
+        ] {
+            let a = catalog_orig.get(key).ok();
+            let b = catalog_new.get(key).ok();
+            if !objects_equivalent(&orig, a, &new, b) {
+                return Err(AdapterError::ExportFailed(format!(
+                    "PDF 文档结构 {} 发生变化",
+                    String::from_utf8_lossy(key)
+                )));
+            }
         }
         Ok(())
     }
@@ -1621,6 +2040,20 @@ fn outline_object(doc: &Document) -> Option<Object> {
     let (_, catalog) = doc.dereference(root).ok()?;
     let outlines = catalog.as_dict().ok()?.get(b"Outlines").ok()?;
     doc.dereference(outlines).ok().map(|(_, v)| v.clone())
+}
+
+fn pdf_catalog(doc: &Document) -> Result<Dictionary, AdapterError> {
+    let root = doc
+        .trailer
+        .get(b"Root")
+        .map_err(|_| AdapterError::ExportFailed("PDF 缺少 Catalog".to_string()))?;
+    let (_, value) = doc
+        .dereference(root)
+        .map_err(|_| AdapterError::ExportFailed("PDF Catalog 损坏".to_string()))?;
+    value
+        .as_dict()
+        .cloned()
+        .map_err(|_| AdapterError::ExportFailed("PDF Catalog 类型错误".to_string()))
 }
 
 #[cfg(test)]
@@ -1764,7 +2197,7 @@ mod tests {
             .manifest
             .warnings
             .iter()
-            .any(|w| w.code == "pdf_pages_without_text"));
+            .any(|w| w.code == "pdf_pages_without_text" && w.message.contains("第 2 页")));
 
         let results = vec![UnitResult::done(&analyzed.units[0], "Hallo")];
         let artifact = analyzed.rebuild(&results).unwrap();
@@ -1890,5 +2323,346 @@ mod tests {
         let artifact = doc.rebuild(&results).unwrap();
         let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
         assert_eq!(out.units[0].source_text, "Hallo");
+    }
+
+    fn pdf_with_media_box(content: &str, media_box: [i64; 4]) -> Vec<u8> {
+        let base = build_pdf(content);
+        let mut doc = lopdf::Document::load_mem(&base).unwrap();
+        let page_id = doc.get_pages()[&1];
+        doc.get_dictionary_mut(page_id).unwrap().set(
+            "MediaBox",
+            lopdf::Object::Array(media_box.into_iter().map(lopdf::Object::Integer).collect()),
+        );
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    }
+
+    fn tf_sizes(pdf: &[u8]) -> Vec<f64> {
+        let doc = lopdf::Document::load_mem(pdf).unwrap();
+        let page_id = doc.get_pages()[&1];
+        let content = doc.get_page_content(page_id).unwrap();
+        let content = lopdf::content::Content::decode(&content).unwrap();
+        content
+            .operations
+            .iter()
+            .filter(|op| op.operator == "Tf")
+            .filter_map(|op| op.operands.get(1).and_then(|o| o.as_float().ok()))
+            .map(f64::from)
+            .collect()
+    }
+
+    #[test]
+    fn pdf_long_translation_scales_font_to_fit_page() {
+        let pdf = pdf_with_media_box("BT /F1 12 Tf 10 100 Td (Hi) Tj ET", [0, 0, 300, 200]);
+        let doc = StructuredDocument::analyze(&pdf, "narrow.pdf").unwrap();
+        let translated = "translated words repeated to fit the page width nicely now";
+        let results = vec![UnitResult::done(&doc.units[0], translated)];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_scaled"));
+        assert!(!artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_overflow_risk"));
+        let sizes = tf_sizes(&artifact.bytes);
+        assert!(
+            sizes.iter().any(|s| *s < 11.9 && *s > 7.2),
+            "应插入缩小后的字号，实际 Tf 字号：{sizes:?}"
+        );
+        assert!(
+            sizes.iter().any(|s| (*s - 12.0).abs() < 0.01),
+            "后续文本应恢复原字号：{sizes:?}"
+        );
+        let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        assert_eq!(out.units[0].source_text, translated);
+    }
+
+    #[test]
+    fn pdf_very_long_translation_reports_overflow_risk() {
+        let pdf = pdf_with_media_box("BT /F1 12 Tf 10 100 Td (Hi) Tj ET", [0, 0, 200, 200]);
+        let doc = StructuredDocument::analyze(&pdf, "narrow.pdf").unwrap();
+        let translated = "overflow ".repeat(40);
+        let translated = translated.trim();
+        let results = vec![UnitResult::done(&doc.units[0], translated)];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_overflow_risk"));
+        assert!(artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_scaled"));
+        let sizes = tf_sizes(&artifact.bytes);
+        assert!(
+            sizes.iter().any(|s| (*s - 7.2).abs() < 0.05),
+            "应停在 60% 字号下限，实际 Tf 字号：{sizes:?}"
+        );
+        let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        assert_eq!(out.units[0].source_text, translated);
+    }
+
+    #[test]
+    fn pdf_fallback_cjk_long_translation_scales_font() {
+        let pdf = pdf_with_media_box("BT /F1 12 Tf 10 100 Td (Hello) Tj ET", [0, 0, 300, 200]);
+        let doc = StructuredDocument::analyze(&pdf, "narrow.pdf").unwrap();
+        let translated = "这是一段较长的中文译文用于验证回退字体在页面宽度不足时会自动缩小字号";
+        let results = vec![UnitResult::done(&doc.units[0], translated)];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_fallback_font_used"));
+        assert!(artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_scaled"));
+        let sizes = tf_sizes(&artifact.bytes);
+        assert!(
+            sizes.iter().any(|s| *s < 11.9 && *s > 7.2),
+            "回退字体也应缩小字号，实际 Tf 字号：{sizes:?}"
+        );
+        let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        assert!(out.units.iter().any(|u| u.source_text.contains(translated)));
+    }
+
+    #[test]
+    fn pdf_crop_box_bounds_font_scaling() {
+        let pdf = pdf_with_media_box("BT /F1 12 Tf 10 100 Td (Hi) Tj ET", [0, 0, 612, 200]);
+        let mut doc = lopdf::Document::load_mem(&pdf).unwrap();
+        let page_id = doc.get_pages()[&1];
+        doc.get_dictionary_mut(page_id).unwrap().set(
+            "CropBox",
+            lopdf::Object::Array(
+                [0, 0, 250, 200]
+                    .into_iter()
+                    .map(lopdf::Object::Integer)
+                    .collect(),
+            ),
+        );
+        let mut cropped = Vec::new();
+        doc.save_to(&mut cropped).unwrap();
+
+        let translated = "Translated words repeated on page width now";
+        let doc = StructuredDocument::analyze(&cropped, "cropped.pdf").unwrap();
+        let results = vec![UnitResult::done(&doc.units[0], translated)];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_scaled"));
+
+        // 相同译文在更宽的 MediaBox 下不需要缩小，证明 CropBox 参与了边界计算。
+        let wide = pdf_with_media_box("BT /F1 12 Tf 10 100 Td (Hi) Tj ET", [0, 0, 612, 200]);
+        let doc = StructuredDocument::analyze(&wide, "wide.pdf").unwrap();
+        let results = vec![UnitResult::done(&doc.units[0], translated)];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(!artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_scaled"));
+    }
+
+    #[test]
+    fn pdf_rotated_page_skips_auto_scaling() {
+        let pdf = pdf_with_media_box("BT /F1 12 Tf 10 100 Td (Hi) Tj ET", [0, 0, 300, 200]);
+        let mut doc = lopdf::Document::load_mem(&pdf).unwrap();
+        let page_id = doc.get_pages()[&1];
+        doc.get_dictionary_mut(page_id)
+            .unwrap()
+            .set("Rotate", lopdf::Object::Integer(90));
+        let mut rotated = Vec::new();
+        doc.save_to(&mut rotated).unwrap();
+
+        let doc = StructuredDocument::analyze(&rotated, "rotated.pdf").unwrap();
+        let translated = "translated words repeated to fit the page width nicely now";
+        let results = vec![UnitResult::done(&doc.units[0], translated)];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(!artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_scaled"));
+        assert!(tf_sizes(&artifact.bytes)
+            .iter()
+            .all(|size| (*size - 12.0).abs() < 0.01));
+        let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        assert_eq!(out.units[0].source_text, translated);
+    }
+
+    #[test]
+    fn pdf_vertical_text_matrix_skips_auto_scaling() {
+        let pdf = pdf_with_media_box(
+            "BT /F1 12 Tf 0 1 -1 0 100 100 Tm (Hi) Tj ET",
+            [0, 0, 300, 200],
+        );
+        let doc = StructuredDocument::analyze(&pdf, "vertical.pdf").unwrap();
+        let translated = "translated words repeated to fit the page width nicely now";
+        let results = vec![UnitResult::done(&doc.units[0], translated)];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(!artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_scaled"));
+    }
+
+    #[test]
+    fn pdf_encrypted_document_is_rejected() {
+        let pdf = String::from_utf8(build_pdf("BT /F1 12 Tf 72 720 Td (Hello) Tj ET")).unwrap();
+        let encrypted = pdf.replace("/Root 1 0 R >>", "/Root 1 0 R /Encrypt 4 0 R >>");
+        let err = StructuredDocument::analyze(encrypted.as_bytes(), "encrypted.pdf").unwrap_err();
+        assert_eq!(err, super::AdapterError::EncryptedDocument);
+
+        // 部分生成器把 /Encrypt 字典直接内联在 trailer 中。
+        let inline = pdf.replace(
+            "/Root 1 0 R >>",
+            "/Root 1 0 R /Encrypt << /Filter /Standard /V 1 /R 2 >> >>",
+        );
+        let err =
+            StructuredDocument::analyze(inline.as_bytes(), "encrypted-inline.pdf").unwrap_err();
+        assert_eq!(err, super::AdapterError::EncryptedDocument);
+    }
+
+    #[test]
+    fn pdf_overflowing_source_line_reports_overflow_risk() {
+        let pdf = pdf_with_media_box(
+            "BT /F1 12 Tf 10 100 Td (This source line is already wider than the narrow page) Tj ET",
+            [0, 0, 100, 200],
+        );
+        let doc = StructuredDocument::analyze(&pdf, "narrow.pdf").unwrap();
+        let translated = "Translated words repeated to fit the page width nicely now and more";
+        let results = vec![UnitResult::done(&doc.units[0], translated)];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_overflow_risk"));
+    }
+
+    #[test]
+    fn pdf_quote_operators_with_leading_are_separate_lines() {
+        let pdf = build_pdf(
+            "BT /F1 12 Tf 14 TL 72 720 Td (First line) Tj (Second line) ' 0 0 (Third line) \" ET",
+        );
+        let doc = StructuredDocument::analyze(&pdf, "quotes.pdf").unwrap();
+        let texts: Vec<&str> = doc.units.iter().map(|u| u.source_text.as_str()).collect();
+        assert_eq!(texts, vec!["First line", "Second line", "Third line"]);
+        let results = vec![
+            UnitResult::done(&doc.units[0], "Uno"),
+            UnitResult::done(&doc.units[1], "Dos"),
+            UnitResult::done(&doc.units[2], "Tres"),
+        ];
+        let artifact = doc.rebuild(&results).unwrap();
+        let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        let texts: Vec<&str> = out.units.iter().map(|u| u.source_text.as_str()).collect();
+        assert_eq!(texts, vec!["Uno", "Dos", "Tres"]);
+    }
+
+    #[test]
+    fn pdf_two_columns_on_same_baseline_stay_separate() {
+        let pdf = build_pdf(
+            "BT /F1 12 Tf 1 0 0 1 72 720 Tm (Left one) Tj 1 0 0 1 350 720 Tm (Right one) Tj \
+             1 0 0 1 72 706 Tm (Left two) Tj 1 0 0 1 350 706 Tm (Right two) Tj ET",
+        );
+        let doc = StructuredDocument::analyze(&pdf, "columns.pdf").unwrap();
+        let texts: Vec<&str> = doc.units.iter().map(|u| u.source_text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["Left one", "Right one", "Left two", "Right two"]
+        );
+        let results: Vec<UnitResult> = doc
+            .units
+            .iter()
+            .map(|u| UnitResult::done(u, format!("T {}", u.source_text)))
+            .collect();
+        let artifact = doc.rebuild(&results).unwrap();
+        let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        let texts: Vec<&str> = out.units.iter().map(|u| u.source_text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["T Left one", "T Right one", "T Left two", "T Right two"]
+        );
+    }
+
+    #[test]
+    fn pdf_preserves_tagged_structure_and_form_fields() {
+        use lopdf::{Dictionary, Object, StringFormat};
+
+        let pdf = build_pdf("BT /F1 12 Tf 72 720 Td (Hello PDF) Tj ET");
+        let mut doc = lopdf::Document::load_mem(&pdf).unwrap();
+        let page_id = doc.get_pages()[&1];
+
+        let mut field = Dictionary::new();
+        field.set("Type", Object::Name(b"Annot".to_vec()));
+        field.set("Subtype", Object::Name(b"Widget".to_vec()));
+        field.set("FT", Object::Name(b"Tx".to_vec()));
+        field.set("T", Object::String(b"Name".to_vec(), StringFormat::Literal));
+        field.set(
+            "Rect",
+            Object::Array(vec![
+                Object::Integer(72),
+                Object::Integer(600),
+                Object::Integer(240),
+                Object::Integer(620),
+            ]),
+        );
+        field.set("P", Object::Reference(page_id));
+        let field_id = doc.add_object(Object::Dictionary(field));
+
+        let mut acro = Dictionary::new();
+        acro.set("Fields", Object::Array(vec![Object::Reference(field_id)]));
+        let mut mark = Dictionary::new();
+        mark.set("Marked", Object::Boolean(true));
+        let mut struct_root = Dictionary::new();
+        struct_root.set("Type", Object::Name(b"StructTreeRoot".to_vec()));
+        struct_root.set("K", Object::Array(Vec::new()));
+        {
+            let catalog = doc.catalog_mut().unwrap();
+            catalog.set("AcroForm", Object::Dictionary(acro));
+            catalog.set(
+                "Lang",
+                Object::String(b"en-US".to_vec(), StringFormat::Literal),
+            );
+            catalog.set("MarkInfo", Object::Dictionary(mark));
+            catalog.set("StructTreeRoot", Object::Dictionary(struct_root));
+        }
+        {
+            let page = doc.get_dictionary_mut(page_id).unwrap();
+            page.set("StructParents", Object::Integer(0));
+            page.set("Tabs", Object::Name(b"S".to_vec()));
+            page.set(
+                "Annots",
+                Object::Array(vec![Object::Reference((7, 0)), Object::Reference(field_id)]),
+            );
+        }
+        let mut tagged = Vec::new();
+        doc.save_to(&mut tagged).unwrap();
+
+        let analyzed = StructuredDocument::analyze(&tagged, "tagged.pdf").unwrap();
+        let results = vec![UnitResult::done(&analyzed.units[0], "Bonjour PDF")];
+        let artifact = analyzed.rebuild(&results).unwrap();
+
+        let out = lopdf::Document::load_mem(&artifact.bytes).unwrap();
+        let catalog = out.catalog().unwrap();
+        assert_eq!(catalog.get(b"Lang").unwrap().as_str().unwrap(), b"en-US");
+        assert!(catalog.get(b"AcroForm").is_ok());
+        assert!(catalog.get(b"StructTreeRoot").is_ok());
+        assert!(catalog.get(b"MarkInfo").is_ok());
+        let page = out.get_dictionary(out.get_pages()[&1]).unwrap();
+        assert_eq!(page.get(b"StructParents").unwrap().as_i64().unwrap(), 0);
+        assert_eq!(page.get(b"Tabs").unwrap().as_name().unwrap(), b"S");
+        let out_doc = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        assert_eq!(out_doc.units[0].source_text, "Bonjour PDF");
+    }
+
+    #[test]
+    fn pdf_page_list_truncates_long_lists() {
+        assert_eq!(super::format_page_list(&[2, 3]), "第 2、3 页");
+        let many: Vec<usize> = (2..=15).collect();
+        let listed = super::format_page_list(&many);
+        assert!(listed.contains("第 2、3、4、5、6、7、8、9、10、11、12、13 页"));
+        assert!(listed.ends_with("等共 14 页"));
     }
 }
