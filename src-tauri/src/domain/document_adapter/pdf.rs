@@ -586,6 +586,159 @@ fn page_font_codecs(doc: &Document, page_id: ObjectId) -> (BTreeMap<Vec<u8>, Fon
     (codecs, unsupported)
 }
 
+fn add_cid_width(codec: &FontCodec, cid: i64, width: f64, out: &mut HashMap<char, f64>) {
+    if width <= 0.0 || !(0..=0xFFFF).contains(&cid) {
+        return;
+    }
+    if let Some(text) = codec.decode(&(cid as u16).to_be_bytes()) {
+        for ch in text.chars() {
+            out.entry(ch).or_insert(width);
+        }
+    }
+}
+
+fn parse_cid_widths(
+    doc: &Document,
+    array: &[Object],
+    codec: &FontCodec,
+    out: &mut HashMap<char, f64>,
+) {
+    let mut i = 0usize;
+    while i < array.len() {
+        let Some(first) = object_number(doc, &array[i]).map(|v| v.round() as i64) else {
+            i += 1;
+            continue;
+        };
+        if i + 1 >= array.len() {
+            break;
+        }
+        let next = deref_or(doc, &array[i + 1]);
+        if let Ok(list) = next.as_array() {
+            for (offset, item) in list.iter().enumerate() {
+                let width = object_number(doc, item).unwrap_or(0.0) / 1000.0;
+                add_cid_width(codec, first + offset as i64, width, out);
+            }
+            i += 2;
+        } else if i + 2 < array.len() {
+            let Some(last) = object_number(doc, &array[i + 1]).map(|v| v.round() as i64) else {
+                i += 1;
+                continue;
+            };
+            let width = object_number(doc, &array[i + 2]).unwrap_or(0.0) / 1000.0;
+            if last >= first && last - first <= 0xFFFF {
+                for cid in first..=last {
+                    add_cid_width(codec, cid, width, out);
+                }
+            }
+            i += 3;
+        } else {
+            break;
+        }
+    }
+}
+
+/// 读取 PDF 字体自带的字宽表（简单字体 `/Widths`、Type0 `/W`/`/DW`），
+/// 缺失时返回空表，由 Helvetica/CJK 近似估算兜底。
+fn font_metrics(doc: &Document, font: &Dictionary, codec: &FontCodec) -> FontMetrics {
+    let subtype = font
+        .get(b"Subtype")
+        .ok()
+        .and_then(|o| o.as_name().ok())
+        .map(|n| n.to_ascii_lowercase());
+    let base = font
+        .get(b"BaseFont")
+        .ok()
+        .and_then(|o| o.as_name().ok())
+        .map(|n| String::from_utf8_lossy(n).to_ascii_lowercase())
+        .unwrap_or_default();
+    let mut metrics = FontMetrics::default();
+    if subtype.as_deref() == Some(&b"type0"[..]) {
+        if let Ok(descendants) = font.get(b"DescendantFonts") {
+            if let Ok(array) = deref_or(doc, descendants).as_array() {
+                if let Some(first) = array.first() {
+                    if let Ok(cid) = deref_or(doc, first).as_dict() {
+                        let dw = cid
+                            .get(b"DW")
+                            .ok()
+                            .and_then(|o| object_number(doc, o))
+                            .unwrap_or(1000.0)
+                            / 1000.0;
+                        if dw > 0.0 {
+                            metrics.default_width = Some(dw);
+                        }
+                        if let Ok(w_obj) = cid.get(b"W") {
+                            if let Ok(w_array) = deref_or(doc, w_obj).as_array() {
+                                parse_cid_widths(doc, w_array, codec, &mut metrics.widths);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return metrics;
+    }
+
+    let first_char = font
+        .get(b"FirstChar")
+        .ok()
+        .and_then(|o| object_number(doc, o))
+        .map(|v| v.round() as i64);
+    let widths = font
+        .get(b"Widths")
+        .ok()
+        .and_then(|o| deref_or(doc, o).as_array().ok());
+    if let (Some(first), Some(list)) = (first_char, widths) {
+        for (offset, item) in list.iter().enumerate() {
+            let code = first + offset as i64;
+            if !(0..=255).contains(&code) {
+                continue;
+            }
+            let width = object_number(doc, item).unwrap_or(0.0) / 1000.0;
+            if width <= 0.0 {
+                continue;
+            }
+            if let Some(text) = codec.decode(&[code as u8]) {
+                for ch in text.chars() {
+                    metrics.widths.entry(ch).or_insert(width);
+                }
+            }
+        }
+    }
+    if let Ok(descriptor) = font.get(b"FontDescriptor") {
+        if let Ok(dict) = deref_or(doc, descriptor).as_dict() {
+            if let Some(missing) = dict
+                .get(b"MissingWidth")
+                .ok()
+                .and_then(|o| object_number(doc, o))
+            {
+                if missing > 0.0 {
+                    metrics.default_width = Some(missing / 1000.0);
+                }
+            }
+        }
+    }
+    if base.contains("courier") {
+        metrics.monospace = true;
+    }
+    metrics
+}
+
+fn page_font_metrics(
+    doc: &Document,
+    page_id: ObjectId,
+    codecs: &BTreeMap<Vec<u8>, FontCodec>,
+) -> BTreeMap<Vec<u8>, FontMetrics> {
+    let mut out = BTreeMap::new();
+    if let Ok(fonts) = doc.get_page_fonts(page_id) {
+        for (name, dict) in fonts {
+            if let Some(codec) = codecs.get(&name) {
+                out.insert(name, font_metrics(doc, dict, codec));
+            }
+        }
+    }
+    out
+}
+
 enum ShowKind {
     Single,
     Array,
@@ -722,9 +875,44 @@ fn char_width_em(ch: char, fallback: Option<FallbackKind>) -> f64 {
     }
 }
 
-fn estimate_text_width(text: &str, font_size: f64, fallback: Option<FallbackKind>) -> f64 {
+#[derive(Debug, Clone, Default)]
+struct FontMetrics {
+    widths: HashMap<char, f64>,
+    default_width: Option<f64>,
+    monospace: bool,
+}
+
+impl FontMetrics {
+    fn width_em(&self, ch: char) -> Option<f64> {
+        if let Some(width) = self.widths.get(&ch) {
+            return Some(*width);
+        }
+        if self.monospace {
+            return Some(if is_wide_char(ch) { 1.0 } else { 0.6 });
+        }
+        self.default_width
+    }
+}
+
+fn deref_or<'a>(doc: &'a Document, obj: &'a Object) -> &'a Object {
+    match doc.dereference(obj) {
+        Ok((_, value)) => value,
+        Err(_) => obj,
+    }
+}
+
+fn estimate_text_width(
+    text: &str,
+    font_size: f64,
+    fallback: Option<FallbackKind>,
+    metrics: Option<&FontMetrics>,
+) -> f64 {
     text.chars()
-        .map(|ch| char_width_em(ch, fallback))
+        .map(|ch| {
+            metrics
+                .and_then(|m| m.width_em(ch))
+                .unwrap_or_else(|| char_width_em(ch, fallback))
+        })
         .sum::<f64>()
         * font_size
 }
@@ -743,6 +931,7 @@ fn fit_text_scale(
     matrix: [f64; 6],
     page_right: Option<f64>,
     fallback: Option<FallbackKind>,
+    metrics: Option<&FontMetrics>,
 ) -> Option<TextFit> {
     if !font_size.is_finite() || font_size <= 0.0 {
         return None;
@@ -762,7 +951,7 @@ fn fit_text_scale(
     if limit <= 1.0 {
         return None;
     }
-    let width = estimate_text_width(text, effective_size, fallback);
+    let width = estimate_text_width(text, effective_size, fallback, metrics);
     if width <= limit + 0.01 {
         return Some(TextFit {
             scale: 1.0,
@@ -1256,7 +1445,7 @@ fn extract_page_ops(
             0.0
         };
         let width = if horizontal {
-            estimate_text_width(&decoded, effective_size, None)
+            estimate_text_width(&decoded, effective_size, None, None)
         } else {
             0.0
         };
@@ -1480,6 +1669,7 @@ impl DocumentAdapter for PdfAdapter {
             };
             let mut content = page_content(&doc, *page_id)?;
             let (fonts, _) = page_font_codecs(&doc, *page_id);
+            let metrics = page_font_metrics(&doc, *page_id, &fonts);
             let base_fonts = page_font_base_fonts(&doc, *page_id);
             // 旋转页面的视觉右边界不在用户空间 x 轴上，无法用简单右边界
             // 估算宽度；仅对未旋转页面启用自动缩小，避免错误压缩字号。
@@ -1651,14 +1841,26 @@ impl DocumentAdapter for PdfAdapter {
                 );
                 let combined = matrix_mul(tm, ctm);
                 let current_size_num = current_size.as_ref().and_then(operand_number);
-                let fit_for = |fallback: Option<FallbackKind>| -> Option<TextFit> {
+                let current_metrics = current_font.as_ref().and_then(|name| metrics.get(name));
+                let fit_for = |fallback: Option<FallbackKind>,
+                               metrics: Option<&FontMetrics>|
+                 -> Option<TextFit> {
                     let size = current_size_num?;
                     current_size.as_ref()?;
-                    fit_text_scale(&replacement_text, size, combined, page_right, fallback)
+                    fit_text_scale(
+                        &replacement_text,
+                        size,
+                        combined,
+                        page_right,
+                        fallback,
+                        metrics,
+                    )
                 };
                 if let Some(encoded) = codec.encode(&replacement_text) {
                     let mut fit: Option<(f64, TextFit)> = None;
-                    if let (Some(size_val), Some(result)) = (current_size_num, fit_for(None)) {
+                    if let (Some(size_val), Some(result)) =
+                        (current_size_num, fit_for(None, current_metrics))
+                    {
                         if result.scale < 0.999 {
                             fit = Some((size_val, result));
                         }
@@ -1696,7 +1898,7 @@ impl DocumentAdapter for PdfAdapter {
                     .and_then(|name| base_fonts.get(name))
                     .map(|v| v.as_slice());
                 let (fallback_kind, encoded) = fallback_encoding(&replacement_text, base);
-                let fit = fit_for(Some(fallback_kind));
+                let fit = fit_for(Some(fallback_kind), None);
                 let fallback_name = if let Some((_, existing)) =
                     fallbacks.iter().find(|(k, _)| *k == fallback_kind)
                 {
@@ -2655,6 +2857,86 @@ mod tests {
         assert_eq!(page.get(b"Tabs").unwrap().as_name().unwrap(), b"S");
         let out_doc = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
         assert_eq!(out_doc.units[0].source_text, "Bonjour PDF");
+    }
+
+    #[test]
+    fn pdf_scaling_uses_font_width_table() {
+        let pdf = pdf_with_media_box("BT /F1 12 Tf 10 100 Td (Hi) Tj ET", [0, 0, 100, 200]);
+        let mut raw = lopdf::Document::load_mem(&pdf).unwrap();
+        {
+            let font = raw.get_object_mut((4, 0)).unwrap().as_dict_mut().unwrap();
+            let mut widths = vec![lopdf::Object::Integer(500); 34];
+            widths[0] = lopdf::Object::Integer(500); // H (72)
+            widths[33] = lopdf::Object::Integer(1000); // i (105)
+            font.set("FirstChar", lopdf::Object::Integer(72));
+            font.set("Widths", lopdf::Object::Array(widths));
+        }
+        let mut with_widths = Vec::new();
+        raw.save_to(&mut with_widths).unwrap();
+
+        let translated = "iiiiiiii";
+        let doc = StructuredDocument::analyze(&with_widths, "widths.pdf").unwrap();
+        let results = vec![UnitResult::done(&doc.units[0], translated)];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_scaled"));
+        let sizes = tf_sizes(&artifact.bytes);
+        assert!(
+            sizes.iter().any(|s| *s < 11.9 && *s > 7.2),
+            "真实字宽表应触发缩小，实际 Tf 字号：{sizes:?}"
+        );
+
+        // 缺少 /Widths 时按 Helvetica 近似估算，同一译文不会触发缩小。
+        let plain = pdf_with_media_box("BT /F1 12 Tf 10 100 Td (Hi) Tj ET", [0, 0, 100, 200]);
+        let doc = StructuredDocument::analyze(&plain, "plain.pdf").unwrap();
+        let results = vec![UnitResult::done(&doc.units[0], translated)];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(!artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_scaled"));
+    }
+
+    #[test]
+    fn pdf_font_metrics_reads_cid_widths() {
+        use lopdf::{Dictionary, Object};
+
+        let mut doc = lopdf::Document::new();
+        let mut cid = Dictionary::new();
+        cid.set("Type", Object::Name(b"Font".to_vec()));
+        cid.set("Subtype", Object::Name(b"CIDFontType2".to_vec()));
+        cid.set("DW", Object::Integer(1000));
+        cid.set(
+            "W",
+            Object::Array(vec![
+                Object::Integer(65),
+                Object::Array(vec![Object::Integer(500), Object::Integer(1000)]),
+                Object::Integer(90),
+                Object::Integer(92),
+                Object::Integer(250),
+            ]),
+        );
+        let cid_id = doc.add_object(Object::Dictionary(cid));
+        let mut font = Dictionary::new();
+        font.set("Type", Object::Name(b"Font".to_vec()));
+        font.set("Subtype", Object::Name(b"Type0".to_vec()));
+        font.set("Encoding", Object::Name(b"UniGB-UCS2-H".to_vec()));
+        font.set(
+            "DescendantFonts",
+            Object::Array(vec![Object::Reference(cid_id)]),
+        );
+        let font_id = doc.add_object(Object::Dictionary(font));
+        let font_dict = doc.get_dictionary(font_id).unwrap();
+
+        let metrics = super::font_metrics(&doc, font_dict, &super::FontCodec::Utf16Be);
+        assert_eq!(metrics.width_em('A'), Some(0.5));
+        assert_eq!(metrics.width_em('B'), Some(1.0));
+        assert_eq!(metrics.width_em('Z'), Some(0.25));
+        assert_eq!(metrics.width_em('['), Some(0.25));
+        // 未列出的 CID 使用 /DW 默认宽度。
+        assert_eq!(metrics.width_em('C'), Some(1.0));
     }
 
     #[test]
