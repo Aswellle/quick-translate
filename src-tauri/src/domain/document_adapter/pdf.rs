@@ -1600,48 +1600,21 @@ fn page_content(
         .map_err(|e| AdapterError::MalformedArchive(format!("PDF 内容流解析失败：{}", e)))
 }
 
-/// 判断 XObject 是否包含图像（含 Form XObject 内嵌图像），限制递归深度。
-fn xobject_contains_image(doc: &Document, obj: &Object, depth: usize) -> bool {
-    if depth > 4 {
-        return false;
-    }
-    let Object::Stream(stream) = deref_or(doc, obj) else {
-        return false;
-    };
-    let subtype = stream
-        .dict
-        .get(b"Subtype")
-        .ok()
-        .map(|value| deref_or(doc, value))
-        .and_then(|value| value.as_name().ok().map(|name| name.to_vec()));
-    if subtype.as_deref() == Some(b"Image") {
-        return true;
-    }
-    if subtype.as_deref() != Some(b"Form") {
-        return false;
-    }
-    let Some(resources) = stream.dict.get(b"Resources").ok() else {
-        return false;
-    };
-    let Some(res_dict) = deref_or(doc, resources).as_dict().ok() else {
-        return false;
-    };
-    let Some(xobjects) = res_dict.get(b"XObject").ok() else {
-        return false;
-    };
-    let Some(xobjects) = deref_or(doc, xobjects).as_dict().ok() else {
-        return false;
-    };
-    xobjects
-        .iter()
-        .any(|(_, child)| xobject_contains_image(doc, child, depth + 1))
+const MAX_XOBJECT_IMAGE_DEPTH: usize = 4;
+
+#[derive(Default)]
+struct ImageScanState {
+    memo: HashMap<ObjectId, bool>,
+    visiting: HashSet<ObjectId>,
 }
 
-/// 判断无可翻译文本的页面是否含图片/扫描内容（页面资源图像 XObject 或内联图像）。
-fn page_has_image(
+/// 判断内容流是否实际绘制了图像：内联图像，或通过 `Do` 调用的图像/表单 XObject。
+fn content_draws_image(
     doc: &Document,
-    page_id: ObjectId,
-    content: &Content<Vec<lopdf::content::Operation>>,
+    content: &Content<Vec<Operation>>,
+    resources: &Dictionary,
+    depth: usize,
+    state: &mut ImageScanState,
 ) -> bool {
     if content
         .operations
@@ -1650,19 +1623,103 @@ fn page_has_image(
     {
         return true;
     }
+    let Some(xobjects) = resources
+        .get(b"XObject")
+        .ok()
+        .and_then(|obj| deref_or(doc, obj).as_dict().ok())
+    else {
+        return false;
+    };
+    content.operations.iter().any(|op| {
+        if op.operator != "Do" {
+            return false;
+        }
+        let Some(Object::Name(name)) = op.operands.first() else {
+            return false;
+        };
+        let Ok(child) = xobjects.get(name) else {
+            return false;
+        };
+        xobject_draws_image(doc, child, resources, depth + 1, state)
+    })
+}
+
+/// 判断被调用的 XObject 是否绘制图像（含 Form XObject 内嵌图像），限制递归深度。
+/// 只对被实际调用且带有自身 Resources 的对象做 memo，避免共享表单被反复遍历。
+fn xobject_draws_image(
+    doc: &Document,
+    obj: &Object,
+    parent_resources: &Dictionary,
+    depth: usize,
+    state: &mut ImageScanState,
+) -> bool {
+    if depth > MAX_XOBJECT_IMAGE_DEPTH {
+        return false;
+    }
+    let object_id = obj.as_reference().ok();
+    if let Some(id) = object_id {
+        if let Some(cached) = state.memo.get(&id) {
+            return *cached;
+        }
+        if !state.visiting.insert(id) {
+            return false;
+        }
+    }
+    let mut cacheable = true;
+    let result = match deref_or(doc, obj) {
+        Object::Stream(stream) => {
+            let subtype = stream
+                .dict
+                .get(b"Subtype")
+                .ok()
+                .map(|value| deref_or(doc, value))
+                .and_then(|value| value.as_name().ok().map(|name| name.to_vec()));
+            if subtype.as_deref() == Some(b"Image") {
+                true
+            } else if subtype.as_deref() == Some(b"Form") {
+                let own_resources = stream
+                    .dict
+                    .get(b"Resources")
+                    .ok()
+                    .and_then(|value| deref_or(doc, value).as_dict().ok());
+                if own_resources.is_none() {
+                    cacheable = false;
+                }
+                let resources = own_resources.unwrap_or(parent_resources);
+                let data = stream
+                    .decompressed_content()
+                    .unwrap_or_else(|_| stream.content.clone());
+                match Content::decode(&data) {
+                    Ok(content) => content_draws_image(doc, &content, resources, depth, state),
+                    Err(_) => false,
+                }
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
+    if let Some(id) = object_id {
+        state.visiting.remove(&id);
+        if cacheable {
+            state.memo.insert(id, result);
+        }
+    }
+    result
+}
+
+/// 判断页面内容流是否实际绘制了图片/扫描内容。
+fn page_has_image(
+    doc: &Document,
+    page_id: ObjectId,
+    content: &Content<Vec<lopdf::content::Operation>>,
+    state: &mut ImageScanState,
+) -> bool {
     let Ok(page) = doc.get_dictionary(page_id) else {
         return false;
     };
     let resources = resolve_page_resources(doc, page);
-    let Some(xobjects) = resources.get(b"XObject").ok() else {
-        return false;
-    };
-    let Some(xobjects) = deref_or(doc, xobjects).as_dict().ok() else {
-        return false;
-    };
-    xobjects
-        .iter()
-        .any(|(_, child)| xobject_contains_image(doc, child, 0))
+    content_draws_image(doc, content, &resources, 0, state)
 }
 
 impl DocumentAdapter for PdfAdapter {
@@ -1689,6 +1746,7 @@ impl DocumentAdapter for PdfAdapter {
         let mut text_only_pages = 0usize;
         let mut mixed_pages = 0usize;
         let signed = pdf_has_signature(&doc);
+        let mut image_scan = ImageScanState::default();
         for (page_num, page_id) in &pages {
             let content = page_content(&doc, *page_id)?;
             let (fonts, unsupported) = page_font_codecs(&doc, *page_id);
@@ -1697,7 +1755,7 @@ impl DocumentAdapter for PdfAdapter {
                 extract_page_ops(&doc, *page_id, *page_num as usize, &fonts, &content);
             unmapped_total += unmapped;
             let has_text = !page_ops.is_empty() || unmapped > 0;
-            let has_image = page_has_image(&doc, *page_id, &content);
+            let has_image = page_has_image(&doc, *page_id, &content, &mut image_scan);
             if has_text && has_image {
                 mixed_pages += 1;
             } else if has_text {
@@ -2747,7 +2805,7 @@ mod tests {
         image_dict.set("Length", Object::Integer(1));
         let image_id = doc.add_object(Object::Stream(Stream::new(image_dict, vec![0u8])));
 
-        // 第 1 页同时包含文本与图片资源，归类为混合（文本+图片）页。
+        // 第 1 页只有文本与实际未使用的图片资源，不应被归类为混合页。
         let page1_id = doc.get_pages()[&1];
         let mut page1_xobjects = Dictionary::new();
         page1_xobjects.set("Im1", Object::Reference(image_id));
@@ -2758,7 +2816,7 @@ mod tests {
         page1_resources.set("XObject", Object::Dictionary(page1_xobjects));
         doc.get_dictionary_mut(page1_id)
             .unwrap()
-            .set("Resources", Object::Dictionary(page1_resources));
+            .set("Resources", Object::Dictionary(page1_resources.clone()));
 
         let image_content_id = doc.add_object(Object::Stream(Stream::new(
             Dictionary::new(),
@@ -2799,6 +2857,27 @@ mod tests {
         blank_page.set("Resources", Object::Dictionary(Dictionary::new()));
         let blank_page_id = doc.add_object(Object::Dictionary(blank_page));
 
+        // 第 4 页同时包含文本并实际绘制图片，归类为混合（文本+图片）页。
+        let mixed_content_id = doc.add_object(Object::Stream(Stream::new(
+            Dictionary::new(),
+            b"BT /F1 12 Tf 72 720 Td (Mixed) Tj ET q 10 0 0 10 10 10 cm /Im1 Do Q".to_vec(),
+        )));
+        let mut mixed_page = Dictionary::new();
+        mixed_page.set("Type", Object::Name(b"Page".to_vec()));
+        mixed_page.set("Parent", Object::Reference((2, 0)));
+        mixed_page.set(
+            "MediaBox",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(300),
+                Object::Integer(200),
+            ]),
+        );
+        mixed_page.set("Resources", Object::Dictionary(page1_resources));
+        mixed_page.set("Contents", Object::Reference(mixed_content_id));
+        let mixed_page_id = doc.add_object(Object::Dictionary(mixed_page));
+
         {
             let pages = doc.get_dictionary_mut((2, 0)).unwrap();
             pages.set(
@@ -2807,9 +2886,10 @@ mod tests {
                     Object::Reference((3, 0)),
                     Object::Reference(image_page_id),
                     Object::Reference(blank_page_id),
+                    Object::Reference(mixed_page_id),
                 ]),
             );
-            pages.set("Count", Object::Integer(3));
+            pages.set("Count", Object::Integer(4));
         }
         let mut bytes = Vec::new();
         doc.save_to(&mut bytes).unwrap();
@@ -2834,8 +2914,78 @@ mod tests {
             warning.message
         );
         assert!(warning.message.contains("未启用 OCR"));
+        assert!(!warning.message.contains("第 1 页"));
+        assert!(!warning.message.contains("第 4 页"));
         assert!(analyzed.manifest.capabilities.notes.iter().any(|note| note
-            == "页面分类：文本页 0、混合（文本+图片）页 1、图片/扫描页 1、空白/纯图形页 1"));
+            == "页面分类：文本页 1、混合（文本+图片）页 1、图片/扫描页 1、空白/纯图形页 1"));
+    }
+
+    #[test]
+    fn pdf_form_xobject_image_is_classified_as_mixed() {
+        use lopdf::{Dictionary, Object, Stream};
+
+        let pdf = build_pdf("BT /F1 12 Tf 72 720 Td (Hello) Tj ET");
+        let mut doc = lopdf::Document::load_mem(&pdf).unwrap();
+
+        let mut image_dict = Dictionary::new();
+        image_dict.set("Type", Object::Name(b"XObject".to_vec()));
+        image_dict.set("Subtype", Object::Name(b"Image".to_vec()));
+        image_dict.set("Width", Object::Integer(1));
+        image_dict.set("Height", Object::Integer(1));
+        image_dict.set("ColorSpace", Object::Name(b"DeviceGray".to_vec()));
+        image_dict.set("BitsPerComponent", Object::Integer(8));
+        image_dict.set("Length", Object::Integer(1));
+        let image_id = doc.add_object(Object::Stream(Stream::new(image_dict, vec![0u8])));
+
+        let mut form_xobjects = Dictionary::new();
+        form_xobjects.set("Im1", Object::Reference(image_id));
+        let mut form_resources = Dictionary::new();
+        form_resources.set("XObject", Object::Dictionary(form_xobjects));
+        let mut form_dict = Dictionary::new();
+        form_dict.set("Type", Object::Name(b"XObject".to_vec()));
+        form_dict.set("Subtype", Object::Name(b"Form".to_vec()));
+        form_dict.set(
+            "BBox",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(10),
+                Object::Integer(10),
+            ]),
+        );
+        form_dict.set("Resources", Object::Dictionary(form_resources));
+        let form_id = doc.add_object(Object::Stream(Stream::new(
+            form_dict,
+            b"q 10 0 0 10 0 0 cm /Im1 Do Q".to_vec(),
+        )));
+
+        let page_id = doc.get_pages()[&1];
+        let resources = doc
+            .get_dictionary(page_id)
+            .unwrap()
+            .get(b"Resources")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .clone();
+        let mut resources = resources;
+        let mut page_xobjects = Dictionary::new();
+        page_xobjects.set("Fm1", Object::Reference(form_id));
+        resources.set("XObject", Object::Dictionary(page_xobjects));
+        let content_id = doc.add_object(Object::Stream(Stream::new(
+            Dictionary::new(),
+            b"BT /F1 12 Tf 72 720 Td (Hello) Tj ET q /Fm1 Do Q".to_vec(),
+        )));
+        let page = doc.get_dictionary_mut(page_id).unwrap();
+        page.set("Resources", Object::Dictionary(resources));
+        page.set("Contents", Object::Reference(content_id));
+
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        let analyzed = StructuredDocument::analyze(&bytes, "form.pdf").unwrap();
+        assert_eq!(analyzed.units.len(), 1);
+        assert!(analyzed.manifest.capabilities.notes.iter().any(|note| note
+            == "页面分类：文本页 0、混合（文本+图片）页 1、图片/扫描页 0、空白/纯图形页 0"));
     }
 
     #[test]
