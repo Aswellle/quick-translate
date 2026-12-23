@@ -547,7 +547,17 @@ export async function openOnboardingWindow(): Promise<void> {
 
 // ---- 文稿翻译 ----
 
-/** 导入结果：前端据此展示文件卡片与分段数。 */
+/** 结构保留等级（与 Rust `StructurePreservation` 的 snake_case 序列化一致）。 */
+export type StructurePreservation = "structure_preserved" | "partial" | "text_only";
+
+/** 导入/导出阶段确定的已知限制与版式风险。 */
+export interface DocumentWarning {
+  code: string;
+  message: string;
+  part?: string;
+}
+
+/** 导入结果：前端据此展示文件卡片、结构保留能力与输出格式。 */
 export interface ImportedDocumentInfo {
   job_id: string;
   file_name: string;
@@ -556,8 +566,18 @@ export interface ImportedDocumentInfo {
   total_segments: number;
   translatable_segments: number;
   total_chars: number;
-  /** DOCX/PDF 是有损导入，不保留原版式 */
+  /** 是否只能导出纯文本（RTF 等纯文本回退） */
   lossy: boolean;
+  /** 后端控制的导出扩展名（不含点） */
+  export_extension: string;
+  /** 结构保留等级 */
+  structure_preservation: StructurePreservation;
+  /** 是否支持同格式结构保留导出 */
+  supports_same_format_export: boolean;
+  /** 已知版式风险与限制提示 */
+  warnings: DocumentWarning[];
+  /** 适配器补充说明（如源编码） */
+  notes: string[];
 }
 
 /** 任务进度快照。`revision` 单调递增，用于丢弃过时事件。 */
@@ -572,6 +592,13 @@ export interface DocumentJobSnapshot {
   progress: number;
   file_name: string;
   target_lang: string;
+  /** 结构保留格式标识（纯文本任务为 null） */
+  format: string | null;
+  /** 后端控制的导出扩展名（不含点） */
+  export_extension: string | null;
+  structure_preservation: StructurePreservation | null;
+  supports_same_format_export: boolean;
+  warnings: DocumentWarning[];
 }
 
 export interface DocumentSegmentView {

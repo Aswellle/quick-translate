@@ -45,6 +45,7 @@ import {
   type TranslationResult,
   type AppError,
   type AppConfig,
+  type DocumentWarning,
   type ImportedDocumentInfo,
   type DocumentJobSnapshot,
   type DocumentSegmentView,
@@ -96,6 +97,70 @@ const STATE_TONES: Record<DocumentJobSnapshot["state"], string> = {
 };
 
 /** 工作区内的按钮样式（与设置窗口同一套圆角 / 过渡，只缩小尺寸）。 */
+/** 结构保留等级 → 对用户的明确承诺与边界说明。 */
+function preservationSummary(
+  format: string,
+  exportExt: string,
+  level: ImportedDocumentInfo["structure_preservation"] | null
+): { badge: string; detail: string } {
+  if (format === "pdf" || exportExt === "pdf") {
+    return {
+      badge: "PDF 页面版式保留",
+      detail:
+        "PDF 页面版式保留（文本型文件，译文保持原位置与行结构，不自动换行或缩小字号；过长译文可能超出页面）",
+    };
+  }
+  if (level === "structure_preserved") {
+    if (format === "txt") {
+      return {
+        badge: "保留文本结构",
+        detail: "保留原编码与换行风格；仅翻译段落文本",
+      };
+    }
+    return {
+      badge: "保留结构",
+      detail: "保留文档结构与样式；译文长度变化可能造成换行/分页变化",
+    };
+  }
+  if (level === "partial") {
+    return {
+      badge: "保留主要结构",
+      detail: "保留主要结构与样式；译文长度变化可能造成局部换行或缩放",
+    };
+  }
+  if (format === "rtf") {
+    return {
+      badge: "仅纯文本",
+      detail: "RTF 当前仅导出纯文本（.TXT），不保留原版式",
+    };
+  }
+  return {
+    badge: "仅纯文本",
+    detail: "仅导出纯文本（.TXT），不保留原版式",
+  };
+}
+
+/** 合并导入与任务快照里的已知限制提示（按 code + message 去重）。 */
+function mergeWarnings(
+  doc: ImportedDocumentInfo | null,
+  job: DocumentJobSnapshot | null
+): DocumentWarning[] {
+  const seen = new Set<string>();
+  const out: DocumentWarning[] = [];
+  for (const w of [...(doc?.warnings ?? []), ...(job?.warnings ?? [])]) {
+    const key = `${w.code}\u0000${w.message}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(w);
+  }
+  return out;
+}
+
+/** 目标语言代码 → 展示名（未知代码原样显示）。 */
+function languageLabel(code: string): string {
+  return SUPPORTED_LANGUAGES.find((l) => l.code === code)?.name ?? code;
+}
+
 const BTN_SECONDARY =
   "inline-flex items-center justify-center h-7 px-2.5 rounded-md text-[11.5px] font-medium " +
   "bg-[var(--surface-primary)] border border-[var(--border-primary)] " +
@@ -311,7 +376,12 @@ export function ManualTranslateWindow() {
           total_segments: latest.total,
           translatable_segments: latest.translatable,
           total_chars: 0,
-          lossy: false,
+          lossy: !latest.supports_same_format_export,
+          export_extension: latest.export_extension ?? "txt",
+          structure_preservation: latest.structure_preservation ?? "text_only",
+          supports_same_format_export: latest.supports_same_format_export,
+          warnings: latest.warnings ?? [],
+          notes: [],
         });
       })
       .catch(() => {
@@ -422,6 +492,11 @@ export function ManualTranslateWindow() {
         progress: 0,
         file_name: info.file_name,
         target_lang: targetLang,
+        format: info.format,
+        export_extension: info.export_extension,
+        structure_preservation: info.structure_preservation,
+        supports_same_format_export: info.supports_same_format_export,
+        warnings: info.warnings,
       });
       await startJob(info.job_id);
       setMode("document");
@@ -470,6 +545,11 @@ export function ManualTranslateWindow() {
           progress: 0,
           file_name: info.file_name,
           target_lang: targetLang,
+          format: info.format,
+          export_extension: info.export_extension,
+          structure_preservation: info.structure_preservation,
+          supports_same_format_export: info.supports_same_format_export,
+          warnings: info.warnings,
         });
         await startJob(info.job_id);
       } catch (err) {
@@ -517,7 +597,8 @@ export function ManualTranslateWindow() {
     setExporting(true);
     try {
       const base = doc?.file_name?.replace(/\.[^.]+$/, "") || "译文";
-      const fileName = `${base}-译文.txt`;
+      const ext = doc?.export_extension || job.export_extension || "txt";
+      const fileName = `${base}-译文.${ext}`;
       const written = await exportDocumentToFile(job.job_id, fileName);
       if (written) toast(`已导出到 ${written}`, "success");
     } catch (err) {
@@ -1088,7 +1169,7 @@ function DocumentPanel({
               从本机导入文档开始翻译
             </p>
             <p className="mt-1.5 text-[11.5px] text-[var(--text-tertiary)] leading-relaxed">
-              支持 TXT、Markdown、DOCX 与带文本层的 PDF（≤ 32 MB）
+              支持 TXT、Markdown、DOCX、PDF、HTML、EPUB、ODT、RTF、PPTX、XLSX（≤ 32 MB）
               <br />
               或将文件拖放到此窗口
             </p>
@@ -1110,8 +1191,10 @@ function DocumentPanel({
                 正在读取并解析文档…
               </p>
             )}
-            <p className="mt-3 text-[11px] text-[var(--text-tertiary)]">
-              扫描件暂不支持 OCR；DOCX/PDF 不保留原版式
+            <p className="mt-3 text-[11px] text-[var(--text-tertiary)] leading-relaxed">
+              Markdown / HTML / Office / EPUB 可保留原结构与样式导出；
+              <br />
+              PDF 仅处理文本层，扫描版 PDF 的 OCR/图像文字清理尚未启用
             </p>
             {error && (
               <div className="mt-3 w-full max-w-[360px] text-left">
@@ -1125,13 +1208,24 @@ function DocumentPanel({
 
   const stateLabel = STATE_LABELS[job.state];
   const canExport = job.state === "completed" || job.state === "partial";
+  const sourceFormat = doc?.format || job.format || "";
+  const exportExt = doc?.export_extension || job.export_extension || "txt";
+  const preservation = preservationSummary(
+    sourceFormat,
+    exportExt,
+    doc?.structure_preservation ?? job.structure_preservation
+  );
+  const warnings = mergeWarnings(doc, job);
+  const skipped = Math.max(0, job.total - job.translatable);
   const metaParts = [
+    sourceFormat ? `${sourceFormat.toUpperCase()} 源文件` : null,
+    `译为 ${languageLabel(job.target_lang)}`,
     doc?.total_chars ? `${doc.total_chars.toLocaleString("en-US")} 字符` : null,
     job.state === "pending"
       ? `${job.translatable} 段待翻译`
       : `共 ${job.total} 段`,
     doc?.page_count ? `${doc.page_count} 页` : null,
-    doc?.lossy ? "不保留原版式" : null,
+    `导出为 ${exportExt.toUpperCase()}`,
   ].filter(Boolean);
 
   // 「复制全部」必须与当前阅读方式一致：译文视图只复制已翻译的段落
@@ -1227,12 +1321,45 @@ function DocumentPanel({
             {metaParts.join(" · ")}
           </p>
 
+          {/* 结构保留承诺与已知版式风险：导出前即可判断输出类型与边界 */}
+          <div className="mt-2 flex flex-wrap items-center gap-1.5">
+            <span className="inline-flex items-center rounded-full bg-[var(--surface-tertiary)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
+              {preservation.badge}
+            </span>
+            <span className="inline-flex items-center rounded-full border border-[var(--border-secondary)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
+              输出 {exportExt.toUpperCase()}
+            </span>
+            {!doc?.supports_same_format_export && doc !== null && (
+              <span className="inline-flex items-center rounded-full bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-400">
+                纯文本导出
+              </span>
+            )}
+          </div>
+          <p className="mt-1.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
+            {preservation.detail}
+          </p>
+          {warnings.length > 0 && (
+            <div className="mt-2 rounded-lg border border-[var(--border-secondary)] bg-[var(--surface-primary)] px-2.5 py-2">
+              <p className="text-[12px] font-medium text-[var(--text-secondary)]">
+                已知版式风险
+              </p>
+              <ul className="mt-1 space-y-0.5 pl-4 list-disc text-[12px] leading-relaxed text-[var(--text-tertiary)]">
+                {warnings.map((w) => (
+                  <li key={`${w.code}:${w.part ?? ""}:${w.message}`}>
+                    {w.message}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
           {/* 进度 */}
           <div className="mt-2.5">
             <div className="flex items-center justify-between text-[11px] text-[var(--text-tertiary)]">
               <span className="tabular-nums">
                 {job.done} / {job.translatable} 段
                 {job.failed > 0 && ` · ${job.failed} 段失败`}
+                {skipped > 0 && ` · ${skipped} 段跳过`}
               </span>
               <span className="tabular-nums font-medium text-[var(--text-secondary)]">
                 {job.progress}%
@@ -1284,7 +1411,7 @@ function DocumentPanel({
                 aria-busy={exporting || undefined}
                 className={BTN_PRIMARY}
               >
-                {exporting ? "导出中…" : "导出译文"}
+                {exporting ? "导出中…" : `导出 ${exportExt.toUpperCase()}`}
               </button>
             )}
           </div>

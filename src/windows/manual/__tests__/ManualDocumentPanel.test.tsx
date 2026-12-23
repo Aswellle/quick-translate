@@ -68,6 +68,7 @@ import {
   importDocumentFromPath,
   getDocumentSegments,
   discardDocumentJob,
+  exportDocumentToFile,
   copyToClipboard,
 } from "@/lib/commands";
 
@@ -75,6 +76,7 @@ const mockedPick = vi.mocked(pickDocumentFile);
 const mockedImport = vi.mocked(importDocumentFromPath);
 const mockedSegments = vi.mocked(getDocumentSegments);
 const mockedDiscard = vi.mocked(discardDocumentJob);
+const mockedExport = vi.mocked(exportDocumentToFile);
 const mockedCopy = vi.mocked(copyToClipboard);
 
 const INFO: ImportedDocumentInfo = {
@@ -85,7 +87,12 @@ const INFO: ImportedDocumentInfo = {
   total_segments: 4,
   translatable_segments: 3,
   total_chars: 1234,
-  lossy: true,
+  lossy: false,
+  export_extension: "docx",
+  structure_preservation: "structure_preserved",
+  supports_same_format_export: true,
+  warnings: [],
+  notes: [],
 };
 
 function snap(over: Partial<DocumentJobSnapshot> = {}): DocumentJobSnapshot {
@@ -100,6 +107,11 @@ function snap(over: Partial<DocumentJobSnapshot> = {}): DocumentJobSnapshot {
     progress: 0,
     file_name: "report.docx",
     target_lang: "zh",
+    format: "docx",
+    export_extension: "docx",
+    structure_preservation: "structure_preserved",
+    supports_same_format_export: true,
+    warnings: [],
     ...over,
   };
 }
@@ -191,7 +203,9 @@ describe("ManualTranslateWindow 文稿面板", () => {
     openDocumentTab();
     expect(container.textContent).toContain("或将文件拖放到此窗口");
     expect(container.textContent).toContain("≤ 32 MB");
-    expect(container.textContent).toContain("扫描件暂不支持 OCR");
+    expect(container.textContent).toContain("HTML、EPUB、ODT、RTF、PPTX、XLSX");
+    expect(container.textContent).toContain("OCR/图像文字清理尚未启用");
+    expect(container.textContent).toContain("可保留原结构与样式导出");
     expect(container.textContent).toContain("选择文件…");
   });
 
@@ -213,7 +227,14 @@ describe("ManualTranslateWindow 文稿面板", () => {
     expect(container.textContent).toContain("1,234 字符");
     expect(container.textContent).toContain("3 段待翻译");
     expect(container.textContent).toContain("3 页");
-    expect(container.textContent).toContain("不保留原版式");
+    expect(container.textContent).toContain("DOCX 源文件");
+    expect(container.textContent).toContain("译为 简体中文");
+    expect(container.textContent).toContain("导出为 DOCX");
+    expect(container.textContent).toContain("保留结构");
+    expect(container.textContent).toContain(
+      "保留文档结构与样式；译文长度变化可能造成换行/分页变化"
+    );
+    expect(container.textContent).not.toContain("不保留原版式");
     expect(container.textContent).toContain("待开始");
   });
 
@@ -362,15 +383,104 @@ describe("ManualTranslateWindow 文稿面板", () => {
     mockedPick.mockResolvedValue("C:/docs/scan.pdf");
     mockedImport.mockRejectedValue({
       code: "DOCUMENT_IMPORT_FAILED",
-      message: "文档中没有可提取的文本（扫描件暂不支持 OCR）",
+      message: "这是扫描版 PDF，没有可编辑文本层；OCR 与图像文字清理尚未启用",
     });
     render();
     openDocumentTab();
     clickByText(container, "选择文件…");
     await flush();
 
-    expect(container.textContent).toContain("扫描件暂不支持 OCR");
+    expect(container.textContent).toContain("OCR 与图像文字清理尚未启用");
     expect(container.textContent).not.toContain("配置错误");
+  });
+
+  it("PDF 文本型文档明确展示页面版式保留边界并按原扩展名导出", async () => {
+    mockedPick.mockResolvedValue("C:/docs/paper.pdf");
+    mockedImport.mockResolvedValue({
+      ...INFO,
+      job_id: "job-pdf",
+      file_name: "paper.pdf",
+      format: "pdf",
+      page_count: 8,
+      total_segments: 12,
+      translatable_segments: 12,
+      export_extension: "pdf",
+      structure_preservation: "partial",
+    });
+    mockedExport.mockResolvedValue("C:/docs/paper-译文.pdf");
+    render();
+    openDocumentTab();
+    clickByText(container, "选择文件…");
+    await flush();
+
+    expect(container.textContent).toContain(
+      "PDF 页面版式保留（文本型文件，译文保持原位置与行结构，不自动换行或缩小字号；过长译文可能超出页面）"
+    );
+    expect(container.textContent).toContain("导出为 PDF");
+    expect(container.textContent).toContain("8 页");
+
+    emitProgress(
+      snap({
+        job_id: "job-pdf",
+        revision: 2,
+        state: "completed",
+        total: 12,
+        translatable: 12,
+        done: 12,
+        progress: 100,
+      })
+    );
+    await flush();
+    clickByText(container, "导出 PDF");
+    await flush();
+    expect(mockedExport).toHaveBeenCalledWith("job-pdf", "paper-译文.pdf");
+  });
+
+  it("纯文本回退格式与版式风险在导出前可见，且跳过段数单独展示", async () => {
+    mockedPick.mockResolvedValue("C:/docs/note.rtf");
+    mockedImport.mockResolvedValue({
+      ...INFO,
+      job_id: "job-rtf",
+      file_name: "note.rtf",
+      format: "rtf",
+      export_extension: "txt",
+      structure_preservation: "text_only",
+      supports_same_format_export: false,
+      lossy: true,
+      warnings: [
+        {
+          code: "rtf_text_only",
+          message: "RTF 仅支持提取文本导出为 .txt，不保留原版式",
+        },
+      ],
+    });
+    render();
+    openDocumentTab();
+    clickByText(container, "选择文件…");
+    await flush();
+
+    expect(container.textContent).toContain("仅纯文本");
+    expect(container.textContent).toContain("RTF 当前仅导出纯文本（.TXT），不保留原版式");
+    expect(container.textContent).toContain("纯文本导出");
+    expect(container.textContent).toContain("已知版式风险");
+    expect(container.textContent).toContain(
+      "RTF 仅支持提取文本导出为 .txt，不保留原版式"
+    );
+    expect(container.textContent).toContain("导出为 TXT");
+
+    emitProgress(
+      snap({
+        job_id: "job-rtf",
+        revision: 2,
+        state: "running",
+        total: 5,
+        translatable: 4,
+        done: 1,
+        progress: 25,
+      })
+    );
+    await flush();
+    expect(container.textContent).toContain("1 段跳过");
   });
 
   it("拖放文件：悬停显示落点提示，松开即导入并切到文稿模式", async () => {

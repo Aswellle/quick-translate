@@ -243,6 +243,11 @@ describe("ManualTranslateWindow", () => {
       translatable_segments: 3,
       total_chars: MANUAL_MAX_CHARS + 10,
       lossy: false,
+      export_extension: "txt",
+      structure_preservation: "text_only",
+      supports_same_format_export: false,
+      warnings: [],
+      notes: [],
     });
     render();
     setInput(container, "a".repeat(MANUAL_MAX_CHARS + 10));
@@ -574,6 +579,11 @@ describe("ManualTranslateWindow", () => {
       translatable_segments: number;
       total_chars: number;
       lossy: boolean;
+      export_extension: string;
+      structure_preservation: "text_only";
+      supports_same_format_export: boolean;
+      warnings: [];
+      notes: [];
     }>();
     mockedCreateJob.mockReturnValueOnce(pending.promise);
     mockedDiscard.mockResolvedValue(true);
@@ -594,6 +604,11 @@ describe("ManualTranslateWindow", () => {
         translatable_segments: 3,
         total_chars: MANUAL_MAX_CHARS + 10,
         lossy: false,
+        export_extension: "txt",
+        structure_preservation: "text_only",
+        supports_same_format_export: false,
+        warnings: [],
+        notes: [],
       });
     });
 
