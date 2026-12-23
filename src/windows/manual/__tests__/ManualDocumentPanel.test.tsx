@@ -414,7 +414,7 @@ describe("ManualTranslateWindow 文稿面板", () => {
     await flush();
 
     expect(container.textContent).toContain(
-      "PDF 页面版式保留（文本型文件，译文保持原位置与行结构，水平文本过长时会优先自动缩小字号至 60% 下限（旋转/竖排不缩放），不自动换行；仍可能超出页面）"
+      "PDF 页面版式保留（文本型文件，译文保持原位置与行结构，水平/旋转/竖排文本过长时会沿文本方向按页面边界自动缩小字号至 60% 下限，不自动换行；仍可能超出页面）"
     );
     expect(container.textContent).toContain("导出为 PDF");
     expect(container.textContent).toContain("8 页");
