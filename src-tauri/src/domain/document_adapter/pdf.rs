@@ -1660,6 +1660,7 @@ impl DocumentAdapter for PdfAdapter {
         let mut attempted_units = 0usize;
         let mut scaled_units = 0usize;
         let mut overflow_units = 0usize;
+        let mut unscaled_long_units = 0usize;
         let mut min_scale = 1.0f64;
         let mut page_updates: Vec<PageUpdate> = Vec::new();
 
@@ -1842,6 +1843,34 @@ impl DocumentAdapter for PdfAdapter {
                 let combined = matrix_mul(tm, ctm);
                 let current_size_num = current_size.as_ref().and_then(operand_number);
                 let current_metrics = current_font.as_ref().and_then(|name| metrics.get(name));
+                let scale_eligible = page_right.is_some()
+                    && combined[0].is_finite()
+                    && combined[0] > 0.01
+                    && combined[1].abs() <= 0.05;
+                if !scale_eligible {
+                    if let Some(size_val) = current_size_num {
+                        let direction_scale =
+                            (combined[0] * combined[0] + combined[1] * combined[1]).sqrt();
+                        let effective_size = size_val * direction_scale;
+                        if effective_size.is_finite() && effective_size > 0.01 {
+                            let source_width = estimate_text_width(
+                                &unit.source_text,
+                                effective_size,
+                                None,
+                                current_metrics,
+                            );
+                            let translated_width = estimate_text_width(
+                                &replacement_text,
+                                effective_size,
+                                None,
+                                current_metrics,
+                            );
+                            if translated_width > source_width * 1.05 + 0.01 {
+                                unscaled_long_units += 1;
+                            }
+                        }
+                    }
+                }
                 let fit_for = |fallback: Option<FallbackKind>,
                                metrics: Option<&FontMetrics>|
                  -> Option<TextFit> {
@@ -2041,6 +2070,15 @@ impl DocumentAdapter for PdfAdapter {
                 format!(
                     "有 {} 个文本单元在最小字号下仍可能超出页面可用宽度，已按最小字号输出，请导出后检查版式",
                     overflow_units
+                ),
+            ));
+        }
+        if unscaled_long_units > 0 {
+            warnings.push(DocumentWarning::new(
+                "pdf_text_unscaled_risk",
+                format!(
+                    "有 {} 个文本单元因旋转/竖排或旋转页面未参与自动缩小字号，译文较长时可能超出页面，请导出后检查版式",
+                    unscaled_long_units
                 ),
             ));
         }
@@ -2687,6 +2725,10 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.code == "pdf_text_scaled"));
+        assert!(artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_unscaled_risk"));
         assert!(tf_sizes(&artifact.bytes)
             .iter()
             .all(|size| (*size - 12.0).abs() < 0.01));
@@ -2708,6 +2750,10 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.code == "pdf_text_scaled"));
+        assert!(artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_unscaled_risk"));
     }
 
     #[test]
