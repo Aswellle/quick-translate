@@ -336,22 +336,30 @@ fn with_expected_extension(path: std::path::PathBuf, extension: &str) -> std::pa
 
 fn atomic_write_file(target: &std::path::Path, bytes: &[u8]) -> Result<(), AppError> {
     use std::io::Write;
+    atomic_write_with(target, |temp| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(temp)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })
+}
+
+/// 写入临时文件后原子重命名。`write_temp` 负责创建并完整写入临时文件；
+/// 任一步失败都由本函数统一清理临时文件并映射为 `DocumentExportFailed`。
+/// 拆出该函数便于用注入的写入错误模拟磁盘写满（`StorageFull`/ENOSPC）。
+fn atomic_write_with<F>(target: &std::path::Path, write_temp: F) -> Result<(), AppError>
+where
+    F: FnOnce(&std::path::Path) -> Result<(), std::io::Error>,
+{
     let parent = target
         .parent()
         .ok_or_else(|| AppError::DocumentExportFailed("导出路径没有父目录".to_string()))?;
     let temp = parent.join(format!(".qt-export-{}.tmp", uuid::Uuid::new_v4()));
-    let result = (|| -> Result<(), std::io::Error> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        file.write_all(bytes)?;
-        file.flush()?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temp, target)?;
-        Ok(())
-    })();
+    let result = write_temp(&temp).and_then(|()| std::fs::rename(&temp, target));
     if let Err(e) = result {
         let _ = std::fs::remove_file(&temp);
         return Err(AppError::DocumentExportFailed(format!(
@@ -683,6 +691,44 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with(".qt-export-"))
             .collect();
         assert!(leftovers.is_empty(), "权限失败时不应遗留临时文件");
+    }
+
+    /// 磁盘写满故障注入：写入临时文件过程中返回 `StorageFull`（ENOSPC），
+    /// 验证错误映射为 `DocumentExportFailed`、目标文件不产生、临时文件被清理。
+    #[test]
+    fn atomic_write_reports_disk_full_without_leaving_temp_file() {
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!("qt-enospc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("report.pdf");
+        let err = atomic_write_with(&target, |temp| {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(temp)?;
+            // 模拟部分数据已写入后磁盘写满。
+            file.write_all(b"partial")?;
+            Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+        })
+        .unwrap_err();
+        match err {
+            AppError::DocumentExportFailed(message) => {
+                assert!(
+                    message.contains("写入导出文件失败") && message.contains("磁盘空间"),
+                    "磁盘写满应带明确的导出失败与磁盘空间提示: {message}"
+                );
+            }
+            other => panic!("期望 DocumentExportFailed，得到 {other:?}"),
+        }
+        assert!(!target.exists(), "磁盘写满时不应创建目标文件");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".qt-export-"))
+            .collect();
+        assert!(leftovers.is_empty(), "磁盘写满时不应遗留临时文件");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
