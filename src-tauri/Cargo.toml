@@ -44,13 +44,22 @@ time = { version = "0.3", features = ["local-offset"] }
 thiserror = "2"
 async-trait = "0.1"
 
-# 文稿导入：DOCX 是 zip 包 + XML，PDF 文本层由 pdf-extract 解析
-# （FlateDecode 压缩流、对象流、CID/ToUnicode 字体映射与空口令加密 PDF）。
-# zip / quick-xml 已在依赖树中（tauri-plugin-updater 传递依赖 zip，
-# plist 传递依赖 quick-xml），显式声明并只开启需要的特性。
+# 文稿导入：DOCX/EPUB/ODT/PPTX/XLSX 是 zip 包 + XML，PDF 文本层由
+# pdf-extract 解析（FlateDecode 压缩流、对象流、CID/ToUnicode 字体映射与
+# 空口令加密 PDF）。zip / quick-xml 已在依赖树中（tauri-plugin-updater 传递
+# 依赖 zip，plist 传递依赖 quick-xml），显式声明并只开启需要的特性。
+# encoding_rs 用于 HTML charset / RTF \ansicpg 的旧式编码解码，pdf-extract
+# 已传递依赖同一 crate。
 zip = { version = "4", default-features = false, features = ["deflate"] }
 quick-xml = "0.38"
 pdf-extract = "0.12"
+# PDF 结构保留：仅在原内容流文本对象上做安全替换；版本与 pdf-extract 的
+# 传递依赖对齐，避免额外引入第二套 PDF 解析器。
+lopdf = { version = "0.42", default-features = false }
+encoding_rs = "0.8"
+# Markdown 结构保留：CommonMark 解析与 source offset，关闭默认的 CLI/HTML
+# 特性，只保留解析所需依赖，避免为导出文本额外引入渲染器。
+pulldown-cmark = { version = "0.13", default-features = false }
 
 # 文稿任务的取消信号。CancellationToken 能中止正在进行的网络请求，
 # 且迟到结果天然被丢弃 —— 这是「取消后不得写入结果」不变量的一半。

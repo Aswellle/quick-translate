@@ -1,0 +1,1894 @@
+// PDF 适配器（纯 Rust 保守路径，不捆绑 PDFium 动态库）。
+//
+// 按同一基线分组数字原生 PDF 页面内容流中的文本显示操作（Tj / TJ / ' / "），
+// 保留页面尺寸、旋转、资源、图片、矢量图形、注释与书签等对象。文本优先按
+// 原字体的 ToUnicode / WinAnsi / MacRoman / ASCII 编码安全写回；原字体无法
+// 表示译文时改用 PDF 标准替代字体（Helvetica 或预定义 Unicode CMap 的中文
+// CID 字体），可能带来字体样式与文字宽度变化，并在导出警告中明确提示。
+// 扫描版 PDF 会在分析阶段被识别并拒绝，不伪造布局转换；OCR/图像清理不在
+// 默认流程内。
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+use lopdf::content::{Content, Operation};
+use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
+
+use crate::domain::document_import::DocFormat;
+
+use super::patch::{single_line, split_ws, unit_id};
+use super::{
+    base_capabilities, dedup_warnings, AdapterAnalysis, AdapterError, DocumentAdapter,
+    DocumentManifest, DocumentWarning, ExportArtifact, PackagePartSummary, PdfTextOpAnchor,
+    StructurePreservation, TextAnchor, TextRole, TextUnit,
+};
+
+pub(crate) static PDF_ADAPTER: PdfAdapter = PdfAdapter;
+
+pub(crate) struct PdfAdapter;
+
+#[derive(Debug, Clone)]
+enum FontCodec {
+    ToUnicode {
+        code_len: usize,
+        decode: HashMap<u32, String>,
+        encode: HashMap<char, u32>,
+    },
+    /// Type0 预定义 Unicode CMap（Uni*-UCS2-H / Uni*-UTF16-H）按 UTF-16BE
+    /// 直接映射 Unicode；用来读写标准替代字体的文本。
+    Utf16Be,
+    WinAnsi,
+    MacRoman,
+    Ascii,
+    Unsupported,
+}
+
+impl FontCodec {
+    fn decode(&self, bytes: &[u8]) -> Option<String> {
+        match self {
+            Self::ToUnicode {
+                code_len, decode, ..
+            } => {
+                if *code_len == 0 || !bytes.len().is_multiple_of(*code_len) {
+                    return None;
+                }
+                let mut out = String::new();
+                for chunk in bytes.chunks(*code_len) {
+                    let mut code = 0u32;
+                    for b in chunk {
+                        code = (code << 8) | u32::from(*b);
+                    }
+                    out.push_str(decode.get(&code)?);
+                }
+                Some(out)
+            }
+            Self::Utf16Be => {
+                if !bytes.len().is_multiple_of(2) {
+                    return None;
+                }
+                let units: Vec<u16> = bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|chunk| u16::from_be_bytes(*chunk))
+                    .collect();
+                String::from_utf16(&units).ok()
+            }
+            Self::WinAnsi => {
+                let (text, _, had_errors) = encoding_rs::WINDOWS_1252.decode(bytes);
+                if had_errors {
+                    return None;
+                }
+                Some(text.into_owned())
+            }
+            Self::MacRoman => {
+                let (text, _, had_errors) = encoding_rs::MACINTOSH.decode(bytes);
+                if had_errors {
+                    return None;
+                }
+                Some(text.into_owned())
+            }
+            Self::Ascii => {
+                if bytes.iter().all(|b| *b < 0x80) {
+                    Some(bytes.iter().map(|b| *b as char).collect())
+                } else {
+                    None
+                }
+            }
+            Self::Unsupported => None,
+        }
+    }
+
+    fn encode(&self, text: &str) -> Option<Vec<u8>> {
+        match self {
+            Self::ToUnicode {
+                code_len, encode, ..
+            } => {
+                if *code_len == 0 || *code_len > 4 {
+                    return None;
+                }
+                let mut out = Vec::with_capacity(text.len() * *code_len);
+                for ch in text.chars() {
+                    let code = *encode.get(&ch)?;
+                    for shift in (0..*code_len).rev() {
+                        out.push(((code >> (shift * 8)) & 0xFF) as u8);
+                    }
+                }
+                Some(out)
+            }
+            Self::Utf16Be => {
+                let mut out = Vec::with_capacity(text.len() * 2);
+                for unit in text.encode_utf16() {
+                    out.extend_from_slice(&unit.to_be_bytes());
+                }
+                Some(out)
+            }
+            Self::WinAnsi => {
+                let (bytes, _, had_unmappable) = encoding_rs::WINDOWS_1252.encode(text);
+                if had_unmappable {
+                    None
+                } else {
+                    Some(bytes.into_owned())
+                }
+            }
+            Self::MacRoman => {
+                let (bytes, _, had_unmappable) = encoding_rs::MACINTOSH.encode(text);
+                if had_unmappable {
+                    None
+                } else {
+                    Some(bytes.into_owned())
+                }
+            }
+            Self::Ascii => {
+                if text.is_ascii() {
+                    Some(text.as_bytes().to_vec())
+                } else {
+                    None
+                }
+            }
+            Self::Unsupported => None,
+        }
+    }
+}
+
+fn load_pdf(source: &[u8]) -> Result<Document, AdapterError> {
+    if !source.starts_with(b"%PDF-") {
+        return Err(AdapterError::MalformedArchive(
+            "不是有效的 PDF 文件".to_string(),
+        ));
+    }
+    let loaded = catch_unwind(AssertUnwindSafe(|| Document::load_mem(source)));
+    match loaded {
+        Ok(Ok(doc)) => Ok(doc),
+        Ok(Err(e)) => Err(AdapterError::MalformedArchive(format!(
+            "PDF 解析失败：{}",
+            e
+        ))),
+        Err(_) => Err(AdapterError::MalformedArchive(
+            "PDF 结构损坏，解析中断".to_string(),
+        )),
+    }
+}
+
+fn dict_is_signature(dict: &Dictionary) -> bool {
+    let is_type_sig = matches!(
+        dict.get(b"Type"),
+        Ok(Object::Name(name)) if name.as_slice() == b"Sig"
+    );
+    let is_field_sig = matches!(
+        dict.get(b"FT"),
+        Ok(Object::Name(name)) if name.as_slice() == b"Sig"
+    );
+    is_type_sig || is_field_sig || (dict.get(b"ByteRange").is_ok() && dict.get(b"Contents").is_ok())
+}
+
+/// 分析 preflight：检测常见数字签名对象或 AcroForm 签名标志。
+/// 修改任何已签名 PDF 都会使签名失效，必须在导出前明确提示。
+fn pdf_has_signature(doc: &Document) -> bool {
+    if let Ok(catalog) = doc.catalog() {
+        if let Ok(acro) = catalog.get(b"AcroForm") {
+            let form = match doc.dereference(acro) {
+                Ok((_, Object::Dictionary(form))) => Some(form),
+                _ => match acro {
+                    Object::Dictionary(form) => Some(form),
+                    _ => None,
+                },
+            };
+            if let Some(form) = form {
+                let flags = form
+                    .get(b"SigFlags")
+                    .ok()
+                    .and_then(|obj| match obj {
+                        Object::Reference(id) => doc.get_object(*id).ok(),
+                        other => Some(other),
+                    })
+                    .and_then(|obj| match obj {
+                        Object::Integer(v) => Some(*v),
+                        _ => None,
+                    });
+                if flags.unwrap_or(0) != 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    doc.objects.values().any(|obj| match obj {
+        Object::Dictionary(dict) => dict_is_signature(dict),
+        _ => false,
+    })
+}
+
+fn parse_hex_bytes(token: &str) -> Option<Vec<u8>> {
+    let hex: String = token.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for i in (0..hex.len()).step_by(2) {
+        out.push(u8::from_str_radix(&hex[i..i + 2], 16).ok()?);
+    }
+    Some(out)
+}
+
+fn utf16be_to_string(bytes: &[u8]) -> Option<String> {
+    if bytes.len() == 1 {
+        return Some((bytes[0] as char).to_string());
+    }
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_be_bytes(*c))
+        .collect();
+    String::from_utf16(&units).ok()
+}
+
+#[derive(Debug)]
+enum CmapToken {
+    Hex(String),
+    LBracket,
+    RBracket,
+}
+
+fn tokenize_cmap(text: &str) -> Vec<CmapToken> {
+    let bytes = text.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'<' if i + 1 < bytes.len() && bytes[i + 1] != b'<' => {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end] != b'>' {
+                    end += 1;
+                }
+                if end < bytes.len() {
+                    tokens.push(CmapToken::Hex(text[start..end].to_string()));
+                    i = end + 1;
+                } else {
+                    break;
+                }
+            }
+            b'[' => {
+                tokens.push(CmapToken::LBracket);
+                i += 1;
+            }
+            b']' => {
+                tokens.push(CmapToken::RBracket);
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    tokens
+}
+
+fn parse_tounicode_cmap(text: &str, default_code_len: usize) -> Option<FontCodec> {
+    // 逐块解析：保留原始文本可以准确识别块边界。
+    let mut map: HashMap<u32, String> = HashMap::new();
+    let mut lengths: HashSet<usize> = HashSet::new();
+    let mut source_lengths: HashSet<usize> = HashSet::new();
+    for (tag, end_tag) in [
+        ("begincodespacerange", "endcodespacerange"),
+        ("beginbfchar", "endbfchar"),
+        ("beginbfrange", "endbfrange"),
+    ] {
+        let mut search = 0usize;
+        while let Some(rel) = text[search..].find(tag) {
+            let start = search + rel + tag.len();
+            let Some(end_rel) = text[start..].find(end_tag) else {
+                break;
+            };
+            let block = &text[start..start + end_rel];
+            let btokens = tokenize_cmap(block);
+            match tag {
+                "begincodespacerange" => {
+                    let mut j = 0usize;
+                    while j + 1 < btokens.len() {
+                        if let (CmapToken::Hex(lo), CmapToken::Hex(_)) =
+                            (&btokens[j], &btokens[j + 1])
+                        {
+                            let len = parse_hex_bytes(lo).map(|b| b.len()).unwrap_or(0);
+                            if len > 0 {
+                                lengths.insert(len);
+                            }
+                        }
+                        j += 2;
+                    }
+                }
+                "beginbfchar" => {
+                    let mut j = 0usize;
+                    while j + 1 < btokens.len() {
+                        if let (CmapToken::Hex(src), CmapToken::Hex(dst)) =
+                            (&btokens[j], &btokens[j + 1])
+                        {
+                            if let (Some(sb), Some(db)) =
+                                (parse_hex_bytes(src), parse_hex_bytes(dst))
+                            {
+                                if !sb.is_empty() {
+                                    source_lengths.insert(sb.len());
+                                    let mut code = 0u32;
+                                    for b in &sb {
+                                        code = (code << 8) | u32::from(*b);
+                                    }
+                                    if let Some(unicode) = utf16be_to_string(&db) {
+                                        map.entry(code).or_insert(unicode);
+                                    }
+                                }
+                            }
+                        }
+                        j += 2;
+                    }
+                }
+                "beginbfrange" => {
+                    let mut j = 0usize;
+                    while j + 2 < btokens.len() {
+                        let (CmapToken::Hex(lo), CmapToken::Hex(hi), dst_tok) =
+                            (&btokens[j], &btokens[j + 1], &btokens[j + 2])
+                        else {
+                            j += 1;
+                            continue;
+                        };
+                        let (Some(lob), Some(hib)) = (parse_hex_bytes(lo), parse_hex_bytes(hi))
+                        else {
+                            j += 3;
+                            continue;
+                        };
+                        if lob.is_empty() || lob.len() != hib.len() {
+                            j += 3;
+                            continue;
+                        }
+                        source_lengths.insert(lob.len());
+                        let mut lo_code = 0u32;
+                        let mut hi_code = 0u32;
+                        for b in &lob {
+                            lo_code = (lo_code << 8) | u32::from(*b);
+                        }
+                        for b in &hib {
+                            hi_code = (hi_code << 8) | u32::from(*b);
+                        }
+                        if hi_code < lo_code || hi_code - lo_code > 65535 {
+                            j += 3;
+                            continue;
+                        }
+                        match dst_tok {
+                            CmapToken::Hex(dst) => {
+                                if let Some(db) = parse_hex_bytes(dst) {
+                                    let mut cur = db;
+                                    for code in lo_code..=hi_code {
+                                        if let Some(unicode) = utf16be_to_string(&cur) {
+                                            map.entry(code).or_insert(unicode);
+                                        }
+                                        if !increment_bytes(&mut cur) {
+                                            break;
+                                        }
+                                    }
+                                }
+                                j += 3;
+                            }
+                            CmapToken::LBracket => {
+                                let mut k = j + 3;
+                                let mut code = lo_code;
+                                while k < btokens.len() {
+                                    match &btokens[k] {
+                                        CmapToken::RBracket => {
+                                            k += 1;
+                                            break;
+                                        }
+                                        CmapToken::Hex(dst) => {
+                                            if let Some(db) = parse_hex_bytes(dst) {
+                                                if let Some(unicode) = utf16be_to_string(&db) {
+                                                    map.entry(code).or_insert(unicode);
+                                                }
+                                            }
+                                            code = code.saturating_add(1);
+                                            k += 1;
+                                        }
+                                        _ => k += 1,
+                                    }
+                                }
+                                j = k;
+                            }
+                            CmapToken::RBracket => j += 1,
+                        }
+                    }
+                }
+                _ => {}
+            }
+            search = start + end_rel + end_tag.len();
+        }
+    }
+    if map.is_empty() {
+        return None;
+    }
+    // 简单字体（TrueType/Type1）按规范总是单字节码。不少 PDF 生成器会在
+    // ToUnicode 里写通用的 2 字节 codespacerange（如 <0000> <FFFF>），但
+    // bfchar/bfrange 的源码实际都是 ASCII 单字节；此时必须按简单字体语义
+    // 选 1，否则内容流会被误判为长度不匹配。
+    let chosen_len = if default_code_len == 1 && map.keys().all(|code| *code <= 0xFF) {
+        1
+    } else if source_lengths.len() == 1 {
+        *source_lengths.iter().next().unwrap_or(&default_code_len)
+    } else if lengths.len() == 1 {
+        *lengths.iter().next().unwrap_or(&default_code_len)
+    } else if (1..=4).contains(&default_code_len) {
+        default_code_len
+    } else {
+        return None;
+    };
+    if chosen_len == 0 || chosen_len > 4 {
+        return None;
+    }
+    let mut decode = HashMap::new();
+    let mut encode = HashMap::new();
+    for (code, unicode) in map {
+        // 只接受长度匹配的码点
+        if chosen_len < 4 && code >= (1u32 << (chosen_len * 8)) {
+            continue;
+        }
+        let mut chars = unicode.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            encode.entry(ch).or_insert(code);
+        }
+        decode.insert(code, unicode);
+    }
+    if decode.is_empty() {
+        return None;
+    }
+    Some(FontCodec::ToUnicode {
+        code_len: chosen_len,
+        decode,
+        encode,
+    })
+}
+
+fn increment_bytes(bytes: &mut [u8]) -> bool {
+    for b in bytes.iter_mut().rev() {
+        if *b == 0xFF {
+            *b = 0;
+        } else {
+            *b = b.wrapping_add(1);
+            return true;
+        }
+    }
+    false
+}
+
+fn font_codec(doc: &Document, font: &Dictionary) -> FontCodec {
+    let subtype = font
+        .get(b"Subtype")
+        .ok()
+        .and_then(|o| o.as_name().ok())
+        .map(|n| n.to_ascii_lowercase());
+    let default_len = if subtype.as_deref() == Some(&b"type0"[..]) {
+        2
+    } else {
+        1
+    };
+    if let Ok(to_unicode_obj) = font.get(b"ToUnicode") {
+        if let Ok((_, obj)) = doc.dereference(to_unicode_obj) {
+            if let Ok(stream) = obj.as_stream() {
+                let data = stream
+                    .decompressed_content()
+                    .unwrap_or_else(|_| stream.content.clone());
+                if let Ok(text) = String::from_utf8(data) {
+                    if let Some(codec) = parse_tounicode_cmap(&text, default_len) {
+                        return codec;
+                    }
+                }
+            }
+        }
+    }
+    if subtype.as_deref() == Some(&b"type0"[..]) {
+        if let Ok(Object::Name(name)) = font.get(b"Encoding") {
+            let lower = String::from_utf8_lossy(name).to_ascii_lowercase();
+            if lower.contains("ucs2-h") || lower.contains("utf16-h") {
+                return FontCodec::Utf16Be;
+            }
+        }
+        return FontCodec::Unsupported;
+    }
+    match font.get(b"Encoding") {
+        Ok(Object::Name(name)) => {
+            let lower = String::from_utf8_lossy(name).to_ascii_lowercase();
+            if lower.contains("winansiencoding") {
+                FontCodec::WinAnsi
+            } else if lower.contains("macromanencoding") {
+                FontCodec::MacRoman
+            } else {
+                FontCodec::Ascii
+            }
+        }
+        Ok(Object::Dictionary(dict)) => {
+            if dict.get(b"Differences").is_ok() {
+                FontCodec::Unsupported
+            } else {
+                match dict.get(b"BaseEncoding").and_then(|o| o.as_name()) {
+                    Ok(name) if name.eq_ignore_ascii_case(b"WinAnsiEncoding") => FontCodec::WinAnsi,
+                    Ok(name) if name.eq_ignore_ascii_case(b"MacRomanEncoding") => {
+                        FontCodec::MacRoman
+                    }
+                    _ => FontCodec::Ascii,
+                }
+            }
+        }
+        Ok(Object::Reference(_)) => FontCodec::Unsupported,
+        _ => FontCodec::Ascii,
+    }
+}
+
+fn page_font_codecs(doc: &Document, page_id: ObjectId) -> (BTreeMap<Vec<u8>, FontCodec>, usize) {
+    let mut codecs = BTreeMap::new();
+    let mut unsupported = 0usize;
+    if let Ok(fonts) = doc.get_page_fonts(page_id) {
+        for (name, dict) in fonts {
+            let codec = font_codec(doc, dict);
+            if matches!(codec, FontCodec::Unsupported) {
+                unsupported += 1;
+            }
+            codecs.insert(name, codec);
+        }
+    }
+    (codecs, unsupported)
+}
+
+enum ShowKind {
+    Single,
+    Array,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum FallbackKind {
+    Helvetica(&'static str),
+    CjkUcs2,
+    CjkUtf16,
+}
+
+impl FallbackKind {
+    fn encode(&self, text: &str) -> Vec<u8> {
+        match self {
+            Self::Helvetica(_) => {
+                let (bytes, _, _) = encoding_rs::WINDOWS_1252.encode(text);
+                bytes.into_owned()
+            }
+            Self::CjkUcs2 => {
+                let mut out = Vec::with_capacity(text.len() * 2);
+                for ch in text.chars() {
+                    let code = if (ch as u32) <= 0xFFFF {
+                        ch as u32
+                    } else {
+                        u32::from('?')
+                    };
+                    out.extend_from_slice(&(code as u16).to_be_bytes());
+                }
+                out
+            }
+            Self::CjkUtf16 => {
+                let mut out = Vec::with_capacity(text.len() * 2);
+                for unit in text.encode_utf16() {
+                    out.extend_from_slice(&unit.to_be_bytes());
+                }
+                out
+            }
+        }
+    }
+}
+
+fn helvetica_variant(base_font: Option<&[u8]>) -> &'static str {
+    let lower = base_font
+        .map(|b| String::from_utf8_lossy(b).to_ascii_lowercase())
+        .unwrap_or_default();
+    let bold = lower.contains("bold");
+    let italic = lower.contains("italic") || lower.contains("oblique");
+    match (bold, italic) {
+        (true, true) => "Helvetica-BoldOblique",
+        (true, false) => "Helvetica-Bold",
+        (false, true) => "Helvetica-Oblique",
+        (false, false) => "Helvetica",
+    }
+}
+
+fn fallback_encoding(text: &str, base_font: Option<&[u8]>) -> (FallbackKind, Vec<u8>) {
+    let (bytes, _, had_unmappable) = encoding_rs::WINDOWS_1252.encode(text);
+    if !had_unmappable {
+        let kind = FallbackKind::Helvetica(helvetica_variant(base_font));
+        return (kind, bytes.into_owned());
+    }
+    if text.chars().all(|ch| u32::from(ch) <= 0xFFFF) {
+        (FallbackKind::CjkUcs2, FallbackKind::CjkUcs2.encode(text))
+    } else {
+        (FallbackKind::CjkUtf16, FallbackKind::CjkUtf16.encode(text))
+    }
+}
+
+fn set_show_text(
+    op: &mut lopdf::content::Operation,
+    kind: &ShowKind,
+    encoded: Vec<u8>,
+    hexadecimal: bool,
+) -> bool {
+    match kind {
+        ShowKind::Single => {
+            if let Some(Object::String(data, format)) = op.operands.last_mut() {
+                *data = encoded;
+                if hexadecimal {
+                    *format = lopdf::StringFormat::Hexadecimal;
+                }
+                true
+            } else {
+                false
+            }
+        }
+        ShowKind::Array => {
+            // 用单个字符串替换整个 TJ 数组，丢弃原有字距数字，避免旧数字
+            // 在译文之后继续推进文本矩阵造成位置偏移。
+            let format = if hexadecimal {
+                lopdf::StringFormat::Hexadecimal
+            } else {
+                lopdf::StringFormat::Literal
+            };
+            match op.operands.last_mut() {
+                Some(last) => {
+                    *last = Object::Array(vec![Object::String(encoded, format)]);
+                    true
+                }
+                None => false,
+            }
+        }
+    }
+}
+
+fn page_font_base_fonts(doc: &Document, page_id: ObjectId) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    if let Ok(fonts) = doc.get_page_fonts(page_id) {
+        for (name, dict) in fonts {
+            if let Ok(base) = dict.get(b"BaseFont").and_then(Object::as_name) {
+                out.insert(name, base.to_vec());
+            }
+        }
+    }
+    out
+}
+
+fn create_fallback_font(doc: &mut Document, kind: FallbackKind) -> ObjectId {
+    use lopdf::StringFormat;
+    match kind {
+        FallbackKind::Helvetica(base) => {
+            let mut font = Dictionary::new();
+            font.set("Type", Object::Name(b"Font".to_vec()));
+            font.set("Subtype", Object::Name(b"Type1".to_vec()));
+            font.set("BaseFont", Object::Name(base.as_bytes().to_vec()));
+            font.set("Encoding", Object::Name(b"WinAnsiEncoding".to_vec()));
+            doc.add_object(Object::Dictionary(font))
+        }
+        FallbackKind::CjkUcs2 | FallbackKind::CjkUtf16 => {
+            let cmap = if matches!(kind, FallbackKind::CjkUcs2) {
+                b"UniGB-UCS2-H".as_slice()
+            } else {
+                b"UniGB-UTF16-H".as_slice()
+            };
+            let mut descriptor = Dictionary::new();
+            descriptor.set("Type", Object::Name(b"FontDescriptor".to_vec()));
+            descriptor.set("FontName", Object::Name(b"STSong-Light".to_vec()));
+            descriptor.set("Flags", Object::Integer(6));
+            descriptor.set(
+                "FontBBox",
+                Object::Array(vec![
+                    Object::Integer(-25),
+                    Object::Integer(-254),
+                    Object::Integer(1000),
+                    Object::Integer(880),
+                ]),
+            );
+            descriptor.set("ItalicAngle", Object::Integer(0));
+            descriptor.set("Ascent", Object::Integer(880));
+            descriptor.set("Descent", Object::Integer(-120));
+            descriptor.set("CapHeight", Object::Integer(880));
+            descriptor.set("StemV", Object::Integer(93));
+            let descriptor_id = doc.add_object(Object::Dictionary(descriptor));
+
+            let mut cid = Dictionary::new();
+            cid.set("Type", Object::Name(b"Font".to_vec()));
+            cid.set("Subtype", Object::Name(b"CIDFontType0".to_vec()));
+            cid.set("BaseFont", Object::Name(b"STSong-Light".to_vec()));
+            let mut csi = Dictionary::new();
+            csi.set(
+                "Registry",
+                Object::String(b"Adobe".to_vec(), StringFormat::Literal),
+            );
+            csi.set(
+                "Ordering",
+                Object::String(b"GB1".to_vec(), StringFormat::Literal),
+            );
+            csi.set("Supplement", Object::Integer(4));
+            cid.set("CIDSystemInfo", Object::Dictionary(csi));
+            cid.set("FontDescriptor", Object::Reference(descriptor_id));
+            cid.set("DW", Object::Integer(1000));
+            cid.set(
+                "W",
+                Object::Array(vec![
+                    Object::Integer(1),
+                    Object::Integer(95),
+                    Object::Integer(500),
+                ]),
+            );
+            let cid_id = doc.add_object(Object::Dictionary(cid));
+
+            let mut font = Dictionary::new();
+            font.set("Type", Object::Name(b"Font".to_vec()));
+            font.set("Subtype", Object::Name(b"Type0".to_vec()));
+            font.set("BaseFont", Object::Name(b"STSong-Light".to_vec()));
+            font.set("Encoding", Object::Name(cmap.to_vec()));
+            font.set(
+                "DescendantFonts",
+                Object::Array(vec![Object::Reference(cid_id)]),
+            );
+            doc.add_object(Object::Dictionary(font))
+        }
+    }
+}
+
+fn install_page_font_resources(
+    doc: &mut Document,
+    page_id: ObjectId,
+    entries: &[(Vec<u8>, ObjectId)],
+) -> Result<(), AdapterError> {
+    let page = doc
+        .get_dictionary(page_id)
+        .map_err(|e| AdapterError::ExportFailed(format!("读取页面失败：{}", e)))?
+        .clone();
+    let mut resources = resolve_page_resources(doc, &page);
+    let mut fonts = match resources.get(b"Font") {
+        Ok(Object::Reference(id)) => doc
+            .get_dictionary(*id)
+            .map_err(|e| AdapterError::ExportFailed(format!("读取页面字体表失败：{}", e)))?
+            .clone(),
+        Ok(Object::Dictionary(dict)) => dict.clone(),
+        _ => Dictionary::new(),
+    };
+    for (name, object_id) in entries {
+        fonts.set(name.clone(), Object::Reference(*object_id));
+    }
+    resources.set("Font", Object::Dictionary(fonts));
+    let page_mut = doc
+        .get_dictionary_mut(page_id)
+        .map_err(|e| AdapterError::ExportFailed(format!("更新页面失败：{}", e)))?;
+    page_mut.set("Resources", Object::Dictionary(resources));
+    Ok(())
+}
+
+fn resolve_page_resources(doc: &Document, page: &Dictionary) -> Dictionary {
+    let mut current = page.clone();
+    let mut seen = HashSet::new();
+    for _ in 0..64 {
+        if let Ok(res) = current.get(b"Resources") {
+            match res {
+                Object::Reference(id) => {
+                    if let Ok(dict) = doc.get_dictionary(*id) {
+                        return dict.clone();
+                    }
+                }
+                Object::Dictionary(dict) => return dict.clone(),
+                _ => {}
+            }
+        }
+        let Some(parent) = current
+            .get(b"Parent")
+            .ok()
+            .and_then(|o| o.as_reference().ok())
+        else {
+            break;
+        };
+        if !seen.insert(parent) {
+            break;
+        }
+        let Ok(parent_dict) = doc.get_dictionary(parent) else {
+            break;
+        };
+        current = parent_dict.clone();
+    }
+    Dictionary::new()
+}
+
+fn show_kind(operator: &str) -> Option<ShowKind> {
+    match operator {
+        "Tj" | "'" | "\"" => Some(ShowKind::Single),
+        "TJ" => Some(ShowKind::Array),
+        _ => None,
+    }
+}
+
+fn op_string_bytes(op: &lopdf::content::Operation) -> Option<Vec<u8>> {
+    match op.operands.last()? {
+        Object::String(bytes, _) => Some(bytes.clone()),
+        _ => None,
+    }
+}
+
+fn op_text_bytes(op: &lopdf::content::Operation, kind: &ShowKind) -> Option<Vec<u8>> {
+    match kind {
+        ShowKind::Single => op_string_bytes(op),
+        ShowKind::Array => match op.operands.last()? {
+            Object::Array(items) => {
+                let mut out = Vec::new();
+                for item in items {
+                    if let Object::String(bytes, _) = item {
+                        out.extend_from_slice(bytes);
+                    }
+                }
+                Some(out)
+            }
+            _ => None,
+        },
+    }
+}
+
+struct PageTextLine {
+    text: String,
+    leading: String,
+    trailing: String,
+    ops: Vec<PdfTextOpAnchor>,
+}
+
+const IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+const LINE_TOLERANCE: f64 = 0.75;
+
+fn matrix_mul(m: [f64; 6], n: [f64; 6]) -> [f64; 6] {
+    [
+        m[0] * n[0] + m[1] * n[2],
+        m[0] * n[1] + m[1] * n[3],
+        m[2] * n[0] + m[3] * n[2],
+        m[2] * n[1] + m[3] * n[3],
+        m[4] * n[0] + m[5] * n[2] + n[4],
+        m[4] * n[1] + m[5] * n[3] + n[5],
+    ]
+}
+
+fn matrix_translate(tx: f64, ty: f64) -> [f64; 6] {
+    [1.0, 0.0, 0.0, 1.0, tx, ty]
+}
+
+fn operand_number(obj: &Object) -> Option<f64> {
+    obj.as_float().ok().map(f64::from)
+}
+
+fn operand_matrix(op: &lopdf::content::Operation) -> Option<[f64; 6]> {
+    if op.operands.len() < 6 {
+        return None;
+    }
+    let mut out = [0.0f64; 6];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = operand_number(&op.operands[i])?;
+    }
+    Some(out)
+}
+
+/// 遍历一页内容流，按文本显示操作提取单元（需先获得页面字体表）。
+/// 同一基线（同一行）上的连续文本显示操作聚合为一个可翻译单元，避免把
+/// PDF 的单词/字距切分成碎片导致逐片翻译和写回重叠。
+fn extract_page_ops(
+    doc: &Document,
+    page_id: ObjectId,
+    page_number: usize,
+    fonts: &BTreeMap<Vec<u8>, FontCodec>,
+    content: &Content<Vec<lopdf::content::Operation>>,
+) -> (Vec<PageTextLine>, usize) {
+    let mut groups: Vec<(f64, Vec<(usize, String)>)> = Vec::new();
+    let mut unmapped = 0usize;
+    let mut current_font: Option<Vec<u8>> = None;
+    let mut font_stack: Vec<Option<Vec<u8>>> = Vec::new();
+    let mut ctm = IDENTITY;
+    let mut ctm_stack: Vec<[f64; 6]> = Vec::new();
+    let mut tm = IDENTITY;
+    let mut tlm = IDENTITY;
+    let mut leading = 0.0f64;
+
+    for (op_index, op) in content.operations.iter().enumerate() {
+        match op.operator.as_str() {
+            "q" => {
+                font_stack.push(current_font.clone());
+                ctm_stack.push(ctm);
+                continue;
+            }
+            "Q" => {
+                current_font = font_stack.pop().unwrap_or(None);
+                ctm = ctm_stack.pop().unwrap_or(IDENTITY);
+                continue;
+            }
+            "cm" => {
+                if let Some(m) = operand_matrix(op) {
+                    ctm = matrix_mul(m, ctm);
+                }
+                continue;
+            }
+            "BT" => {
+                tm = IDENTITY;
+                tlm = IDENTITY;
+                continue;
+            }
+            "Tf" => {
+                if let Some(Object::Name(name)) = op.operands.first() {
+                    current_font = Some(name.clone());
+                }
+                continue;
+            }
+            "Tm" => {
+                if let Some(m) = operand_matrix(op) {
+                    tm = m;
+                    tlm = m;
+                }
+                continue;
+            }
+            "Td" | "TD" => {
+                let tx = op.operands.first().and_then(operand_number);
+                let ty = op.operands.get(1).and_then(operand_number);
+                if let (Some(tx), Some(ty)) = (tx, ty) {
+                    tlm = matrix_mul(matrix_translate(tx, ty), tlm);
+                    tm = tlm;
+                    if op.operator == "TD" {
+                        leading = -ty;
+                    }
+                }
+                continue;
+            }
+            "TL" => {
+                if let Some(value) = op.operands.first().and_then(operand_number) {
+                    leading = value;
+                }
+                continue;
+            }
+            "T*" | "'" | "\"" => {
+                if op.operator != "T*" {
+                    // "'" 和 """ 先执行 T* 再显示文本。
+                    tlm = matrix_mul(matrix_translate(0.0, -leading), tlm);
+                    tm = tlm;
+                }
+                if op.operator == "T*" {
+                    tlm = matrix_mul(matrix_translate(0.0, -leading), tlm);
+                    tm = tlm;
+                    continue;
+                }
+            }
+            "Tj" | "TJ" => {}
+            _ => continue,
+        }
+
+        let Some(kind) = show_kind(&op.operator) else {
+            continue;
+        };
+        let Some(bytes) = op_text_bytes(op, &kind) else {
+            continue;
+        };
+        let Some(codec) = current_font.as_ref().and_then(|name| fonts.get(name)) else {
+            unmapped += 1;
+            continue;
+        };
+        let Some(decoded) = codec.decode(&bytes) else {
+            unmapped += 1;
+            continue;
+        };
+        let _ = (page_id, page_number, doc);
+        let spacing = split_ws(&decoded);
+        if spacing.text.is_empty() && decoded.is_empty() {
+            continue;
+        }
+        let combined = matrix_mul(tm, ctm);
+        let baseline_y = combined[5];
+        let is_whitespace_only = spacing.text.is_empty();
+        if let Some((last_y, ops)) = groups.last_mut() {
+            if (baseline_y - *last_y).abs() <= LINE_TOLERANCE {
+                ops.push((op_index, decoded));
+                continue;
+            }
+        }
+        if is_whitespace_only {
+            continue;
+        }
+        groups.push((baseline_y, vec![(op_index, decoded)]));
+    }
+
+    let mut lines = Vec::with_capacity(groups.len());
+    for (_y, ops) in groups {
+        let mut raw = String::new();
+        for (_, decoded) in &ops {
+            raw.push_str(decoded);
+        }
+        let trimmed = split_ws(&raw);
+        if trimmed.text.is_empty() {
+            continue;
+        }
+        lines.push(PageTextLine {
+            text: trimmed.text,
+            leading: trimmed.leading,
+            trailing: trimmed.trailing,
+            ops: ops
+                .into_iter()
+                .map(|(object_index, decoded_full)| PdfTextOpAnchor {
+                    object_index,
+                    decoded_full,
+                })
+                .collect(),
+        });
+    }
+    (lines, unmapped)
+}
+
+fn page_content(
+    doc: &Document,
+    page_id: ObjectId,
+) -> Result<Content<Vec<lopdf::content::Operation>>, AdapterError> {
+    let bytes = doc
+        .get_page_content(page_id)
+        .map_err(|e| AdapterError::MalformedArchive(format!("读取页面内容失败：{}", e)))?;
+    Content::decode(&bytes)
+        .map_err(|e| AdapterError::MalformedArchive(format!("PDF 内容流解析失败：{}", e)))
+}
+
+impl DocumentAdapter for PdfAdapter {
+    fn format(&self) -> DocFormat {
+        DocFormat::Pdf
+    }
+
+    fn analyze(&self, source: &[u8], _file_name: &str) -> Result<AdapterAnalysis, AdapterError> {
+        let doc = load_pdf(source)?;
+        if doc.is_encrypted() {
+            return Err(AdapterError::EncryptedDocument);
+        }
+        let pages = doc.get_pages();
+        if pages.is_empty() {
+            return Err(AdapterError::MalformedArchive("PDF 中没有页面".to_string()));
+        }
+        let mut units = Vec::new();
+        let mut warnings = Vec::new();
+        let mut unmapped_total = 0usize;
+        let mut unsupported_font_names = 0usize;
+        let mut no_text_pages = 0usize;
+        let signed = pdf_has_signature(&doc);
+        for (page_num, page_id) in &pages {
+            let content = page_content(&doc, *page_id)?;
+            let (fonts, unsupported) = page_font_codecs(&doc, *page_id);
+            unsupported_font_names += unsupported;
+            let (page_ops, unmapped) =
+                extract_page_ops(&doc, *page_id, *page_num as usize, &fonts, &content);
+            unmapped_total += unmapped;
+            if page_ops.is_empty() && unmapped == 0 {
+                no_text_pages += 1;
+            }
+            for line in page_ops {
+                let id = unit_id("pdf", "", units.len());
+                units.push(TextUnit::new(
+                    id,
+                    units.len(),
+                    TextRole::Body,
+                    "",
+                    line.text,
+                    line.leading,
+                    line.trailing,
+                    TextAnchor::Pdf {
+                        page: *page_num as usize,
+                        ops: line.ops,
+                    },
+                ));
+            }
+        }
+        if units.is_empty() {
+            if unmapped_total > 0 {
+                return Err(AdapterError::ParseFailed(
+                    "PDF 文本字体缺少 Unicode 映射，无法安全定位并写回文本".to_string(),
+                ));
+            }
+            return Err(AdapterError::ScannedDocument);
+        }
+        if unmapped_total > 0 {
+            warnings.push(DocumentWarning::new(
+                "pdf_unmapped_text_preserved",
+                format!(
+                    "有 {} 个文本对象因字体缺少 Unicode 映射而未纳入翻译，已保留原文",
+                    unmapped_total
+                ),
+            ));
+        }
+        if unsupported_font_names > 0 {
+            warnings.push(DocumentWarning::new(
+                "pdf_unsupported_font_preserved",
+                "部分 PDF 字体编码（如带 Differences 的编码）暂不支持安全重写，对应文字已保留原文",
+            ));
+        }
+        if no_text_pages > 0 {
+            warnings.push(DocumentWarning::new(
+                "pdf_pages_without_text",
+                format!(
+                    "有 {} 页未检测到可翻译文本（可能为扫描页、纯图片页或空白页），这些页面保持原样",
+                    no_text_pages
+                ),
+            ));
+        }
+        if signed {
+            warnings.push(DocumentWarning::new(
+                "pdf_signature_detected",
+                "检测到 PDF 数字签名或签名域；修改后原签名将失效，请另存文件并自行重新签名",
+            ));
+        }
+        warnings.push(DocumentWarning::new(
+            "pdf_layout_partial",
+            "PDF 页面版式保留（文本型文件，译文保持原位置与行结构，不自动换行或缩小字号，过长译文可能超出页面）；原字体无法表示译文时改用 PDF 标准替代字体，不保证像素级一致",
+        ));
+        let parts = vec![PackagePartSummary {
+            path: String::new(),
+            size: source.len() as u64,
+            role: "pdf".to_string(),
+        }];
+        let mut caps = base_capabilities(
+            "pdf-lopdf",
+            DocFormat::Pdf,
+            StructurePreservation::Partial,
+            true,
+            true,
+            "pdf",
+            "application/pdf",
+        );
+        caps.page_count = Some(pages.len());
+        caps.notes.push(format!("页数：{}", pages.len()));
+        caps.notes.push(
+            "扫描版 PDF 不支持 OCR/图像文字清理；原字体无法表示译文时改用 PDF 标准替代字体"
+                .to_string(),
+        );
+        Ok(AdapterAnalysis {
+            capabilities: caps,
+            parts,
+            warnings: dedup_warnings(warnings),
+            units,
+        })
+    }
+
+    fn rebuild(
+        &self,
+        source: &[u8],
+        manifest: &DocumentManifest,
+        units: &[TextUnit],
+        translations: &[Option<String>],
+    ) -> Result<ExportArtifact, AdapterError> {
+        struct PageUpdate {
+            page_id: ObjectId,
+            content: Vec<u8>,
+            fallbacks: Vec<(FallbackKind, Vec<u8>)>,
+        }
+
+        let mut doc = load_pdf(source)?;
+        if doc.is_encrypted() {
+            return Err(AdapterError::EncryptedDocument);
+        }
+        let pages = doc.get_pages();
+        let mut by_page: HashMap<usize, Vec<(&TextUnit, &String)>> = HashMap::new();
+        for (unit, translation) in units.iter().zip(translations.iter()) {
+            let Some(translated) = translation else {
+                continue;
+            };
+            let TextAnchor::Pdf { page, .. } = &unit.anchor else {
+                return Err(AdapterError::InvalidAnchor("PDF 锚点类型错误".to_string()));
+            };
+            by_page.entry(*page).or_default().push((unit, translated));
+        }
+
+        let mut patched_units = 0usize;
+        let mut fallback_units = 0usize;
+        let mut attempted_units = 0usize;
+        let mut page_updates: Vec<PageUpdate> = Vec::new();
+
+        for (page_num, page_id) in &pages {
+            let Some(items) = by_page.get(&(*page_num as usize)) else {
+                continue;
+            };
+            let mut content = page_content(&doc, *page_id)?;
+            let (fonts, _) = page_font_codecs(&doc, *page_id);
+            let base_fonts = page_font_base_fonts(&doc, *page_id);
+            let mut used_names: std::collections::BTreeSet<Vec<u8>> =
+                fonts.keys().cloned().collect();
+            let mut next_fallback_name = 1usize;
+            let mut fallbacks: Vec<(FallbackKind, Vec<u8>)> = Vec::new();
+            let mut insertions: HashMap<usize, (Option<Operation>, Option<Operation>)> =
+                HashMap::new();
+            let mut current_font: Option<Vec<u8>> = None;
+            let mut current_size: Option<Object> = None;
+            let mut font_stack: Vec<(Option<Vec<u8>>, Option<Object>)> = Vec::new();
+            let mut applied_here = false;
+            let mut op_units: HashMap<usize, (usize, &TextUnit, &String)> = HashMap::new();
+            for (unit, translated) in items {
+                let TextAnchor::Pdf { ops, .. } = &unit.anchor else {
+                    return Err(AdapterError::InvalidAnchor("PDF 锚点类型错误".to_string()));
+                };
+                if ops.is_empty() {
+                    return Err(AdapterError::InvalidAnchor(format!(
+                        "PDF 单元 {} 缺少文本操作锚点",
+                        unit.id
+                    )));
+                }
+                for (segment_index, segment) in ops.iter().enumerate() {
+                    if op_units
+                        .insert(segment.object_index, (segment_index, *unit, *translated))
+                        .is_some()
+                    {
+                        return Err(AdapterError::InvalidAnchor(format!(
+                            "PDF 单元 {} 的文本操作重复归属",
+                            unit.id
+                        )));
+                    }
+                }
+            }
+
+            for (op_index, op) in content.operations.iter_mut().enumerate() {
+                match op.operator.as_str() {
+                    "q" => {
+                        font_stack.push((current_font.clone(), current_size.clone()));
+                        continue;
+                    }
+                    "Q" => {
+                        let (font, size) = font_stack.pop().unwrap_or((None, None));
+                        current_font = font;
+                        current_size = size;
+                        continue;
+                    }
+                    "Tf" => {
+                        if let Some(Object::Name(name)) = op.operands.first() {
+                            current_font = Some(name.clone());
+                        }
+                        if let Some(size) = op.operands.get(1) {
+                            current_size = Some(size.clone());
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                let Some(kind) = show_kind(&op.operator) else {
+                    continue;
+                };
+                let Some((segment_index, unit, translated)) = op_units.get(&op_index) else {
+                    continue;
+                };
+                let TextAnchor::Pdf {
+                    ops: anchor_ops, ..
+                } = &unit.anchor
+                else {
+                    continue;
+                };
+                let Some(anchor_op) = anchor_ops.get(*segment_index) else {
+                    return Err(AdapterError::InvalidAnchor(format!(
+                        "PDF 单元 {} 对应的文本操作不存在",
+                        unit.id
+                    )));
+                };
+                let Some(bytes) = op_text_bytes(op, &kind) else {
+                    return Err(AdapterError::InvalidAnchor(format!(
+                        "PDF 单元 {} 对应的文本操作不存在",
+                        unit.id
+                    )));
+                };
+                let codec = current_font
+                    .as_ref()
+                    .and_then(|name| fonts.get(name))
+                    .cloned()
+                    .unwrap_or(FontCodec::Unsupported);
+                let Some(decoded) = codec.decode(&bytes) else {
+                    return Err(AdapterError::InvalidAnchor(format!(
+                        "PDF 单元 {} 的字体编码无法复现原文",
+                        unit.id
+                    )));
+                };
+                if decoded != anchor_op.decoded_full {
+                    return Err(AdapterError::InvalidAnchor(format!(
+                        "PDF 单元 {} 的原文与内容流不一致",
+                        unit.id
+                    )));
+                }
+                if *segment_index > 0 {
+                    // 同一行后续文本操作只清空，避免原文/碎片与译文重叠。
+                    if set_show_text(op, &kind, Vec::new(), true) {
+                        applied_here = true;
+                    }
+                    continue;
+                }
+                attempted_units += 1;
+                let replacement_text = format!(
+                    "{}{}{}",
+                    unit.leading_ws,
+                    single_line(translated),
+                    unit.trailing_ws
+                );
+                if let Some(encoded) = codec.encode(&replacement_text) {
+                    if set_show_text(op, &kind, encoded, false) {
+                        applied_here = true;
+                        patched_units += 1;
+                    }
+                    continue;
+                }
+
+                // 原字体无法表示译文时，使用 PDF 标准替代字体（Helvetica 或
+                // 预定义 CMap 的中文 CID 字体），仅替换字体与文本操作数，
+                // 不改动页面尺寸、图形或其它对象。
+                let base = current_font
+                    .as_ref()
+                    .and_then(|name| base_fonts.get(name))
+                    .map(|v| v.as_slice());
+                let (fallback_kind, encoded) = fallback_encoding(&replacement_text, base);
+                let fallback_name = if let Some((_, existing)) =
+                    fallbacks.iter().find(|(k, _)| *k == fallback_kind)
+                {
+                    existing.clone()
+                } else {
+                    let name = loop {
+                        let candidate = format!("QTF{}", next_fallback_name).into_bytes();
+                        next_fallback_name += 1;
+                        if used_names.insert(candidate.clone()) {
+                            break candidate;
+                        }
+                    };
+                    fallbacks.push((fallback_kind, name.clone()));
+                    name
+                };
+                if set_show_text(op, &kind, encoded, true) {
+                    let size = current_size.clone().unwrap_or(Object::Integer(12));
+                    let prefix = Operation::new("Tf", vec![Object::Name(fallback_name), size]);
+                    let suffix = match (&current_font, &current_size) {
+                        (Some(font), Some(size)) => Some(Operation::new(
+                            "Tf",
+                            vec![Object::Name(font.clone()), size.clone()],
+                        )),
+                        _ => None,
+                    };
+                    insertions.insert(op_index, (Some(prefix), suffix));
+                    applied_here = true;
+                    patched_units += 1;
+                    fallback_units += 1;
+                }
+            }
+
+            if !insertions.is_empty() {
+                let old_ops = std::mem::take(&mut content.operations);
+                let mut rebuilt_ops = Vec::with_capacity(old_ops.len() + insertions.len() * 2);
+                for (idx, op) in old_ops.into_iter().enumerate() {
+                    if let Some((prefix, suffix)) = insertions.remove(&idx) {
+                        if let Some(prefix) = prefix {
+                            rebuilt_ops.push(prefix);
+                        }
+                        rebuilt_ops.push(op);
+                        if let Some(suffix) = suffix {
+                            rebuilt_ops.push(suffix);
+                        }
+                    } else {
+                        rebuilt_ops.push(op);
+                    }
+                }
+                content.operations = rebuilt_ops;
+            }
+            if applied_here {
+                let encoded_content = content.encode().map_err(|e| {
+                    AdapterError::ExportFailed(format!("PDF 内容流编码失败：{}", e))
+                })?;
+                page_updates.push(PageUpdate {
+                    page_id: *page_id,
+                    content: encoded_content,
+                    fallbacks,
+                });
+            }
+        }
+
+        if patched_units == 0 {
+            return Err(AdapterError::ExportFailed(if attempted_units > 0 {
+                "原 PDF 文本对象无法安全写回".to_string()
+            } else {
+                "没有可写回的 PDF 文本对象".to_string()
+            }));
+        }
+
+        let mut created_fonts: HashMap<FallbackKind, ObjectId> = HashMap::new();
+        for update in page_updates {
+            if !update.fallbacks.is_empty() {
+                let mut entries = Vec::new();
+                for (kind, name) in &update.fallbacks {
+                    let id = if let Some(id) = created_fonts.get(kind) {
+                        *id
+                    } else {
+                        let id = create_fallback_font(&mut doc, *kind);
+                        created_fonts.insert(*kind, id);
+                        id
+                    };
+                    entries.push((name.clone(), id));
+                }
+                install_page_font_resources(&mut doc, update.page_id, &entries)?;
+            }
+            let new_id = doc.add_object(Object::Stream(Stream::new(
+                Dictionary::new(),
+                update.content,
+            )));
+            let page = doc
+                .get_dictionary_mut(update.page_id)
+                .map_err(|e| AdapterError::ExportFailed(format!("更新页面失败：{}", e)))?;
+            page.set("Contents", Object::Reference(new_id));
+        }
+
+        let mut out = Vec::new();
+        doc.save_to(&mut out)
+            .map_err(|e| AdapterError::ExportFailed(format!("写入 PDF 失败：{}", e)))?;
+
+        let mut warnings = manifest.warnings.clone();
+        if fallback_units > 0 {
+            warnings.push(DocumentWarning::new(
+                "pdf_fallback_font_used",
+                format!(
+                    "有 {} 个文本单元无法用原字体表示，已改用 PDF 标准替代字体；字体样式与文字宽度可能局部变化",
+                    fallback_units
+                ),
+            ));
+        }
+        Ok(ExportArtifact {
+            extension: manifest.export_extension.clone(),
+            mime_type: manifest.mime_type.clone(),
+            bytes: out,
+            structure_preservation: StructurePreservation::Partial,
+            warnings,
+            stats: super::ExportStats::default_for(units.len()),
+        })
+    }
+
+    fn validate_rebuild(
+        &self,
+        source: &[u8],
+        _manifest: &DocumentManifest,
+        rebuilt: &[u8],
+    ) -> Result<(), AdapterError> {
+        let orig = load_pdf(source)?;
+        let new = load_pdf(rebuilt)?;
+        let orig_pages = orig.get_pages();
+        let new_pages = new.get_pages();
+        if orig_pages.len() != new_pages.len() {
+            return Err(AdapterError::ExportFailed(
+                "导出 PDF 的页数发生变化".to_string(),
+            ));
+        }
+        for ((n1, id1), (n2, id2)) in orig_pages.iter().zip(new_pages.iter()) {
+            if n1 != n2 {
+                return Err(AdapterError::ExportFailed("PDF 页面顺序变化".to_string()));
+            }
+            let _ = page_content(&new, *id2)?;
+            let d1 = orig
+                .get_dictionary(*id1)
+                .map_err(|_| AdapterError::ExportFailed("PDF 源页面对象损坏".to_string()))?;
+            let d2 = new
+                .get_dictionary(*id2)
+                .map_err(|_| AdapterError::ExportFailed("PDF 导出页面对象损坏".to_string()))?;
+            for key in [b"MediaBox".as_slice(), b"CropBox", b"Rotate", b"UserUnit"] {
+                let a = d1.get(key).ok();
+                let b = d2.get(key).ok();
+                if !objects_equivalent(&orig, a, &new, b) {
+                    return Err(AdapterError::ExportFailed(format!(
+                        "PDF 页面属性 {} 发生变化",
+                        String::from_utf8_lossy(key)
+                    )));
+                }
+            }
+            let annotations_orig = annotation_objects(&orig, d1)?;
+            let annotations_new = annotation_objects(&new, d2)?;
+            if annotations_orig.len() != annotations_new.len() {
+                return Err(AdapterError::ExportFailed(
+                    "PDF 注释/链接对象数量发生变化".to_string(),
+                ));
+            }
+            if !annotation_lists_equivalent(&annotations_orig, &annotations_new) {
+                return Err(AdapterError::ExportFailed(
+                    "PDF 注释/链接对象内容发生变化".to_string(),
+                ));
+            }
+        }
+        let outlines_orig = outline_object(&orig);
+        let outlines_new = outline_object(&new);
+        let outlines_equal = match (&outlines_orig, &outlines_new) {
+            (Some(a), Some(b)) => values_numerically_equal(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !outlines_equal {
+            return Err(AdapterError::ExportFailed(
+                "PDF 书签/大纲发生变化".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn export_extension(&self, source_name: &str) -> Option<String> {
+        let ext = super::extension_of(source_name);
+        if ext.is_empty() {
+            Some("pdf".to_string())
+        } else {
+            Some(ext)
+        }
+    }
+}
+
+fn objects_equivalent(
+    a_doc: &Document,
+    a: Option<&Object>,
+    b_doc: &Document,
+    b: Option<&Object>,
+) -> bool {
+    let resolve = |doc: &Document, obj: Option<&Object>| -> Option<Object> {
+        let obj = obj?;
+        doc.dereference(obj).ok().map(|(_, value)| value.clone())
+    };
+    match (resolve(a_doc, a), resolve(b_doc, b)) {
+        (Some(x), Some(y)) => values_numerically_equal(&x, &y),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn annotation_lists_equivalent(a: &[Object], b: &[Object]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| values_numerically_equal(x, y))
+}
+
+/// PDF 数字写回再解析时 0.0 常变成整数 0；结构校验按数值语义比较，
+/// 避免把等价数字误报成版式变化。
+fn values_numerically_equal(a: &Object, b: &Object) -> bool {
+    match (a, b) {
+        (Object::Integer(x), Object::Integer(y)) => x == y,
+        (Object::Real(x), Object::Real(y)) => {
+            let scale = 1.0 + x.abs().max(y.abs());
+            (x - y).abs() <= 1e-5 * scale
+        }
+        (Object::Integer(x), Object::Real(y)) | (Object::Real(y), Object::Integer(x)) => {
+            let xf = *x as f64;
+            let yf = *y as f64;
+            let scale = 1.0 + xf.abs().max(yf.abs());
+            (xf - yf).abs() <= 1e-5 * scale
+        }
+        (Object::Array(xs), Object::Array(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys.iter())
+                    .all(|(x, y)| values_numerically_equal(x, y))
+        }
+        (Object::Dictionary(xs), Object::Dictionary(ys)) => {
+            xs.len() == ys.len()
+                && xs.iter().all(|(key, x)| {
+                    ys.get(key)
+                        .map(|y| values_numerically_equal(x, y))
+                        .unwrap_or(false)
+                })
+        }
+        (Object::String(xs, fx), Object::String(ys, fy)) => xs == ys && fx == fy,
+        _ => a == b,
+    }
+}
+
+fn annotation_objects(doc: &Document, page: &Dictionary) -> Result<Vec<Object>, AdapterError> {
+    let array = match page.get(b"Annots") {
+        Ok(Object::Array(arr)) => arr.clone(),
+        Ok(Object::Reference(id)) => match doc.get_object(*id) {
+            Ok(Object::Array(arr)) => arr.clone(),
+            _ => return Ok(Vec::new()),
+        },
+        _ => return Ok(Vec::new()),
+    };
+    let mut out = Vec::with_capacity(array.len());
+    for item in array {
+        match item {
+            Object::Reference(id) => {
+                let reference = Object::Reference(id);
+                let (_, value) = doc
+                    .dereference(&reference)
+                    .map_err(|_| AdapterError::ExportFailed("PDF 注释对象损坏".to_string()))?;
+                out.push(value.clone());
+            }
+            other => out.push(other),
+        }
+    }
+    Ok(out)
+}
+
+fn outline_object(doc: &Document) -> Option<Object> {
+    let root = doc.trailer.get(b"Root").ok()?;
+    let (_, catalog) = doc.dereference(root).ok()?;
+    let outlines = catalog.as_dict().ok()?.get(b"Outlines").ok()?;
+    doc.dereference(outlines).ok().map(|(_, v)| v.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{StructuredDocument, UnitResult};
+
+    fn build_pdf(content: &str) -> Vec<u8> {
+        let objects: Vec<String> = vec![
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R >>\nendobj\n".to_string(),
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Rotate 0 /Annots [7 0 R] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n".to_string(),
+            "4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n".to_string(),
+            format!(
+                "5 0 obj\n<< /Length {} >>\nstream\n{}\nendstream\nendobj\n",
+                content.len(),
+                content
+            ),
+            "6 0 obj\n<< /Type /Outlines /First 8 0 R /Last 8 0 R /Count 1 >>\nendobj\n".to_string(),
+            "7 0 obj\n<< /Type /Annot /Subtype /Link /Rect [72 700 200 730] /Border [0 0 0] /A << /S /URI /URI (https://example.invalid/doc) >> >>\nendobj\n".to_string(),
+            "8 0 obj\n<< /Title (Chapter One) /Parent 6 0 R /Dest [3 0 R /Fit] >>\nendobj\n".to_string(),
+        ];
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for obj in &objects {
+            offsets.push(out.len());
+            out.extend_from_slice(obj.as_bytes());
+        }
+        let xref_pos = out.len();
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+        );
+        for off in offsets {
+            out.extend_from_slice(format!("{:010} 00000 n \n", off).as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+                objects.len() + 1,
+                xref_pos
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn pdf_digital_text_round_trip_preserves_page_boxes() {
+        let pdf = build_pdf("BT /F1 12 Tf 72 720 Td (Hello PDF) Tj ET");
+        let doc = StructuredDocument::analyze(&pdf, "sample.pdf").unwrap();
+        assert_eq!(
+            doc.manifest.capabilities.structure_preservation,
+            super::StructurePreservation::Partial
+        );
+        assert_eq!(doc.units.len(), 1);
+        assert_eq!(doc.units[0].source_text, "Hello PDF");
+        let results = vec![UnitResult::done(&doc.units[0], "Bonjour PDF")];
+        let artifact = doc.rebuild(&results).unwrap();
+        let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        assert_eq!(out.units[0].source_text, "Bonjour PDF");
+        // 页面尺寸/旋转未变
+        let orig_doc = lopdf::Document::load_mem(&pdf).unwrap();
+        let new_doc = lopdf::Document::load_mem(&artifact.bytes).unwrap();
+        let op = orig_doc.get_dictionary(orig_doc.get_pages()[&1]).unwrap();
+        let np = new_doc.get_dictionary(new_doc.get_pages()[&1]).unwrap();
+        assert_eq!(op.get(b"MediaBox").unwrap(), np.get(b"MediaBox").unwrap());
+    }
+
+    #[test]
+    fn pdf_scan_without_text_is_rejected() {
+        let pdf = build_pdf("BT /F1 12 Tf ET");
+        let err = StructuredDocument::analyze(&pdf, "scan.pdf").unwrap_err();
+        assert_eq!(err, super::AdapterError::ScannedDocument);
+    }
+
+    #[test]
+    fn pdf_reports_signature_and_pages_without_text() {
+        use lopdf::{Dictionary, Object, StringFormat};
+
+        let pdf = build_pdf("BT /F1 12 Tf 72 720 Td (Signed Hello) Tj ET");
+        let mut doc = lopdf::Document::load_mem(&pdf).unwrap();
+
+        let mut sig = Dictionary::new();
+        sig.set("Type", Object::Name(b"Sig".to_vec()));
+        sig.set(
+            "ByteRange",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(10),
+                Object::Integer(20),
+                Object::Integer(10),
+            ]),
+        );
+        sig.set(
+            "Contents",
+            Object::String(vec![0u8; 8], StringFormat::Hexadecimal),
+        );
+        let sig_id = doc.add_object(Object::Dictionary(sig));
+
+        let mut acro = Dictionary::new();
+        acro.set("Fields", Object::Array(vec![Object::Reference(sig_id)]));
+        acro.set("SigFlags", Object::Integer(3));
+        doc.catalog_mut()
+            .unwrap()
+            .set("AcroForm", Object::Dictionary(acro));
+
+        // 第二页没有任何文本/字体操作，模拟纯图片页或空白页。
+        let mut blank = Dictionary::new();
+        blank.set("Type", Object::Name(b"Page".to_vec()));
+        blank.set("Parent", Object::Reference((2, 0)));
+        blank.set(
+            "MediaBox",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(612),
+                Object::Integer(792),
+            ]),
+        );
+        blank.set("Resources", Object::Dictionary(Dictionary::new()));
+        let blank_id = doc.add_object(Object::Dictionary(blank));
+        {
+            let pages = doc.get_dictionary_mut((2, 0)).unwrap();
+            pages.set(
+                "Kids",
+                Object::Array(vec![Object::Reference((3, 0)), Object::Reference(blank_id)]),
+            );
+            pages.set("Count", Object::Integer(2));
+        }
+
+        let mut signed_bytes = Vec::new();
+        doc.save_to(&mut signed_bytes).unwrap();
+
+        let analyzed = StructuredDocument::analyze(&signed_bytes, "signed.pdf").unwrap();
+        assert_eq!(analyzed.units.len(), 1);
+        assert!(analyzed
+            .manifest
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_signature_detected"));
+        assert!(analyzed
+            .manifest
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_pages_without_text"));
+
+        let results = vec![UnitResult::done(&analyzed.units[0], "Hallo")];
+        let artifact = analyzed.rebuild(&results).unwrap();
+        assert!(artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_signature_detected"));
+    }
+
+    #[test]
+    fn pdf_line_grouping_combines_adjacent_ops_and_clears_remainder() {
+        let pdf = build_pdf("BT /F1 12 Tf 72 720 Td (Hel) Tj 10 0 Td (lo) Tj ET");
+        let doc = StructuredDocument::analyze(&pdf, "grouped.pdf").unwrap();
+        assert_eq!(doc.units.len(), 1);
+        assert_eq!(doc.units[0].source_text, "Hello");
+        match &doc.units[0].anchor {
+            super::TextAnchor::Pdf { ops, .. } => assert_eq!(ops.len(), 2),
+            other => panic!("锚点类型错误：{:?}", other),
+        }
+        let results = vec![UnitResult::done(&doc.units[0], "Hallo")];
+        let artifact = doc.rebuild(&results).unwrap();
+        let reanalyzed = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        assert_eq!(reanalyzed.units.len(), 1);
+        assert_eq!(reanalyzed.units[0].source_text, "Hallo");
+    }
+
+    #[test]
+    fn pdf_cjk_translation_uses_standard_fallback_font() {
+        let pdf = build_pdf("BT /F1 12 Tf (Hello) Tj ET");
+        let doc = StructuredDocument::analyze(&pdf, "sample.pdf").unwrap();
+        let results = vec![UnitResult::done(&doc.units[0], "你好世界")];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert_eq!(artifact.stats.translated_units, 1);
+        assert!(artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_fallback_font_used"));
+        let reanalyzed = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        assert!(reanalyzed
+            .units
+            .iter()
+            .any(|u| u.source_text.contains("你好世界")));
+        let orig = lopdf::Document::load_mem(&pdf).unwrap();
+        let new = lopdf::Document::load_mem(&artifact.bytes).unwrap();
+        let orig_box = orig
+            .get_dictionary(orig.get_pages()[&1])
+            .unwrap()
+            .get(b"MediaBox")
+            .unwrap()
+            .clone();
+        let new_box = new
+            .get_dictionary(new.get_pages()[&1])
+            .unwrap()
+            .get(b"MediaBox")
+            .unwrap()
+            .clone();
+        assert_eq!(orig_box, new_box);
+    }
+
+    #[test]
+    fn pdf_latin_translation_falls_back_to_helvetica_when_original_font_lacks_glyphs() {
+        let mut raw = lopdf::Document::load_mem(&build_pdf("BT /F1 12 Tf (Hello) Tj ET")).unwrap();
+        let font = raw.get_object_mut((4, 0)).unwrap().as_dict_mut().unwrap();
+        font.set(
+            "Encoding",
+            lopdf::Object::Name(b"MacRomanEncoding".to_vec()),
+        );
+        let mut pdf = Vec::new();
+        raw.save_to(&mut pdf).unwrap();
+        let doc = StructuredDocument::analyze(&pdf, "sample.pdf").unwrap();
+        // MacRoman 原字体不能表示 Š，但 WinAnsi 可以，应回退到 Helvetica。
+        let results = vec![UnitResult::done(&doc.units[0], "Bonjour Š")];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_fallback_font_used"));
+        let reanalyzed = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        assert!(reanalyzed
+            .units
+            .iter()
+            .any(|u| u.source_text.contains("Bonjour Š")));
+    }
+
+    #[test]
+    fn pdf_preserves_links_annotations_and_bookmarks() {
+        let pdf = build_pdf("BT /F1 12 Tf 72 720 Td (Hello PDF) Tj ET");
+        let doc = StructuredDocument::analyze(&pdf, "annotated.pdf").unwrap();
+        let results = vec![UnitResult::done(&doc.units[0], "Bonjour PDF")];
+        let artifact = doc.rebuild(&results).unwrap();
+        let orig = lopdf::Document::load_mem(&pdf).unwrap();
+        let new = lopdf::Document::load_mem(&artifact.bytes).unwrap();
+        let page_orig = orig.get_dictionary(orig.get_pages()[&1]).unwrap();
+        let page_new = new.get_dictionary(new.get_pages()[&1]).unwrap();
+        assert_eq!(
+            super::annotation_objects(&orig, page_orig).unwrap(),
+            super::annotation_objects(&new, page_new).unwrap(),
+            "链接注释必须原样保留"
+        );
+        let annots = super::annotation_objects(&new, page_new).unwrap();
+        let link = annots[0].as_dict().unwrap();
+        let action = link.get(b"A").unwrap().as_dict().unwrap();
+        match action.get(b"URI").unwrap() {
+            super::Object::String(bytes, _) => {
+                assert_eq!(bytes, b"https://example.invalid/doc")
+            }
+            other => panic!("URI 应为字符串：{:?}", other),
+        }
+        let outlines = super::outline_object(&new).unwrap();
+        assert_eq!(outlines, super::outline_object(&orig).unwrap());
+        assert_eq!(page_new.get(b"Rotate").unwrap().as_i64().unwrap(), 0);
+        let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        assert_eq!(out.units[0].source_text, "Bonjour PDF");
+    }
+
+    #[test]
+    fn pdf_tj_array_is_aggregated_and_rewritten() {
+        let pdf = build_pdf("BT /F1 12 Tf [(Hel) -20 (lo)] TJ ET");
+        let doc = StructuredDocument::analyze(&pdf, "kerning.pdf").unwrap();
+        assert_eq!(doc.units.len(), 1);
+        assert_eq!(doc.units[0].source_text, "Hello");
+        let results = vec![UnitResult::done(&doc.units[0], "Hallo")];
+        let artifact = doc.rebuild(&results).unwrap();
+        let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        assert_eq!(out.units[0].source_text, "Hallo");
+    }
+}

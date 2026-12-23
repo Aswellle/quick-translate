@@ -10,8 +10,13 @@
 // 暂停可续传、失败段可单独重试」。把文稿塞进 coordinator 会让两种语义
 // 互相污染，因此文稿任务有独立的任务身份与代际。
 
+use std::sync::Arc;
+
 use serde::Serialize;
 
+use crate::domain::document_adapter::{
+    AdapterError, ExportArtifact, StructuredDocument, UnitResult, UnitResultStatus,
+};
 use crate::system::translation::request::MAX_TEXT_CHARS;
 
 /// 单个分段的目标字符上限（Unicode scalar values）。
@@ -535,6 +540,10 @@ pub struct DocumentJob {
     pub target_lang: String,
     /// 显式源语言（None = 自动检测）。
     pub source_lang: Option<String>,
+    /// 结构保留文档（导入时分析，仅存进程内存；None 表示纯文本任务）。
+    pub structured: Option<Arc<StructuredDocument>>,
+    /// 导入源文件路径（仅用于导出时防止覆盖源文件；不向前端回传）。
+    pub source_path: Option<std::path::PathBuf>,
 }
 
 impl DocumentJob {
@@ -554,7 +563,25 @@ impl DocumentJob {
             file_name,
             target_lang,
             source_lang,
+            structured: None,
+            source_path: None,
         }
+    }
+
+    /// 由结构化文档与逐单元分段规格创建任务。
+    pub fn new_structured(
+        id: String,
+        file_name: String,
+        target_lang: String,
+        source_lang: Option<String>,
+        specs: Vec<SegmentSpec>,
+        structured: Arc<StructuredDocument>,
+        source_path: Option<std::path::PathBuf>,
+    ) -> Self {
+        let mut job = Self::new(id, file_name, target_lang, source_lang, specs);
+        job.structured = Some(structured);
+        job.source_path = source_path;
+        job
     }
 
     /// 递增 revision（每次可观测状态变化都要调用）。
@@ -753,11 +780,53 @@ impl DocumentJob {
         Ok(())
     }
 
+    /// 把分段结果映射为结构单元的翻译结果（顺序与后续重试状态保持稳定）。
+    pub fn unit_results(&self) -> Vec<UnitResult> {
+        let Some(structured) = self.structured.as_ref() else {
+            return Vec::new();
+        };
+        structured
+            .units
+            .iter()
+            .enumerate()
+            .filter_map(|(i, unit)| {
+                let seg = self.segments.get(i)?;
+                match seg.status {
+                    SegmentStatus::Done => seg
+                        .translated_text
+                        .as_ref()
+                        .filter(|t| !t.trim().is_empty())
+                        .map(|t| UnitResult::done(unit, t.clone()))
+                        .or_else(|| Some(UnitResult::retained(unit, UnitResultStatus::Retained))),
+                    SegmentStatus::Failed => {
+                        Some(UnitResult::retained(unit, UnitResultStatus::Failed))
+                    }
+                    _ => Some(UnitResult::retained(unit, UnitResultStatus::Retained)),
+                }
+            })
+            .collect()
+    }
+
+    /// 生成结构保留导出产物；纯文本任务返回 None。
+    pub fn build_structured_export(&self) -> Option<Result<ExportArtifact, AdapterError>> {
+        let structured = self.structured.as_ref()?;
+        let results = self.unit_results();
+        if results.len() != structured.units.len() {
+            return Some(Err(AdapterError::InvalidAnchor(
+                "任务分段与文档单元数量不一致".to_string(),
+            )));
+        }
+        Some(structured.rebuild(&results))
+    }
+
     /// 汇总为可导出的全文。
     ///
     /// Partial 状态下，未翻译段回填原文并附加显式标记，避免用户误以为
     /// 那部分已经译好。
     pub fn render_export(&self) -> String {
+        if let Some(structured) = self.structured.as_ref() {
+            return structured.render_plain_export(&self.unit_results());
+        }
         let mut out = String::new();
         for (i, seg) in self.segments.iter().enumerate() {
             if i > 0 {
@@ -792,6 +861,25 @@ impl DocumentJob {
             progress: self.progress_percent(),
             file_name: self.file_name.clone(),
             target_lang: self.target_lang.clone(),
+            format: self.structured.as_ref().map(|s| s.manifest.format.clone()),
+            export_extension: self
+                .structured
+                .as_ref()
+                .map(|s| s.manifest.export_extension.clone()),
+            structure_preservation: self
+                .structured
+                .as_ref()
+                .map(|s| s.manifest.capabilities.structure_preservation),
+            supports_same_format_export: self
+                .structured
+                .as_ref()
+                .map(|s| s.manifest.capabilities.supports_same_format_export)
+                .unwrap_or(false),
+            warnings: self
+                .structured
+                .as_ref()
+                .map(|s| s.manifest.warnings.clone())
+                .unwrap_or_default(),
         }
     }
 }
@@ -809,6 +897,15 @@ pub struct JobSnapshot {
     pub progress: u32,
     pub file_name: String,
     pub target_lang: String,
+    /// 结构保留格式标识（纯文本任务为 None）。
+    pub format: Option<String>,
+    /// 后端控制的导出扩展名（不含点）。
+    pub export_extension: Option<String>,
+    /// 结构保留等级（snake_case：structure_preserved / partial / text_only）。
+    pub structure_preservation: Option<crate::domain::document_adapter::StructurePreservation>,
+    pub supports_same_format_export: bool,
+    /// 导入时确定的已知版式限制提示。
+    pub warnings: Vec<crate::domain::document_adapter::DocumentWarning>,
 }
 
 #[cfg(test)]
@@ -1242,6 +1339,58 @@ mod tests {
         assert_eq!(snap.done, 1);
         assert_eq!(snap.progress, 50);
         assert!(snap.done <= snap.translatable);
+    }
+
+    #[test]
+    fn structured_job_exports_same_format_and_retains_failed_units() {
+        use crate::domain::document_adapter::StructuredDocument;
+        use std::sync::Arc;
+        let source = b"# Title\n\nBody paragraph\n\n```\ncode()\n```\n";
+        let structured =
+            Arc::new(StructuredDocument::analyze(source, "note.md").expect("解析 Markdown"));
+        let specs: Vec<SegmentSpec> = structured
+            .units
+            .iter()
+            .map(|u| SegmentSpec {
+                kind: SegmentKind::Translate,
+                text: u.source_text.clone(),
+            })
+            .collect();
+        let mut job = DocumentJob::new_structured(
+            "job-md".into(),
+            "note.md".into(),
+            "zh".into(),
+            None,
+            specs,
+            structured.clone(),
+            None,
+        );
+        let snap = job.snapshot();
+        assert_eq!(snap.format.as_deref(), Some("md"));
+        assert_eq!(snap.export_extension.as_deref(), Some("md"));
+        assert!(snap.supports_same_format_export);
+        assert_eq!(snap.translatable, 2);
+
+        job.mark_running();
+        job.mark_segment_done(0, "标题".into(), None);
+        job.mark_segment_failed(1, "TIMEOUT".into());
+        job.settle();
+        assert_eq!(job.state, JobState::Partial);
+        let artifact = job
+            .build_structured_export()
+            .expect("结构化任务应返回产物")
+            .expect("部分完成仍可导出");
+        assert_eq!(artifact.extension, "md");
+        assert_eq!(artifact.stats.translated_units, 1);
+        assert_eq!(artifact.stats.failed_units, 1);
+        assert!(artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "untranslated_retained"));
+        let out = String::from_utf8(artifact.bytes).unwrap();
+        assert!(out.contains("# 标题"));
+        assert!(out.contains("Body paragraph"), "失败单元必须保留原文");
+        assert!(out.contains("```\ncode()\n```"), "代码块必须原样保留");
     }
 
     #[test]

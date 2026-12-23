@@ -1,9 +1,10 @@
 // src-tauri/src/domain/document_import.rs
-// 文档导入适配层：把 TXT / Markdown / DOCX / PDF 的字节解析成纯文本。
+// 文档导入适配层：把 TXT / Markdown / DOCX / PDF / HTML / EPUB / ODT / RTF /
+// PPTX / XLSX 的字节解析成纯文本。
 //
 // 设计边界：
-//   - 只做「提取文本」，不保留原版式。DOCX 的样式、PDF 的版面坐标一律
-//     丢弃 —— 用户要的是译文，不是复刻文档外观。
+//   - 只做「提取文本」，不保留原版式。DOCX 的样式、PDF 的版面坐标、HTML 的
+//     标签与 Office 文档的表格排版一律丢弃 —— 用户要的是译文，不是复刻文档外观。
 //   - 所有解析都在资源上限内进行：压缩包条目数、解压后总字节、XML 节点
 //     深度与实体展开都由本模块自己卡死，不依赖调用方。
 //   - 失败返回结构化错误，绝不 panic —— 一个畸形文件不能让进程崩溃。
@@ -11,18 +12,28 @@
 // 为什么放在 domain 而不是 command：解析是纯逻辑（输入字节、输出文本），
 // 不碰 Tauri 也不需要 AppState，放这里能被单元测试完整覆盖。
 
+use std::collections::HashMap;
 use std::io::Read;
 
 use crate::domain::document::{SegmentError, MAX_DOCUMENT_CHARS};
 
+mod epub;
+mod html;
+mod odf;
+mod ooxml;
+mod rtf;
+
 /// 导入允许的最大原始文件字节数。
 pub const MAX_IMPORT_BYTES: u64 = 32 * 1024 * 1024;
 
-/// DOCX 解压后允许的最大总字节数（防 zip bomb）。
-const MAX_DOCX_UNCOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
+/// 压缩包解压后允许的最大总字节数（防 zip bomb）。
+pub(super) const MAX_ARCHIVE_UNCOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
 
-/// DOCX 允许的最大条目数。
-const MAX_DOCX_ENTRIES: usize = 4096;
+/// 压缩包允许的最大条目数。
+pub(super) const MAX_ARCHIVE_ENTRIES: usize = 4096;
+
+/// 压缩包读取器别名（输入是内存字节，无需文件系统）。
+pub(super) type ZipBytes<'a> = zip::ZipArchive<std::io::Cursor<&'a [u8]>>;
 
 /// 导入错误。与 SegmentError 分开：这是「文件读不出来」，那是「文本没法分段」。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,7 +60,7 @@ impl std::fmt::Display for ImportError {
             ImportError::UnsupportedFormat { ext } => {
                 write!(
                     f,
-                    "不支持的文件格式：.{}（支持 txt/md/markdown/docx/pdf）",
+                    "不支持的文件格式：.{}（支持 txt/md/docx/pdf/html/epub/odt/rtf/pptx/xlsx）",
                     ext
                 )
             }
@@ -85,6 +96,12 @@ pub enum DocFormat {
     Markdown,
     Docx,
     Pdf,
+    Html,
+    Epub,
+    Odt,
+    Rtf,
+    Pptx,
+    Xlsx,
 }
 
 impl DocFormat {
@@ -92,9 +109,15 @@ impl DocFormat {
     pub fn from_extension(ext: &str) -> Option<Self> {
         match ext.trim_start_matches('.').to_ascii_lowercase().as_str() {
             "txt" | "text" | "log" => Some(DocFormat::PlainText),
-            "md" | "markdown" => Some(DocFormat::Markdown),
-            "docx" => Some(DocFormat::Docx),
+            "md" | "markdown" | "mdown" | "mkd" => Some(DocFormat::Markdown),
+            "docx" | "docm" | "dotx" => Some(DocFormat::Docx),
             "pdf" => Some(DocFormat::Pdf),
+            "html" | "htm" | "xhtml" => Some(DocFormat::Html),
+            "epub" => Some(DocFormat::Epub),
+            "odt" => Some(DocFormat::Odt),
+            "rtf" => Some(DocFormat::Rtf),
+            "pptx" | "pptm" | "ppsx" | "potx" => Some(DocFormat::Pptx),
+            "xlsx" | "xlsm" | "xltx" => Some(DocFormat::Xlsx),
             _ => None,
         }
     }
@@ -109,7 +132,7 @@ impl DocFormat {
 
     /// 是否是有损格式（导出不保留原版式）。
     pub fn is_lossy(self) -> bool {
-        matches!(self, DocFormat::Docx | DocFormat::Pdf)
+        !matches!(self, DocFormat::PlainText | DocFormat::Markdown)
     }
 }
 
@@ -170,6 +193,36 @@ pub fn import_document(bytes: &[u8], file_name: &str) -> Result<ImportedDocument
                 page_count: Some(pages),
             }
         }
+        DocFormat::Html => ImportedDocument {
+            text: html::extract_html_bytes(bytes)?,
+            format,
+            page_count: None,
+        },
+        DocFormat::Epub => ImportedDocument {
+            text: epub::extract_epub_text(bytes)?,
+            format,
+            page_count: None,
+        },
+        DocFormat::Odt => ImportedDocument {
+            text: odf::extract_odt_text(bytes)?,
+            format,
+            page_count: None,
+        },
+        DocFormat::Rtf => ImportedDocument {
+            text: rtf::extract_rtf_text(bytes)?,
+            format,
+            page_count: None,
+        },
+        DocFormat::Pptx => ImportedDocument {
+            text: ooxml::extract_pptx_text(bytes)?,
+            format,
+            page_count: None,
+        },
+        DocFormat::Xlsx => ImportedDocument {
+            text: ooxml::extract_xlsx_text(bytes)?,
+            format,
+            page_count: None,
+        },
     };
 
     // 字符数上限在这里再验一次：解析前的字节上限防不住「小字节、多字符」
@@ -185,11 +238,11 @@ pub fn import_document(bytes: &[u8], file_name: &str) -> Result<ImportedDocument
 
 /// 文本解码：UTF-8（含 BOM）与 UTF-16（含 BOM）之外一律明确报错。
 ///
-/// **不做 lossy 兜底，也不猜 GBK**：`String::from_utf8_lossy` 会把整份
-/// GBK 文本变成满屏替换字符，而依赖树里没有编码库，手写 GBK 表会让
-/// 源码膨胀数百 KB 且覆盖不全。与其悄悄输出一屏乱码，不如告诉用户
-/// 「请另存为 UTF-8」—— 这是诚实的行为。
-fn decode_text(bytes: &[u8]) -> Result<String, ImportError> {
+/// **纯文本不做 lossy 兜底，也不猜 GBK**：`String::from_utf8_lossy` 会把整份
+/// GBK 文本变成满屏替换字符。与其悄悄输出一屏乱码，不如告诉用户
+/// 「请另存为 UTF-8」—— 这是诚实的行为。旧式编码只在文档自身**明确声明**
+/// 时按声明解码（HTML 的 charset、RTF 的 `\ansicpg`）。
+pub(super) fn decode_text(bytes: &[u8]) -> Result<String, ImportError> {
     if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
         let (text, had_errors) = decode_utf16_with_bom(bytes);
         if had_errors {
@@ -235,30 +288,27 @@ fn decode_utf16_with_bom(bytes: &[u8]) -> (String, bool) {
     }
 }
 
-// ── DOCX ────────────────────────────────────────────────────────────────
+// ── 压缩包公共工具 ──────────────────────────────────────────────────────
 
-/// 从 DOCX（zip + XML）提取正文文本。
+/// 打开 zip 并做一次资源审计（条目数、声明解压体积、路径穿越）。
 ///
-/// 只读 `word/document.xml`，按 `<w:p>` 段落切分、`<w:t>` 取文本、
-/// `<w:tab>`/`<w:br>` 还原空白。表格单元格的文本自然落在段落里，
-/// 不需要额外处理。
-fn extract_docx_text(bytes: &[u8]) -> Result<String, ImportError> {
-    let cursor = std::io::Cursor::new(bytes);
-    let mut archive = zip::ZipArchive::new(cursor)
-        .map_err(|e| ImportError::MalformedArchive(format!("不是有效的 DOCX：{}", e)))?;
+/// 先看声明体积再解压，是防 zip bomb 的关键。DOCX / EPUB / ODT / PPTX /
+/// XLSX 共用这一套上限，避免每种格式各自漏一个检查。
+pub(super) fn open_zip<'a>(bytes: &'a [u8], label: &str) -> Result<ZipBytes<'a>, ImportError> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .map_err(|e| ImportError::MalformedArchive(format!("不是有效的 {}：{}", label, e)))?;
 
-    if archive.len() > MAX_DOCX_ENTRIES {
+    if archive.len() > MAX_ARCHIVE_ENTRIES {
         return Err(ImportError::ArchiveLimitExceeded);
     }
 
-    // 先做一遍体积审计，再解压 —— 防 zip bomb 的关键是「先看声明体积」
     let mut total_uncompressed: u64 = 0;
     for i in 0..archive.len() {
         let entry = archive
             .by_index(i)
             .map_err(|e| ImportError::MalformedArchive(e.to_string()))?;
         total_uncompressed = total_uncompressed.saturating_add(entry.size());
-        if total_uncompressed > MAX_DOCX_UNCOMPRESSED_BYTES {
+        if total_uncompressed > MAX_ARCHIVE_UNCOMPRESSED_BYTES {
             return Err(ImportError::ArchiveLimitExceeded);
         }
         // 路径穿越防御：条目名不得含 `..` 或以分隔符开头
@@ -270,22 +320,192 @@ fn extract_docx_text(bytes: &[u8]) -> Result<String, ImportError> {
             )));
         }
     }
+    Ok(archive)
+}
 
-    let mut xml = String::new();
-    {
-        let mut doc = archive
-            .by_name("word/document.xml")
-            .map_err(|_| ImportError::MalformedArchive("缺少 word/document.xml".to_string()))?;
-        // 只读声明大小 + 余量，避免被谎报大小的条目撑爆
-        let mut limited = doc.by_ref().take(MAX_DOCX_UNCOMPRESSED_BYTES + 1);
-        limited
-            .read_to_string(&mut xml)
-            .map_err(|e| ImportError::MalformedArchive(format!("读取正文失败：{}", e)))?;
-        if xml.len() as u64 > MAX_DOCX_UNCOMPRESSED_BYTES {
-            return Err(ImportError::ArchiveLimitExceeded);
+/// 读取单个压缩包条目；读取量以声明上限 + 1 截断，防止谎报大小的条目。
+pub(super) fn read_zip_bytes(
+    archive: &mut ZipBytes<'_>,
+    name: &str,
+    missing_msg: &str,
+) -> Result<Vec<u8>, ImportError> {
+    let mut file = archive
+        .by_name(name)
+        .map_err(|_| ImportError::MalformedArchive(missing_msg.to_string()))?;
+    let mut buf = Vec::new();
+    let mut limited = file.by_ref().take(MAX_ARCHIVE_UNCOMPRESSED_BYTES + 1);
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| ImportError::MalformedArchive(format!("读取 {} 失败：{}", name, e)))?;
+    if buf.len() as u64 > MAX_ARCHIVE_UNCOMPRESSED_BYTES {
+        return Err(ImportError::ArchiveLimitExceeded);
+    }
+    Ok(buf)
+}
+
+/// 读取文本型条目（UTF-8 / UTF-16）。
+pub(super) fn read_zip_text(
+    archive: &mut ZipBytes<'_>,
+    name: &str,
+    missing_msg: &str,
+) -> Result<String, ImportError> {
+    let bytes = read_zip_bytes(archive, name, missing_msg)?;
+    decode_text(&bytes)
+}
+
+/// 把压缩包内的相对路径解析成规范条目名。
+///
+/// `base_dir` 是引用方所在目录（如 OPF 所在目录、`ppt`、`xl`）。
+/// 处理 `..`/`.`、绝对路径与前缀百分号编码；解析失败返回 None，
+/// 调用方据此报结构损坏，而不是拿可疑路径去查 zip。
+pub(super) fn resolve_zip_path(base_dir: &str, target: &str) -> Option<String> {
+    let target = target.split('#').next().unwrap_or("");
+    let target = target.split('?').next().unwrap_or("");
+    let decoded = percent_decode(target).unwrap_or_else(|| target.to_string());
+    let decoded = decoded.replace('\\', "/");
+    let mut parts: Vec<&str> = if decoded.starts_with('/') {
+        Vec::new()
+    } else {
+        base_dir
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+            .collect()
+    };
+    for segment in decoded.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
         }
     }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
 
+fn percent_decode(input: &str) -> Option<String> {
+    if !input.contains('%') {
+        return Some(input.to_string());
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            if let Ok(value) = u8::from_str_radix(hex, 16) {
+                out.push(value);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+/// 解析关系表 XML（`*.rels`）：Id → Target。
+pub(super) fn parse_relationships(xml: &str) -> Result<HashMap<String, String>, ImportError> {
+    use quick_xml::events::Event;
+    use quick_xml::Reader;
+
+    let mut map = HashMap::new();
+    let mut reader = Reader::from_str(xml);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                if local_name(e.name().as_ref()) == b"Relationship" {
+                    if let (Some(id), Some(target)) = (xml_attr(&e, b"Id"), xml_attr(&e, b"Target"))
+                    {
+                        map.insert(id, target);
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => {
+                return Err(ImportError::ParseFailed(format!("XML 解析失败：{}", e)));
+            }
+            _ => {}
+        }
+    }
+    Ok(map)
+}
+
+/// 读取 XML 元素的属性值（按本地名匹配，已做实体反转义）。
+pub(super) fn xml_attr(e: &quick_xml::events::BytesStart<'_>, local: &[u8]) -> Option<String> {
+    for attr in e.attributes().flatten() {
+        if local_name(attr.key.as_ref()) == local {
+            if let Ok(value) = attr.unescape_value() {
+                return Some(value.into_owned());
+            }
+        }
+    }
+    None
+}
+
+/// 解码并反转义 quick-xml 的文本事件；未知实体保留原文。
+pub(super) fn xml_text(e: &quick_xml::events::BytesText<'_>) -> Result<String, ImportError> {
+    let decoded = e
+        .decode()
+        .map_err(|err| ImportError::ParseFailed(format!("文本解码失败：{}", err)))?;
+    match quick_xml::escape::unescape(&decoded) {
+        Ok(text) => Ok(text.into_owned()),
+        Err(_) => Ok(decoded.into_owned()),
+    }
+}
+
+/// 还原 quick-xml 的实体引用事件（`&amp;` / `&#20320;`）；未知实体保留原文。
+pub(super) fn xml_ref(e: &quick_xml::events::BytesRef<'_>) -> Result<String, ImportError> {
+    let decoded = e
+        .decode()
+        .map_err(|err| ImportError::ParseFailed(format!("文本解码失败：{}", err)))?;
+    if let Some(ch) = e
+        .resolve_char_ref()
+        .map_err(|err| ImportError::ParseFailed(format!("实体解析失败：{}", err)))?
+    {
+        return Ok(ch.to_string());
+    }
+    let value = match decoded.as_ref() {
+        "amp" => "&",
+        "lt" => "<",
+        "gt" => ">",
+        "quot" => "\"",
+        "apos" => "'",
+        other => return Ok(format!("&{};", other)),
+    };
+    Ok(value.to_string())
+}
+
+/// 从关系元素的 `*:id` 属性取关系 ID（兼容任意命名空间前缀）。
+pub(super) fn relationship_id(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
+    for attr in e.attributes().flatten() {
+        let key = attr.key.as_ref();
+        if let Some(idx) = key.iter().rposition(|b| *b == b':') {
+            if &key[idx + 1..] == b"id" {
+                if let Ok(value) = attr.unescape_value() {
+                    return Some(value.into_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+// ── DOCX ────────────────────────────────────────────────────────────────
+
+/// 从 DOCX（zip + XML）提取正文文本。
+///
+/// 只读 `word/document.xml`，按 `<w:p>` 段落切分、`<w:t>` 取文本、
+/// `<w:tab>`/`<w:br>` 还原空白。表格单元格的文本自然落在段落里，
+/// 不需要额外处理。
+fn extract_docx_text(bytes: &[u8]) -> Result<String, ImportError> {
+    let mut archive = open_zip(bytes, "DOCX")?;
+    let xml = read_zip_text(&mut archive, "word/document.xml", "缺少 word/document.xml")?;
     let text = parse_docx_xml(&xml)?;
     if text.trim().is_empty() {
         return Err(ImportError::NoTextLayer);
@@ -345,10 +565,13 @@ fn parse_docx_xml(xml: &str) -> Result<String, ImportError> {
             }
             Ok(Event::Text(e)) => {
                 if in_text {
-                    let text = e.decode().map_err(|err| {
-                        ImportError::ParseFailed(format!("文本解码失败：{}", err))
-                    })?;
+                    let text = xml_text(&e)?;
                     out.push_str(&text);
+                }
+            }
+            Ok(Event::GeneralRef(e)) => {
+                if in_text {
+                    out.push_str(&xml_ref(&e)?);
                 }
             }
             Ok(Event::Eof) => break,
@@ -363,7 +586,7 @@ fn parse_docx_xml(xml: &str) -> Result<String, ImportError> {
 }
 
 /// 去掉命名空间前缀（`w:t` → `t`）。
-fn local_name(name: &[u8]) -> &[u8] {
+pub(super) fn local_name(name: &[u8]) -> &[u8] {
     match name.iter().rposition(|b| *b == b':') {
         Some(idx) => &name[idx + 1..],
         None => name,
@@ -426,7 +649,7 @@ fn extract_pdf_text(bytes: &[u8]) -> Result<(String, usize), ImportError> {
 }
 
 /// 把连续 3 个以上换行压缩成 2 个（段落分隔），并去掉首尾空白行。
-fn normalize_blank_lines(text: &str) -> String {
+pub(super) fn normalize_blank_lines(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut newline_run = 0;
     for ch in text.chars() {
@@ -455,7 +678,25 @@ mod tests {
         assert_eq!(DocFormat::from_extension(".md"), Some(DocFormat::Markdown));
         assert_eq!(DocFormat::from_extension("DOCX"), Some(DocFormat::Docx));
         assert_eq!(DocFormat::from_extension("pdf"), Some(DocFormat::Pdf));
+        assert_eq!(DocFormat::from_extension("HTML"), Some(DocFormat::Html));
+        assert_eq!(DocFormat::from_extension("xhtml"), Some(DocFormat::Html));
+        assert_eq!(DocFormat::from_extension("epub"), Some(DocFormat::Epub));
+        assert_eq!(DocFormat::from_extension("odt"), Some(DocFormat::Odt));
+        assert_eq!(DocFormat::from_extension("rtf"), Some(DocFormat::Rtf));
+        assert_eq!(DocFormat::from_extension("pptx"), Some(DocFormat::Pptx));
+        assert_eq!(DocFormat::from_extension("xlsx"), Some(DocFormat::Xlsx));
         assert_eq!(DocFormat::from_extension("exe"), None);
+    }
+
+    #[test]
+    fn only_plain_text_and_markdown_preserve_source_syntax() {
+        assert!(!DocFormat::PlainText.is_lossy());
+        assert!(!DocFormat::Markdown.is_lossy());
+        assert!(DocFormat::Html.is_lossy());
+        assert!(DocFormat::Docx.is_lossy());
+        assert!(DocFormat::Pdf.is_lossy());
+        assert_eq!(DocFormat::Markdown.segment_extension(), "md");
+        assert_eq!(DocFormat::Html.segment_extension(), "txt");
     }
 
     #[test]
@@ -546,6 +787,13 @@ mod tests {
         assert!(doc.text.contains("第一段文字"));
         assert!(doc.text.contains("第二段文字"));
         assert_eq!(doc.format, DocFormat::Docx);
+    }
+
+    #[test]
+    fn docx_xml_entities_are_unescaped() {
+        let xml = r#"<w:document xmlns:w="w"><w:body><w:p><w:r><w:t>A &amp; B &lt; C</w:t></w:r></w:p></w:body></w:document>"#;
+        let doc = import_document(&build_docx(xml), "entities.docx").unwrap();
+        assert_eq!(doc.text, "A & B < C");
     }
 
     #[test]

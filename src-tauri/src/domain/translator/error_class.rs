@@ -116,7 +116,8 @@ pub fn classify(err: &AppError) -> ErrorClass {
         // 本地配置错误：换源也没用，得先修配置
         AppError::ConfigError(_)
         | AppError::ConfigSideEffectFailed(_)
-        | AppError::DocumentImportFailed(_) => ErrorClass::Permanent,
+        | AppError::DocumentImportFailed(_)
+        | AppError::DocumentExportFailed(_) => ErrorClass::Permanent,
 
         // 聚合错误：它只应由引擎自己产生，不该出现在单 provider 的返回值里。
         // 归为 Permanent 会让「不该发生」表现为「不去重试」，比误熔断安全。
