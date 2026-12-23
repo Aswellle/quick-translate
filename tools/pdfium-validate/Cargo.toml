@@ -1,0 +1,12 @@
+[package]
+name = "qt-pdfium-validate"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "PDFium-based validation tool for exported PDFs (validation-only, not shipped in the app)"
+
+[dependencies]
+# 仅验证组件使用：固定版本，最小特性，不进入 src-tauri 生产依赖。
+# thread_safe 必须启用：否则 Pdfium::new 不会调用 FPDF_InitLibrary，
+# 首次 FPDF_LoadPage 会直接段错误。
+pdfium-render = { version = "=0.9.8", default-features = false, features = ["pdfium_8179", "thread_safe"] }
