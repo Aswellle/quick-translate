@@ -3286,7 +3286,7 @@ impl DocumentAdapter for PdfAdapter {
         if signed {
             warnings.push(DocumentWarning::new(
                 "pdf_signature_detected",
-                "检测到 PDF 数字签名或签名域；修改后原签名将失效，请另存文件并自行重新签名",
+                "检测到 PDF 数字签名或签名域；导出会写回译文并使原签名失效，导出的文件不再具有有效签名，请另存文件并在需要时重新签名",
             ));
         }
         warnings.push(DocumentWarning::new(
@@ -4256,11 +4256,15 @@ mod tests {
 
         let analyzed = StructuredDocument::analyze(&signed_bytes, "signed.pdf").unwrap();
         assert_eq!(analyzed.units.len(), 1);
-        assert!(analyzed
+        let signature = analyzed
             .manifest
             .warnings
             .iter()
-            .any(|w| w.code == "pdf_signature_detected"));
+            .find(|w| w.code == "pdf_signature_detected")
+            .expect("应提示数字签名");
+        assert!(signature.message.contains("原签名失效"));
+        assert!(signature.message.contains("不再具有有效签名"));
+        assert!(signature.message.contains("另存文件"));
         assert!(analyzed
             .manifest
             .warnings
