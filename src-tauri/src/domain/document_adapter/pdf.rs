@@ -4,8 +4,9 @@
 // 保留页面尺寸、旋转、资源、图片、矢量图形、注释与书签等对象。文本优先按
 // 原字体的 ToUnicode / 嵌入式 CMap 流 / 预定义 Unicode 或旧式 CJK CMap /
 // WinAnsi / MacRoman / ASCII 编码安全写回；原字体无法表示译文时改用 PDF
-// 标准替代字体（Helvetica，或非嵌入中文 CID 字体），可能带来字体样式与
-// 文字宽度变化，并在导出警告中明确提示。
+// 标准替代字体（Helvetica，或非嵌入中文 CID 字体；竖排原字体使用对应
+// `-V` 竖排 CMap 与 `/DW2`、`/W2`），可能带来字体样式与文字宽度变化，并
+// 在导出警告中明确提示。
 // 扫描版 PDF 会在分析阶段被识别并拒绝，不伪造布局转换；OCR/图像清理不在
 // 默认流程内。
 
@@ -35,8 +36,8 @@ enum FontCodec {
         decode: HashMap<u32, String>,
         encode: HashMap<char, u32>,
     },
-    /// Type0 预定义 Unicode CMap（Uni*-UCS2-H / Uni*-UTF16-H）按 UTF-16BE
-    /// 直接映射 Unicode；用来读写标准替代字体的文本。
+    /// Type0 预定义 Unicode CMap（Uni*-UCS2-H / Uni*-UTF16-H 及对应的 -V
+    /// 竖排 CMap）按 UTF-16BE 直接映射 Unicode；用来读写标准替代字体的文本。
     Utf16Be,
     /// 旧式 CJK 编码 CMap（GBK/GB18030/Big5/Shift_JIS/EUC-JP/EUC-KR 及其竖排
     /// 变体）；用于解码/重编码内容流文本字节。
@@ -850,8 +851,193 @@ fn parse_cid_widths(
     }
 }
 
+/// PDF 规范 `/DW2` 默认值 `[880 -1000]`：`v_y` 与垂直位移 `w1_y`。
+const DEFAULT_DW2_V_Y: f64 = 880.0;
+const DEFAULT_DW2_W1_Y: f64 = -1000.0;
+/// 竖排字形相对水平基线的近似上伸高度（1 em 的 0.88），
+/// 与 `/DW2` 默认 `v_y` 一致，用于由位置向量推导字形起点偏移。
+const DEFAULT_VERTICAL_ASCENT_EM: f64 = 0.88;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct VerticalGlyphMetric {
+    advance_em: f64,
+    v_x_em: f64,
+    v_y_em: f64,
+}
+
+fn cmap_name_is_vertical(name: &[u8]) -> bool {
+    String::from_utf8_lossy(name)
+        .to_ascii_lowercase()
+        .ends_with("-v")
+}
+
+fn cmap_dict_is_vertical(doc: &Document, dict: &Dictionary, depth: usize) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    if wmode_is_vertical(doc, dict) {
+        return true;
+    }
+    if cmap_key_name(doc, dict, b"CMapName").is_some_and(|name| cmap_name_is_vertical(&name)) {
+        return true;
+    }
+    if let Ok(use_obj) = dict.get(b"UseCMap") {
+        match deref_or(doc, use_obj) {
+            Object::Name(name) => return cmap_name_is_vertical(name),
+            Object::Stream(stream) => return cmap_stream_is_vertical(doc, stream, depth + 1),
+            Object::Dictionary(dict) => return cmap_dict_is_vertical(doc, dict, depth + 1),
+            _ => {}
+        }
+    }
+    false
+}
+
+fn cmap_stream_is_vertical(doc: &Document, stream: &Stream, depth: usize) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    if cmap_dict_is_vertical(doc, &stream.dict, depth) {
+        return true;
+    }
+    let Some(text) = stream_text_lossy(stream) else {
+        return false;
+    };
+    if cmap_text_wmode_vertical(&text) {
+        return true;
+    }
+    if parse_cmap_key_name(&text, "/CMapName")
+        .is_some_and(|name| cmap_name_is_vertical(name.as_bytes()))
+    {
+        return true;
+    }
+    parse_cmap_usecmap_names(&text)
+        .iter()
+        .any(|name| cmap_name_is_vertical(name.as_bytes()))
+}
+
+fn font_is_vertical(doc: &Document, font: &Dictionary) -> bool {
+    let Ok(encoding) = font.get(b"Encoding") else {
+        return false;
+    };
+    match deref_or(doc, encoding) {
+        Object::Name(name) => cmap_name_is_vertical(name),
+        Object::Stream(stream) => cmap_stream_is_vertical(doc, stream, 0),
+        Object::Dictionary(dict) => cmap_dict_is_vertical(doc, dict, 0),
+        _ => false,
+    }
+}
+
+fn cmap_text_wmode_vertical(text: &str) -> bool {
+    let mut search = 0usize;
+    while let Some(rel) = text[search..].find("/WMode") {
+        let idx = search + rel;
+        let after = text[idx + "/WMode".len()..].trim_start();
+        let num: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.'))
+            .collect();
+        if num
+            .parse::<f64>()
+            .is_ok_and(|mode| mode.is_finite() && mode.round() == 1.0)
+        {
+            return true;
+        }
+        search = idx + "/WMode".len();
+    }
+    false
+}
+
+fn wmode_is_vertical(doc: &Document, dict: &Dictionary) -> bool {
+    dict.get(b"WMode")
+        .ok()
+        .and_then(|obj| object_number(doc, obj))
+        .is_some_and(|mode| mode.is_finite() && mode.round() == 1.0)
+}
+
+fn add_cid_vertical_metric(
+    codec: &FontCodec,
+    cid: i64,
+    w1_y: f64,
+    v_x: f64,
+    v_y: f64,
+    out: &mut HashMap<char, VerticalGlyphMetric>,
+) {
+    let advance_em = w1_y.abs() / 1000.0;
+    if !advance_em.is_finite() || advance_em <= 0.0 || !(0..=0xFFFF).contains(&cid) {
+        return;
+    }
+    let v_x_em = if v_x.is_finite() { v_x / 1000.0 } else { 0.5 };
+    let v_y_em = if v_y.is_finite() {
+        v_y / 1000.0
+    } else {
+        DEFAULT_DW2_V_Y / 1000.0
+    };
+    if let Some(text) = codec.decode(&(cid as u16).to_be_bytes()) {
+        for ch in text.chars() {
+            out.entry(ch).or_insert(VerticalGlyphMetric {
+                advance_em,
+                v_x_em,
+                v_y_em,
+            });
+        }
+    }
+}
+
+/// 解析 `/W2` 竖排度量（`c [w1_y v_x v_y ...]` 或
+/// `c_first c_last w1_y v_x v_y`），完整保留垂直位移与位置向量 `(v_x, v_y)`；
+/// `v_x`/`v_y` 用于估算竖排字形相对文本位置的起点偏移。
+fn parse_cid_vertical_metrics(
+    doc: &Document,
+    array: &[Object],
+    codec: &FontCodec,
+    out: &mut HashMap<char, VerticalGlyphMetric>,
+) {
+    let mut i = 0usize;
+    while i < array.len() {
+        let Some(first) = object_number(doc, &array[i]).map(|v| v.round() as i64) else {
+            i += 1;
+            continue;
+        };
+        if i + 1 >= array.len() {
+            break;
+        }
+        let next = deref_or(doc, &array[i + 1]);
+        if let Ok(list) = next.as_array() {
+            let mut cid = first;
+            let mut j = 0usize;
+            while j + 2 < list.len() {
+                if let Some(w1_y) = object_number(doc, &list[j]) {
+                    let v_x = object_number(doc, &list[j + 1]).unwrap_or(f64::NAN);
+                    let v_y = object_number(doc, &list[j + 2]).unwrap_or(f64::NAN);
+                    add_cid_vertical_metric(codec, cid, w1_y, v_x, v_y, out);
+                }
+                cid += 1;
+                j += 3;
+            }
+            i += 2;
+        } else if i + 4 < array.len() {
+            let Some(last) = object_number(doc, &array[i + 1]).map(|v| v.round() as i64) else {
+                i += 1;
+                continue;
+            };
+            if let Some(w1_y) = object_number(doc, &array[i + 2]) {
+                let v_x = object_number(doc, &array[i + 3]).unwrap_or(f64::NAN);
+                let v_y = object_number(doc, &array[i + 4]).unwrap_or(f64::NAN);
+                if last >= first && last.saturating_sub(first) <= 0xFFFF {
+                    for cid in first..=last {
+                        add_cid_vertical_metric(codec, cid, w1_y, v_x, v_y, out);
+                    }
+                }
+            }
+            i += 5;
+        } else {
+            break;
+        }
+    }
+}
+
 /// 读取 PDF 字体自带的字宽表（简单字体 `/Widths`、Type0 `/W`/`/DW`），
-/// 缺失时返回空表，由 Helvetica/CJK 近似估算兜底。
+/// 竖排字体同时读取 `/W2`/`/DW2`；缺失时返回空表，由 Helvetica/CJK 近似估算兜底。
 fn font_metrics(doc: &Document, font: &Dictionary, codec: &FontCodec) -> FontMetrics {
     let subtype = font
         .get(b"Subtype")
@@ -866,6 +1052,7 @@ fn font_metrics(doc: &Document, font: &Dictionary, codec: &FontCodec) -> FontMet
         .unwrap_or_default();
     let mut metrics = FontMetrics::default();
     if subtype.as_deref() == Some(&b"type0"[..]) {
+        metrics.vertical = font_is_vertical(doc, font);
         if let Ok(descendants) = font.get(b"DescendantFonts") {
             if let Ok(array) = deref_or(doc, descendants).as_array() {
                 if let Some(first) = array.first() {
@@ -882,6 +1069,43 @@ fn font_metrics(doc: &Document, font: &Dictionary, codec: &FontCodec) -> FontMet
                         if let Ok(w_obj) = cid.get(b"W") {
                             if let Ok(w_array) = deref_or(doc, w_obj).as_array() {
                                 parse_cid_widths(doc, w_array, codec, &mut metrics.widths);
+                            }
+                        }
+                        if metrics.vertical {
+                            let dw2 = cid
+                                .get(b"DW2")
+                                .ok()
+                                .and_then(|o| deref_or(doc, o).as_array().ok());
+                            let default_v_y = dw2
+                                .and_then(|arr| arr.first())
+                                .and_then(|o| object_number(doc, o))
+                                .filter(|value| value.is_finite())
+                                .unwrap_or(DEFAULT_DW2_V_Y);
+                            let default_w1_y = dw2
+                                .and_then(|arr| arr.get(1))
+                                .and_then(|o| object_number(doc, o))
+                                .filter(|value| value.is_finite())
+                                .unwrap_or(DEFAULT_DW2_W1_Y);
+                            let default_width = default_w1_y.abs() / 1000.0;
+                            metrics.default_vertical_width = Some(if default_width.is_finite() {
+                                default_width
+                            } else {
+                                1.0
+                            });
+                            metrics.default_vertical_v_y = Some(if default_v_y.is_finite() {
+                                default_v_y / 1000.0
+                            } else {
+                                DEFAULT_DW2_V_Y / 1000.0
+                            });
+                            if let Ok(w2_obj) = cid.get(b"W2") {
+                                if let Ok(w2_array) = deref_or(doc, w2_obj).as_array() {
+                                    parse_cid_vertical_metrics(
+                                        doc,
+                                        w2_array,
+                                        codec,
+                                        &mut metrics.vertical_metrics,
+                                    );
+                                }
                             }
                         }
                     }
@@ -957,21 +1181,27 @@ enum ShowKind {
     Array,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum FallbackKind {
     Helvetica(&'static str),
     CjkUcs2,
     CjkUtf16,
+    CjkUcs2Vertical,
+    CjkUtf16Vertical,
 }
 
 impl FallbackKind {
+    fn is_vertical(&self) -> bool {
+        matches!(self, Self::CjkUcs2Vertical | Self::CjkUtf16Vertical)
+    }
+
     fn encode(&self, text: &str) -> Vec<u8> {
         match self {
             Self::Helvetica(_) => {
                 let (bytes, _, _) = encoding_rs::WINDOWS_1252.encode(text);
                 bytes.into_owned()
             }
-            Self::CjkUcs2 => {
+            Self::CjkUcs2 | Self::CjkUcs2Vertical => {
                 let mut out = Vec::with_capacity(text.len() * 2);
                 for ch in text.chars() {
                     let code = if (ch as u32) <= 0xFFFF {
@@ -983,7 +1213,7 @@ impl FallbackKind {
                 }
                 out
             }
-            Self::CjkUtf16 => {
+            Self::CjkUtf16 | Self::CjkUtf16Vertical => {
                 let mut out = Vec::with_capacity(text.len() * 2);
                 for unit in text.encode_utf16() {
                     out.extend_from_slice(&unit.to_be_bytes());
@@ -1008,17 +1238,38 @@ fn helvetica_variant(base_font: Option<&[u8]>) -> &'static str {
     }
 }
 
-fn fallback_encoding(text: &str, base_font: Option<&[u8]>) -> (FallbackKind, Vec<u8>) {
+fn cjk_fallback_kind(text: &str, vertical: bool) -> FallbackKind {
+    if text.chars().all(|ch| u32::from(ch) <= 0xFFFF) {
+        if vertical {
+            FallbackKind::CjkUcs2Vertical
+        } else {
+            FallbackKind::CjkUcs2
+        }
+    } else if vertical {
+        FallbackKind::CjkUtf16Vertical
+    } else {
+        FallbackKind::CjkUtf16
+    }
+}
+
+fn fallback_encoding(
+    text: &str,
+    base_font: Option<&[u8]>,
+    vertical: bool,
+) -> (FallbackKind, Vec<u8>) {
+    // 竖排原字体的译文必须继续沿文本空间 -y 排布；Helvetica 无法竖排，
+    // 因此即使译文可编码为 WinAnsi 也使用带 -V CMap 的垂直中文 CID 字体。
+    if vertical {
+        let kind = cjk_fallback_kind(text, true);
+        return (kind, kind.encode(text));
+    }
     let (bytes, _, had_unmappable) = encoding_rs::WINDOWS_1252.encode(text);
     if !had_unmappable {
         let kind = FallbackKind::Helvetica(helvetica_variant(base_font));
         return (kind, bytes.into_owned());
     }
-    if text.chars().all(|ch| u32::from(ch) <= 0xFFFF) {
-        (FallbackKind::CjkUcs2, FallbackKind::CjkUcs2.encode(text))
-    } else {
-        (FallbackKind::CjkUtf16, FallbackKind::CjkUtf16.encode(text))
-    }
+    let kind = cjk_fallback_kind(text, false);
+    (kind, kind.encode(text))
 }
 
 /// 字号缩放下限：低于原字号 60% 时不再继续缩小，改为保留最小字号并给出
@@ -1075,6 +1326,9 @@ fn char_width_em(ch: char, fallback: Option<FallbackKind>) -> f64 {
                 1.0
             }
         }
+        // 竖排标准 CJK 替代字体按全角 1em 前进，ASCII 保持直立并与
+        // 其它字符同列等距，避免半角前进导致字形在列内上下重叠。
+        Some(FallbackKind::CjkUcs2Vertical) | Some(FallbackKind::CjkUtf16Vertical) => 1.0,
         None => {
             let code = ch as u32;
             if (32..=126).contains(&code) {
@@ -1092,11 +1346,15 @@ fn char_width_em(ch: char, fallback: Option<FallbackKind>) -> f64 {
 struct FontMetrics {
     widths: HashMap<char, f64>,
     default_width: Option<f64>,
+    vertical_metrics: HashMap<char, VerticalGlyphMetric>,
+    default_vertical_width: Option<f64>,
+    default_vertical_v_y: Option<f64>,
+    vertical: bool,
     monospace: bool,
 }
 
 impl FontMetrics {
-    fn width_em(&self, ch: char) -> Option<f64> {
+    fn horizontal_width_em(&self, ch: char) -> Option<f64> {
         if let Some(width) = self.widths.get(&ch) {
             return Some(*width);
         }
@@ -1105,6 +1363,112 @@ impl FontMetrics {
         }
         self.default_width
     }
+
+    /// 竖排字符的完整度量：优先 `/W2`，缺失时按 `/DW2` 与水平字宽推导
+    /// （默认 `v_x` 为水平前进宽度的一半，符合 ISO 32000 9.7.4.3）。
+    fn vertical_glyph_metric(&self, ch: char) -> VerticalGlyphMetric {
+        if let Some(metric) = self.vertical_metrics.get(&ch) {
+            return *metric;
+        }
+        let advance_em = self.default_vertical_width.unwrap_or(1.0);
+        let horizontal_width = self.horizontal_width_em(ch).unwrap_or(1.0);
+        VerticalGlyphMetric {
+            advance_em,
+            v_x_em: horizontal_width * 0.5,
+            v_y_em: self
+                .default_vertical_v_y
+                .unwrap_or(DEFAULT_DW2_V_Y / 1000.0),
+        }
+    }
+
+    fn width_em(&self, ch: char) -> Option<f64> {
+        if self.vertical {
+            return Some(self.vertical_glyph_metric(ch).advance_em);
+        }
+        self.horizontal_width_em(ch)
+    }
+}
+
+/// 竖排字形盒相对文本位置（竖排原点，origin 1）的起点偏移。
+/// 位置向量 `v = (v_x, v_y)` 从水平原点指向竖排原点；水平基线原点位于
+/// 文本位置左侧 `v_x`、下方 `v_y`，字形盒顶边位于 `ascent - v_y`。
+/// 返回字形盒左上角在用户空间中的坐标；水平文本原样返回文本位置。
+fn vertical_box_start(
+    matrix: [f64; 6],
+    font_size: f64,
+    vertical: bool,
+    metrics: Option<&FontMetrics>,
+    first_char: Option<char>,
+) -> (f64, f64) {
+    if !vertical || !font_size.is_finite() || !matrix.iter().all(|value| value.is_finite()) {
+        return (matrix[4], matrix[5]);
+    }
+    let Some(ch) = first_char else {
+        return (matrix[4], matrix[5]);
+    };
+    let default_metric = VerticalGlyphMetric {
+        advance_em: 1.0,
+        v_x_em: 0.5,
+        v_y_em: DEFAULT_DW2_V_Y / 1000.0,
+    };
+    let metric = metrics
+        .map(|m| m.vertical_glyph_metric(ch))
+        .unwrap_or(default_metric);
+    let off_x_em = -metric.v_x_em;
+    let off_y_em = DEFAULT_VERTICAL_ASCENT_EM - metric.v_y_em;
+    let dx = font_size * (matrix[0] * off_x_em + matrix[2] * off_y_em);
+    let dy = font_size * (matrix[1] * off_x_em + matrix[3] * off_y_em);
+    if dx.is_finite() && dy.is_finite() {
+        (matrix[4] + dx, matrix[5] + dy)
+    } else {
+        (matrix[4], matrix[5])
+    }
+}
+
+/// 竖排文本首尾字符位置向量不同导致的总长度修正（em）：
+/// 首字符起点按 `v_y_first` 平移后，尾字符的底边相应按 `v_y_last - v_y_first`
+/// 伸缩，保持整体字形盒包围范围。
+fn vertical_box_adjust_em(text: &str, metrics: Option<&FontMetrics>) -> f64 {
+    let Some(metrics) = metrics.filter(|m| m.vertical) else {
+        return 0.0;
+    };
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else {
+        return 0.0;
+    };
+    let last = chars.next_back().unwrap_or(first);
+    let first_v_y = metrics.vertical_glyph_metric(first).v_y_em;
+    let last_v_y = metrics.vertical_glyph_metric(last).v_y_em;
+    let adjust = last_v_y - first_v_y;
+    if adjust.is_finite() {
+        adjust
+    } else {
+        0.0
+    }
+}
+
+/// 计算文本前进方向（用户空间单位向量）与方向缩放。
+/// 水平字体沿文本空间 +x（`matrix[0..2]`）；竖排字体沿文本空间 -y
+/// （默认 `w1_y = -1000`，在用户空间中随 `matrix[2..4]` 反向推进）。
+fn advance_direction(matrix: [f64; 6], vertical: bool) -> Option<(f64, f64, f64)> {
+    if !matrix.iter().all(|value| value.is_finite()) {
+        return None;
+    }
+    let (raw_x, raw_y) = if vertical {
+        (-matrix[2], -matrix[3])
+    } else {
+        (matrix[0], matrix[1])
+    };
+    let scale = (raw_x * raw_x + raw_y * raw_y).sqrt();
+    if !scale.is_finite() || scale <= 0.01 {
+        return None;
+    }
+    let dx = raw_x / scale;
+    let dy = raw_y / scale;
+    if !dx.is_finite() || !dy.is_finite() {
+        return None;
+    }
+    Some((dx, dy, scale))
 }
 
 fn deref_or<'a>(doc: &'a Document, obj: &'a Object) -> &'a Object {
@@ -1130,6 +1494,17 @@ fn estimate_text_width(
         * font_size
 }
 
+/// 估算文本包围范围：在前进宽度基础上计入竖排首尾字符位置向量修正。
+fn estimate_text_extent(
+    text: &str,
+    font_size: f64,
+    fallback: Option<FallbackKind>,
+    metrics: Option<&FontMetrics>,
+) -> f64 {
+    estimate_text_width(text, font_size, fallback, metrics)
+        + vertical_box_adjust_em(text, metrics) * font_size
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct TextFit {
     scale: f64,
@@ -1145,10 +1520,11 @@ struct PageBox {
     max_y: f64,
 }
 
-/// 沿文本基线方向估算当前行到页面边界的可用距离，返回字号缩放比例。
-/// 支持水平、旋转、竖排与斜排文本：以 `matrix[0..2]` 作为文本前进方向，
-/// `matrix[4..6]` 作为起点，沿该方向射线与页面盒边界求交；缺少有效页面
-/// 边界或起点不在页面盒内时返回 None（保持原样）。
+/// 沿文本前进方向估算当前行到页面边界的可用距离，返回字号缩放比例。
+/// 水平/旋转/斜排文本以 `matrix[0..2]` 为前进方向；竖排字体（垂直 CMap）
+/// 沿文本空间 -y 推进，以 `-matrix[2..4]` 为前进方向；起点按首字符的
+/// `/W2` 位置向量 `(v_x, v_y)` 偏移到字形盒左上角，再沿该方向射线与页面盒
+/// 边界求交；缺少有效页面边界或起点不在页面盒内时返回 None（保持原样）。
 fn fit_text_scale(
     text: &str,
     font_size: f64,
@@ -1161,15 +1537,11 @@ fn fit_text_scale(
         return None;
     }
     let bounds = page_box?;
-    if !matrix.iter().all(|value| value.is_finite()) {
-        return None;
-    }
-    let direction_scale = (matrix[0] * matrix[0] + matrix[1] * matrix[1]).sqrt();
-    if direction_scale <= 0.01 {
-        return None;
-    }
-    let start_x = matrix[4];
-    let start_y = matrix[5];
+    let vertical =
+        metrics.is_some_and(|m| m.vertical) || fallback.is_some_and(|kind| kind.is_vertical());
+    let (dx, dy, direction_scale) = advance_direction(matrix, vertical)?;
+    let (start_x, start_y) =
+        vertical_box_start(matrix, font_size, vertical, metrics, text.chars().next());
     if start_x < bounds.min_x - 0.01
         || start_x > bounds.max_x + 0.01
         || start_y < bounds.min_y - 0.01
@@ -1177,10 +1549,8 @@ fn fit_text_scale(
     {
         return None;
     }
-    let dx = matrix[0] / direction_scale;
-    let dy = matrix[1] / direction_scale;
-    let mut distance = f64::INFINITY;
     const AXIS_EPSILON: f64 = 1e-6;
+    let mut distance = f64::INFINITY;
     if dx > AXIS_EPSILON {
         distance = distance.min((bounds.max_x - start_x) / dx);
     } else if dx < -AXIS_EPSILON {
@@ -1200,7 +1570,7 @@ fn fit_text_scale(
     if limit <= 1.0 {
         return None;
     }
-    let width = estimate_text_width(text, effective_size, fallback, metrics);
+    let width = estimate_text_extent(text, effective_size, fallback, metrics);
     if !width.is_finite() {
         return None;
     }
@@ -1339,11 +1709,17 @@ fn create_fallback_font(doc: &mut Document, kind: FallbackKind) -> ObjectId {
             font.set("Encoding", Object::Name(b"WinAnsiEncoding".to_vec()));
             doc.add_object(Object::Dictionary(font))
         }
-        FallbackKind::CjkUcs2 | FallbackKind::CjkUtf16 => {
-            let cmap = if matches!(kind, FallbackKind::CjkUcs2) {
-                b"UniGB-UCS2-H".as_slice()
-            } else {
-                b"UniGB-UTF16-H".as_slice()
+        FallbackKind::CjkUcs2
+        | FallbackKind::CjkUtf16
+        | FallbackKind::CjkUcs2Vertical
+        | FallbackKind::CjkUtf16Vertical => {
+            let vertical = kind.is_vertical();
+            let ucs2 = matches!(kind, FallbackKind::CjkUcs2 | FallbackKind::CjkUcs2Vertical);
+            let cmap = match (ucs2, vertical) {
+                (true, false) => b"UniGB-UCS2-H".as_slice(),
+                (false, false) => b"UniGB-UTF16-H".as_slice(),
+                (true, true) => b"UniGB-UCS2-V".as_slice(),
+                (false, true) => b"UniGB-UTF16-V".as_slice(),
             };
             let mut descriptor = Dictionary::new();
             descriptor.set("Type", Object::Name(b"FontDescriptor".to_vec()));
@@ -1390,6 +1766,24 @@ fn create_fallback_font(doc: &mut Document, kind: FallbackKind) -> ObjectId {
                     Object::Integer(500),
                 ]),
             );
+            if vertical {
+                // 与 -V CMap 配套的竖排度量：全角与 ASCII 均以 1em 沿列前进，
+                // ASCII（CID 1..95）位置向量取半宽 250、默认高度 880。
+                cid.set(
+                    "DW2",
+                    Object::Array(vec![Object::Integer(880), Object::Integer(-1000)]),
+                );
+                cid.set(
+                    "W2",
+                    Object::Array(vec![
+                        Object::Integer(1),
+                        Object::Integer(95),
+                        Object::Integer(-1000),
+                        Object::Integer(250),
+                        Object::Integer(880),
+                    ]),
+                );
+            }
             let cid_id = doc.add_object(Object::Dictionary(cid));
 
             let mut font = Dictionary::new();
@@ -1553,13 +1947,28 @@ struct CollisionLine<'a> {
     id: &'a str,
 }
 
-/// 只跟踪文本矩阵状态，记录每个文本显示操作最终的 `Tm * CTM` 矩阵。
-/// 矩阵状态迁移必须与 `extract_page_ops` 保持一致，用于在写回前获取每个
-/// 文本单元的起点与基线位置，检测译文是否侵入同一基线上的相邻文本。
-fn collect_text_op_positions(content: &Content<Vec<Operation>>) -> HashMap<usize, [f64; 6]> {
+#[derive(Debug, Clone)]
+struct TextOpPosition {
+    matrix: [f64; 6],
+    vertical: bool,
+    font: Option<Vec<u8>>,
+    font_size: f64,
+}
+
+/// 只跟踪文本矩阵、字体与字号状态，记录每个文本显示操作最终的
+/// `Tm * CTM` 矩阵、是否竖排字体以及字体名称/字号，用于在写回前获取每个
+/// 文本单元字形起点与前进方向，检测译文是否侵入同一行/列上的相邻文本。
+/// 矩阵状态迁移必须与 `extract_page_ops` 保持一致。
+fn collect_text_op_positions(
+    content: &Content<Vec<Operation>>,
+    metrics: &BTreeMap<Vec<u8>, FontMetrics>,
+) -> HashMap<usize, TextOpPosition> {
     let mut positions = HashMap::new();
     let mut ctm = IDENTITY;
     let mut ctm_stack: Vec<[f64; 6]> = Vec::new();
+    let mut font: Option<Vec<u8>> = None;
+    let mut font_size = 12.0f64;
+    let mut font_stack: Vec<(Option<Vec<u8>>, f64)> = Vec::new();
     let mut tm = IDENTITY;
     let mut tlm = IDENTITY;
     let mut leading = 0.0f64;
@@ -1568,10 +1977,14 @@ fn collect_text_op_positions(content: &Content<Vec<Operation>>) -> HashMap<usize
         match op.operator.as_str() {
             "q" => {
                 ctm_stack.push(ctm);
+                font_stack.push((font.clone(), font_size));
                 continue;
             }
             "Q" => {
                 ctm = ctm_stack.pop().unwrap_or(IDENTITY);
+                let (restored_font, restored_size) = font_stack.pop().unwrap_or((None, 12.0));
+                font = restored_font;
+                font_size = restored_size;
                 continue;
             }
             "cm" => {
@@ -1583,6 +1996,17 @@ fn collect_text_op_positions(content: &Content<Vec<Operation>>) -> HashMap<usize
             "BT" => {
                 tm = IDENTITY;
                 tlm = IDENTITY;
+                continue;
+            }
+            "Tf" => {
+                if let Some(Object::Name(name)) = op.operands.first() {
+                    font = Some(name.clone());
+                }
+                if let Some(size) = op.operands.get(1).and_then(operand_number) {
+                    if size.is_finite() && size > 0.0 {
+                        font_size = size;
+                    }
+                }
                 continue;
             }
             "Tm" => {
@@ -1621,7 +2045,19 @@ fn collect_text_op_positions(content: &Content<Vec<Operation>>) -> HashMap<usize
             _ => continue,
         }
         if show_kind(&op.operator).is_some() {
-            positions.insert(op_index, matrix_mul(tm, ctm));
+            let vertical = font
+                .as_ref()
+                .and_then(|name| metrics.get(name))
+                .is_some_and(|m| m.vertical);
+            positions.insert(
+                op_index,
+                TextOpPosition {
+                    matrix: matrix_mul(tm, ctm),
+                    vertical,
+                    font: font.clone(),
+                    font_size,
+                },
+            );
         }
     }
     positions
@@ -1636,6 +2072,7 @@ fn extract_page_ops(
     page_id: ObjectId,
     page_number: usize,
     fonts: &BTreeMap<Vec<u8>, FontCodec>,
+    metrics: &BTreeMap<Vec<u8>, FontMetrics>,
     content: &Content<Vec<lopdf::content::Operation>>,
 ) -> (Vec<PageTextLine>, usize) {
     let mut groups: Vec<LineGroup> = Vec::new();
@@ -1741,6 +2178,10 @@ fn extract_page_ops(
             continue;
         };
         let _ = (page_id, page_number, doc);
+        let vertical_font = current_font
+            .as_ref()
+            .and_then(|name| metrics.get(name))
+            .is_some_and(|m| m.vertical);
         let spacing = split_ws(&decoded);
         if spacing.text.is_empty() && decoded.is_empty() {
             continue;
@@ -1748,8 +2189,10 @@ fn extract_page_ops(
         let combined = matrix_mul(tm, ctm);
         let baseline_y = combined[5];
         let start_x = combined[4];
-        let horizontal =
-            combined[0].is_finite() && combined[0].abs() > 0.01 && combined[1].abs() <= 0.05;
+        let horizontal = !vertical_font
+            && combined[0].is_finite()
+            && combined[0].abs() > 0.01
+            && combined[1].abs() <= 0.05;
         let effective_size = if horizontal {
             current_size * combined[0].abs()
         } else {
@@ -1763,13 +2206,17 @@ fn extract_page_ops(
         let x_end = start_x + width;
         let gap_limit = (effective_size * 1.5).max(12.0);
         let is_whitespace_only = spacing.text.is_empty();
-        if let Some(group) = groups.last_mut() {
-            let same_line = (baseline_y - group.y).abs() <= LINE_TOLERANCE;
-            let close_enough = !horizontal || start_x - group.x_end <= gap_limit;
-            if same_line && close_enough {
-                group.x_end = group.x_end.max(x_end);
-                group.ops.push((op_index, decoded));
-                continue;
+        // 竖排字体按列自上而下推进，不同列可能共享同一顶部基线；
+        // 不做水平行合并，避免把相邻竖排列误并为同一翻译单元。
+        if !vertical_font {
+            if let Some(group) = groups.last_mut() {
+                let same_line = (baseline_y - group.y).abs() <= LINE_TOLERANCE;
+                let close_enough = !horizontal || start_x - group.x_end <= gap_limit;
+                if same_line && close_enough {
+                    group.x_end = group.x_end.max(x_end);
+                    group.ops.push((op_index, decoded));
+                    continue;
+                }
             }
         }
         if is_whitespace_only {
@@ -1969,9 +2416,16 @@ impl DocumentAdapter for PdfAdapter {
         for (page_num, page_id) in &pages {
             let content = page_content(&doc, *page_id)?;
             let (fonts, unsupported) = page_font_codecs(&doc, *page_id);
+            let metrics = page_font_metrics(&doc, *page_id, &fonts);
             unsupported_font_names += unsupported;
-            let (page_ops, unmapped) =
-                extract_page_ops(&doc, *page_id, *page_num as usize, &fonts, &content);
+            let (page_ops, unmapped) = extract_page_ops(
+                &doc,
+                *page_id,
+                *page_num as usize,
+                &fonts,
+                &metrics,
+                &content,
+            );
             unmapped_total += unmapped;
             let has_text = !page_ops.is_empty() || unmapped > 0;
             let has_image = page_has_image(&doc, *page_id, &content, &mut image_scan);
@@ -2151,7 +2605,9 @@ impl DocumentAdapter for PdfAdapter {
                 continue;
             };
             let mut content = page_content(&doc, *page_id)?;
-            let positions = collect_text_op_positions(&content);
+            let (fonts, _) = page_font_codecs(&doc, *page_id);
+            let metrics = page_font_metrics(&doc, *page_id, &fonts);
+            let positions = collect_text_op_positions(&content, &metrics);
             let mut collision_groups: HashMap<(i64, i64), Vec<CollisionLine<'_>>> = HashMap::new();
             if let Some(page_units) = units_by_page.get(&(*page_num as usize)) {
                 for unit in page_units {
@@ -2161,23 +2617,22 @@ impl DocumentAdapter for PdfAdapter {
                     let Some(first_op) = ops.first() else {
                         continue;
                     };
-                    let Some(matrix) = positions.get(&first_op.object_index) else {
+                    let Some(position) = positions.get(&first_op.object_index) else {
                         continue;
                     };
-                    if !matrix.iter().all(|value| value.is_finite()) {
+                    let Some((dir_x, dir_y, _)) =
+                        advance_direction(position.matrix, position.vertical)
+                    else {
                         continue;
-                    }
-                    let direction_scale = (matrix[0] * matrix[0] + matrix[1] * matrix[1]).sqrt();
-                    if !direction_scale.is_finite() || direction_scale <= 0.01 {
-                        continue;
-                    }
-                    let dir_x = matrix[0] / direction_scale;
-                    let dir_y = matrix[1] / direction_scale;
-                    if !dir_x.is_finite() || !dir_y.is_finite() {
-                        continue;
-                    }
-                    let origin_x = matrix[4];
-                    let origin_y = matrix[5];
+                    };
+                    let origin_metrics = position.font.as_ref().and_then(|name| metrics.get(name));
+                    let (origin_x, origin_y) = vertical_box_start(
+                        position.matrix,
+                        position.font_size,
+                        position.vertical,
+                        origin_metrics,
+                        unit.source_text.chars().next(),
+                    );
                     let key = (
                         (dir_x * 1000.0).round() as i64,
                         (dir_y * 1000.0).round() as i64,
@@ -2230,8 +2685,6 @@ impl DocumentAdapter for PdfAdapter {
                     }
                 }
             }
-            let (fonts, _) = page_font_codecs(&doc, *page_id);
-            let metrics = page_font_metrics(&doc, *page_id, &fonts);
             let base_fonts = page_font_base_fonts(&doc, *page_id);
             // 页面边界与文本前进方向共同决定可用宽度；旋转页面和竖排/斜排文本
             // 一律在用户空间中沿基线方向求交，不依赖视觉旋转后的坐标轴。
@@ -2403,8 +2856,10 @@ impl DocumentAdapter for PdfAdapter {
                 let combined = matrix_mul(tm, ctm);
                 let current_size_num = current_size.as_ref().and_then(operand_number);
                 let current_metrics = current_font.as_ref().and_then(|name| metrics.get(name));
-                let direction_scale =
-                    (combined[0] * combined[0] + combined[1] * combined[1]).sqrt();
+                let current_vertical = current_metrics.is_some_and(|m| m.vertical);
+                let direction_scale = advance_direction(combined, current_vertical)
+                    .map(|(_, _, scale)| scale)
+                    .unwrap_or(0.0);
                 let collision_limit = collision_limits.get(unit.id.as_str()).copied();
                 let collision_size = current_size_num.unwrap_or(12.0) * direction_scale;
                 let collision_risk = |width: f64| {
@@ -2435,13 +2890,13 @@ impl DocumentAdapter for PdfAdapter {
                     if let Some(size_val) = current_size_num {
                         let effective_size = size_val * direction_scale;
                         if effective_size.is_finite() && effective_size > 0.01 {
-                            let source_width = estimate_text_width(
+                            let source_width = estimate_text_extent(
                                 &unit.source_text,
                                 effective_size,
                                 None,
                                 current_metrics,
                             );
-                            let translated_width = estimate_text_width(
+                            let translated_width = estimate_text_extent(
                                 &replacement_text,
                                 effective_size,
                                 None,
@@ -2467,7 +2922,7 @@ impl DocumentAdapter for PdfAdapter {
                         patched_units += 1;
                         let final_scale = fit.map(|(_, result)| result.scale).unwrap_or(1.0);
                         if collision_risk(
-                            estimate_text_width(
+                            estimate_text_extent(
                                 &replacement_text,
                                 collision_size,
                                 None,
@@ -2499,13 +2954,15 @@ impl DocumentAdapter for PdfAdapter {
                 }
 
                 // 原字体无法表示译文时，使用 PDF 标准替代字体（Helvetica 或
-                // 预定义 CMap 的中文 CID 字体），仅替换字体与文本操作数，
+                // 预定义 CMap 的中文 CID 字体；竖排原字体使用 -V 竖排 CMap
+                // 与 /DW2、/W2 竖排度量），仅替换字体与文本操作数，
                 // 不改动页面尺寸、图形或其它对象。
                 let base = current_font
                     .as_ref()
                     .and_then(|name| base_fonts.get(name))
                     .map(|v| v.as_slice());
-                let (fallback_kind, encoded) = fallback_encoding(&replacement_text, base);
+                let (fallback_kind, encoded) =
+                    fallback_encoding(&replacement_text, base, current_vertical);
                 let fit = fit_for(Some(fallback_kind), None);
                 let fallback_name = if let Some((_, existing)) =
                     fallbacks.iter().find(|(k, _)| *k == fallback_kind)
@@ -2525,7 +2982,7 @@ impl DocumentAdapter for PdfAdapter {
                 if set_show_text(op, &kind, encoded, true) {
                     let final_scale = fit.map(|result| result.scale).unwrap_or(1.0);
                     if collision_risk(
-                        estimate_text_width(
+                        estimate_text_extent(
                             &replacement_text,
                             collision_size,
                             Some(fallback_kind),
@@ -3377,6 +3834,108 @@ mod tests {
         out
     }
 
+    fn pdf_with_vertical_type0_font(
+        content: &str,
+        media_box: [i64; 4],
+        dw2: [i64; 2],
+        w2: Vec<lopdf::Object>,
+    ) -> Vec<u8> {
+        use lopdf::{Dictionary, Object};
+
+        let base = build_pdf(content);
+        let mut doc = lopdf::Document::load_mem(&base).unwrap();
+        let mut cid = Dictionary::new();
+        cid.set("Type", Object::Name(b"Font".to_vec()));
+        cid.set("Subtype", Object::Name(b"CIDFontType2".to_vec()));
+        cid.set("BaseFont", Object::Name(b"TestCJK".to_vec()));
+        cid.set("DW", Object::Integer(500));
+        cid.set(
+            "W",
+            Object::Array(vec![
+                Object::Integer(65),
+                Object::Array(vec![Object::Integer(500)]),
+            ]),
+        );
+        cid.set(
+            "DW2",
+            Object::Array(dw2.into_iter().map(Object::Integer).collect()),
+        );
+        cid.set("W2", Object::Array(w2));
+        let cid_id = doc.add_object(Object::Dictionary(cid));
+        let mut font = Dictionary::new();
+        font.set("Type", Object::Name(b"Font".to_vec()));
+        font.set("Subtype", Object::Name(b"Type0".to_vec()));
+        font.set("BaseFont", Object::Name(b"TestCJK".to_vec()));
+        font.set("Encoding", Object::Name(b"UniGB-UCS2-V".to_vec()));
+        font.set(
+            "DescendantFonts",
+            Object::Array(vec![Object::Reference(cid_id)]),
+        );
+        doc.objects.insert((4, 0), Object::Dictionary(font));
+        let page_id = doc.get_pages()[&1];
+        doc.get_dictionary_mut(page_id).unwrap().set(
+            "MediaBox",
+            Object::Array(media_box.into_iter().map(Object::Integer).collect()),
+        );
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    }
+
+    fn pdf_with_vertical_tounicode_font(
+        content: &str,
+        media_box: [i64; 4],
+        to_unicode: &str,
+        dw2: [i64; 2],
+        w2: Vec<lopdf::Object>,
+    ) -> Vec<u8> {
+        use lopdf::{Dictionary, Object, Stream};
+
+        let base = build_pdf(content);
+        let mut doc = lopdf::Document::load_mem(&base).unwrap();
+        let mut cid = Dictionary::new();
+        cid.set("Type", Object::Name(b"Font".to_vec()));
+        cid.set("Subtype", Object::Name(b"CIDFontType2".to_vec()));
+        cid.set("BaseFont", Object::Name(b"TestCJK".to_vec()));
+        cid.set("DW", Object::Integer(500));
+        cid.set(
+            "W",
+            Object::Array(vec![
+                Object::Integer(65),
+                Object::Array(vec![Object::Integer(500)]),
+            ]),
+        );
+        cid.set(
+            "DW2",
+            Object::Array(dw2.into_iter().map(Object::Integer).collect()),
+        );
+        cid.set("W2", Object::Array(w2));
+        let cid_id = doc.add_object(Object::Dictionary(cid));
+        let to_unicode_id = doc.add_object(Object::Stream(Stream::new(
+            Dictionary::new(),
+            to_unicode.as_bytes().to_vec(),
+        )));
+        let mut font = Dictionary::new();
+        font.set("Type", Object::Name(b"Font".to_vec()));
+        font.set("Subtype", Object::Name(b"Type0".to_vec()));
+        font.set("BaseFont", Object::Name(b"TestCJK".to_vec()));
+        font.set("Encoding", Object::Name(b"UniGB-UCS2-V".to_vec()));
+        font.set("ToUnicode", Object::Reference(to_unicode_id));
+        font.set(
+            "DescendantFonts",
+            Object::Array(vec![Object::Reference(cid_id)]),
+        );
+        doc.objects.insert((4, 0), Object::Dictionary(font));
+        let page_id = doc.get_pages()[&1];
+        doc.get_dictionary_mut(page_id).unwrap().set(
+            "MediaBox",
+            Object::Array(media_box.into_iter().map(Object::Integer).collect()),
+        );
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    }
+
     fn pdf_with_embedded_cmap_stream(
         content: &str,
         media_box: [i64; 4],
@@ -3933,6 +4492,346 @@ mod tests {
         assert_eq!(metrics.width_em('['), Some(0.25));
         // 未列出的 CID 使用 /DW 默认宽度。
         assert_eq!(metrics.width_em('C'), Some(1.0));
+    }
+
+    #[test]
+    fn pdf_font_metrics_reads_cid_vertical_metrics() {
+        use lopdf::{Dictionary, Object, Stream};
+
+        fn metrics_with_encoding(encoding: &[u8]) -> super::FontMetrics {
+            let mut doc = lopdf::Document::new();
+            let mut cid = Dictionary::new();
+            cid.set("Type", Object::Name(b"Font".to_vec()));
+            cid.set("Subtype", Object::Name(b"CIDFontType2".to_vec()));
+            cid.set("DW", Object::Integer(500));
+            cid.set(
+                "W",
+                Object::Array(vec![
+                    Object::Integer(65),
+                    Object::Array(vec![Object::Integer(250)]),
+                    Object::Integer(66),
+                    Object::Integer(67),
+                    Object::Integer(250),
+                ]),
+            );
+            cid.set(
+                "DW2",
+                Object::Array(vec![Object::Integer(700), Object::Integer(-1500)]),
+            );
+            cid.set(
+                "W2",
+                Object::Array(vec![
+                    Object::Integer(65),
+                    Object::Array(vec![
+                        Object::Integer(-500),
+                        Object::Integer(250),
+                        Object::Integer(880),
+                        Object::Integer(-1200),
+                        Object::Integer(250),
+                        Object::Integer(880),
+                    ]),
+                    Object::Integer(67),
+                    Object::Integer(68),
+                    Object::Integer(-900),
+                    Object::Integer(250),
+                    Object::Integer(880),
+                ]),
+            );
+            let cid_id = doc.add_object(Object::Dictionary(cid));
+            let mut font = Dictionary::new();
+            font.set("Type", Object::Name(b"Font".to_vec()));
+            font.set("Subtype", Object::Name(b"Type0".to_vec()));
+            font.set("Encoding", Object::Name(encoding.to_vec()));
+            font.set(
+                "DescendantFonts",
+                Object::Array(vec![Object::Reference(cid_id)]),
+            );
+            let font_id = doc.add_object(Object::Dictionary(font));
+            let font_dict = doc.get_dictionary(font_id).unwrap();
+            super::font_metrics(&doc, font_dict, &super::FontCodec::Utf16Be)
+        }
+
+        let vertical = metrics_with_encoding(b"UniGB-UCS2-V");
+        assert!(vertical.vertical);
+        // /W2 数组形式：A = -500，B = -1200（单位 1/1000 em）。
+        assert_eq!(vertical.width_em('A'), Some(0.5));
+        assert_eq!(vertical.width_em('B'), Some(1.2));
+        // /W2 范围形式：C、D = -900。
+        assert_eq!(vertical.width_em('C'), Some(0.9));
+        assert_eq!(vertical.width_em('D'), Some(0.9));
+        // 未列出的字符使用 /DW2 第二个元素（-1500）。
+        assert_eq!(vertical.width_em('E'), Some(1.5));
+        // 位置向量 (v_x, v_y) 完整保留（单位转为 em）。
+        let metric_a = vertical.vertical_glyph_metric('A');
+        assert_eq!(metric_a.v_x_em, 0.25);
+        assert_eq!(metric_a.v_y_em, 0.88);
+        let metric_b = vertical.vertical_glyph_metric('B');
+        assert_eq!(metric_b.v_x_em, 0.25);
+        assert_eq!(metric_b.v_y_em, 0.88);
+        // 未列出字符的 v_y 取 /DW2 第一个元素（700），v_x 取水平宽度一半
+        // （/DW 500 → 0.25 em）。
+        let metric_e = vertical.vertical_glyph_metric('E');
+        assert_eq!(metric_e.v_y_em, 0.7);
+        assert_eq!(metric_e.v_x_em, 0.25);
+        // 水平 /DW 仍被读取，但竖排前进宽度不使用它。
+        assert_eq!(vertical.default_width, Some(0.5));
+
+        // 同样带 /W2 /DW2 的水平字体仍按水平 /W /DW 取宽。
+        let horizontal = metrics_with_encoding(b"UniGB-UCS2-H");
+        assert!(!horizontal.vertical);
+        assert_eq!(horizontal.width_em('A'), Some(0.25));
+        assert_eq!(horizontal.width_em('B'), Some(0.25));
+        assert_eq!(horizontal.width_em('D'), Some(0.5));
+
+        // 嵌入式 CMap 流以 /WMode 1 标记竖排。
+        let mut doc = lopdf::Document::new();
+        let mut cid = Dictionary::new();
+        cid.set("Type", Object::Name(b"Font".to_vec()));
+        cid.set("Subtype", Object::Name(b"CIDFontType2".to_vec()));
+        let cid_id = doc.add_object(Object::Dictionary(cid));
+        let mut cmap = Dictionary::new();
+        cmap.set("WMode", Object::Integer(1));
+        let cmap_id = doc.add_object(Object::Stream(Stream::new(cmap, Vec::new())));
+        let mut font = Dictionary::new();
+        font.set("Type", Object::Name(b"Font".to_vec()));
+        font.set("Subtype", Object::Name(b"Type0".to_vec()));
+        font.set("Encoding", Object::Reference(cmap_id));
+        font.set(
+            "DescendantFonts",
+            Object::Array(vec![Object::Reference(cid_id)]),
+        );
+        let font_id = doc.add_object(Object::Dictionary(font));
+        let font_dict = doc.get_dictionary(font_id).unwrap();
+        let metrics = super::font_metrics(&doc, font_dict, &super::FontCodec::Utf16Be);
+        assert!(metrics.vertical);
+        assert_eq!(metrics.width_em('X'), Some(1.0));
+    }
+
+    #[test]
+    fn pdf_vertical_font_uses_vertical_metrics_for_scaling() {
+        use lopdf::Object;
+
+        // 内容为 "AB"（UTF-16BE），矩阵位于页面左上附近；
+        // /DW2 默认 0.5em，/W2 为小写字母设置 2em 前进宽度（范围形式）。
+        let pdf = pdf_with_vertical_type0_font(
+            "BT /F1 12 Tf 1 0 0 1 10 190 Tm <00410042> Tj ET",
+            [0, 0, 300, 200],
+            [880, -500],
+            vec![
+                Object::Integer(97),
+                Object::Integer(122),
+                Object::Integer(-2000),
+                Object::Integer(250),
+                Object::Integer(880),
+            ],
+        );
+        let doc = StructuredDocument::analyze(&pdf, "vertical-font.pdf").unwrap();
+        assert_eq!(doc.units.len(), 1);
+        assert_eq!(doc.units[0].source_text, "AB");
+        let translated = "vertical";
+        let results = vec![UnitResult::done(&doc.units[0], translated)];
+        let artifact = doc.rebuild(&results).unwrap();
+        // 沿文本列向下可用高度 190pt，安全余量后 186.2pt；
+        // 8 个字符按 2em 计算宽 192pt（12pt 字号），理论缩放约 0.9698。
+        assert!(artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_scaled"));
+        assert!(!artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_overflow_risk"));
+        assert!(!artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_unscaled_risk"));
+        let sizes = tf_sizes(&artifact.bytes);
+        assert!(
+            sizes.iter().any(|size| (*size - 11.6375).abs() < 0.05),
+            "竖排字体应按 /W2 与纵向可用高度缩小，实际 Tf 字号：{sizes:?}"
+        );
+        let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        assert_eq!(out.units[0].source_text, translated);
+    }
+
+    #[test]
+    fn pdf_vertical_font_columns_stay_separate() {
+        let pdf = pdf_with_vertical_type0_font(
+            "BT /F1 12 Tf 1 0 0 1 150 180 Tm <00410042> Tj ET \
+             BT /F1 12 Tf 1 0 0 1 120 180 Tm <00430044> Tj ET",
+            [0, 0, 300, 200],
+            [880, -1000],
+            Vec::new(),
+        );
+        let doc = StructuredDocument::analyze(&pdf, "vertical-columns.pdf").unwrap();
+        assert_eq!(doc.units.len(), 2, "相邻竖排列不应合并为同一单元");
+        assert_eq!(doc.units[0].source_text, "AB");
+        assert_eq!(doc.units[1].source_text, "CD");
+    }
+
+    #[test]
+    fn pdf_vertical_font_collision_reports_risk() {
+        let pdf = pdf_with_vertical_type0_font(
+            "BT /F1 12 Tf 1 0 0 1 100 180 Tm <00410042> Tj ET \
+             BT /F1 12 Tf 1 0 0 1 100 120 Tm <00430044> Tj ET",
+            [0, 0, 300, 200],
+            [880, -1000],
+            Vec::new(),
+        );
+        let doc = StructuredDocument::analyze(&pdf, "vertical-font-collide.pdf").unwrap();
+        assert_eq!(doc.units.len(), 2);
+        let results = vec![
+            UnitResult::done(
+                &doc.units[0],
+                "translated vertical column repeated beyond lower neighbor",
+            ),
+            UnitResult::done(&doc.units[1], "CD"),
+        ];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_collision_risk"));
+    }
+
+    #[test]
+    fn pdf_vertical_position_vector_offsets_glyph_start_and_scaling() {
+        use lopdf::Object;
+
+        let pdf = pdf_with_vertical_type0_font(
+            "BT /F1 12 Tf 1 0 0 1 10 190 Tm <00410042> Tj ET",
+            [0, 0, 300, 200],
+            [880, -500],
+            vec![
+                Object::Integer(97),
+                Object::Integer(122),
+                Object::Integer(-2000),
+                Object::Integer(250),
+                Object::Integer(500),
+            ],
+        );
+        let doc = StructuredDocument::analyze(&pdf, "vertical-v.pdf").unwrap();
+        assert_eq!(doc.units.len(), 1);
+        assert_eq!(doc.units[0].source_text, "AB");
+        let translated = "vertical";
+        let results = vec![UnitResult::done(&doc.units[0], translated)];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_scaled"));
+        assert!(!artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_overflow_risk"));
+        assert!(!artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_unscaled_risk"));
+        // 首字符 v_y=0.5em、v_x=0.25em：字形盒起点上移 0.38em（4.56pt），
+        // 可用高度 194.56pt*0.98=190.6688pt，8×2em 宽 192pt，
+        // 缩放约 0.9931，字号约 11.9168。
+        let sizes = tf_sizes(&artifact.bytes);
+        assert!(
+            sizes.iter().any(|size| (*size - 11.9168).abs() < 0.05),
+            "应按 /W2 位置向量偏移起点后缩放，实际 Tf 字号：{sizes:?}"
+        );
+        let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        assert_eq!(out.units[0].source_text, translated);
+
+        let mut metrics = super::FontMetrics::default();
+        metrics.vertical = true;
+        metrics.vertical_metrics.insert(
+            'A',
+            super::VerticalGlyphMetric {
+                advance_em: 1.0,
+                v_x_em: 0.25,
+                v_y_em: 0.5,
+            },
+        );
+        metrics.default_vertical_width = Some(1.0);
+        metrics.default_vertical_v_y = Some(0.88);
+        let (x, y) = super::vertical_box_start(
+            [1.0, 0.0, 0.0, 1.0, 100.0, 100.0],
+            12.0,
+            true,
+            Some(&metrics),
+            Some('A'),
+        );
+        assert!((x - 97.0).abs() < 1e-6, "v_x 应把字形左边界左移：{x}");
+        assert!((y - 104.56).abs() < 1e-6, "v_y 应把字形起点上移：{y}");
+    }
+
+    #[test]
+    fn pdf_vertical_fallback_uses_vertical_cmap_and_metrics() {
+        use lopdf::Object;
+
+        let to_unicode = "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n\
+            2 beginbfchar\n<0041> <0041>\n<0042> <0042>\nendbfchar\n";
+        let pdf = pdf_with_vertical_tounicode_font(
+            "BT /F1 12 Tf 1 0 0 1 10 190 Tm <00410042> Tj ET",
+            [0, 0, 300, 200],
+            to_unicode,
+            [880, -1000],
+            Vec::new(),
+        );
+        let doc = StructuredDocument::analyze(&pdf, "vertical-fallback.pdf").unwrap();
+        assert_eq!(doc.units.len(), 1);
+        assert_eq!(doc.units[0].source_text, "AB");
+        for translation in ["你好", "Hello"] {
+            let results = vec![UnitResult::done(&doc.units[0], translation)];
+            let artifact = doc.rebuild(&results).unwrap();
+            assert!(artifact
+                .warnings
+                .iter()
+                .any(|w| w.code == "pdf_fallback_font_used"));
+            let new_doc = lopdf::Document::load_mem(&artifact.bytes).unwrap();
+            let page_id = new_doc.get_pages()[&1];
+            let page = new_doc.get_dictionary(page_id).unwrap();
+            let resources = match page.get(b"Resources").unwrap() {
+                Object::Dictionary(dict) => dict.clone(),
+                Object::Reference(id) => new_doc.get_dictionary(*id).unwrap().clone(),
+                _ => panic!("页面资源类型错误"),
+            };
+            let fonts = match resources.get(b"Font").unwrap() {
+                Object::Dictionary(dict) => dict.clone(),
+                Object::Reference(id) => new_doc.get_dictionary(*id).unwrap().clone(),
+                _ => panic!("字体资源类型错误"),
+            };
+            let (_, font_ref) = fonts
+                .iter()
+                .find(|(name, _)| name.as_slice().starts_with(b"QTF"))
+                .expect("应创建竖排标准替代字体");
+            let font = new_doc
+                .get_object(font_ref.as_reference().unwrap())
+                .unwrap()
+                .as_dict()
+                .unwrap();
+            assert_eq!(font.get(b"Subtype").unwrap().as_name().unwrap(), b"Type0");
+            assert_eq!(
+                font.get(b"Encoding").unwrap().as_name().unwrap(),
+                b"UniGB-UCS2-V"
+            );
+            let descendants = font.get(b"DescendantFonts").unwrap().as_array().unwrap();
+            let cid = new_doc
+                .get_dictionary(descendants[0].as_reference().unwrap())
+                .unwrap();
+            let dw2 = cid.get(b"DW2").unwrap().as_array().unwrap();
+            assert_eq!(dw2[0].as_i64().unwrap(), 880);
+            assert_eq!(dw2[1].as_i64().unwrap(), -1000);
+            let w2 = cid.get(b"W2").unwrap().as_array().unwrap();
+            assert_eq!(w2.len(), 5);
+            assert_eq!(w2[2].as_i64().unwrap(), -1000);
+            assert_eq!(w2[3].as_i64().unwrap(), 250);
+            let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+            assert!(
+                out.units.iter().any(|unit| unit.source_text == translation),
+                "输出应能回读译文：{:?}",
+                out.units.iter().map(|u| &u.source_text).collect::<Vec<_>>()
+            );
+        }
+        let (kind, _) = super::fallback_encoding("Hello", None, true);
+        assert_eq!(kind, super::FallbackKind::CjkUcs2Vertical);
     }
 
     #[test]
