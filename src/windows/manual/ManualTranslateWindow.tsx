@@ -69,6 +69,13 @@ import { toast } from "@/components/ToastManager";
  *  超过这个长度改走文稿任务，而不是截断。 */
 export const MANUAL_MAX_CHARS = 5000;
 
+/** 文稿分段流式刷新节流间隔（运行中最多每 500ms 拉取一次分段视图，终态立即拉取）。 */
+const SEGMENT_REFRESH_INTERVAL_MS = 500;
+/** 首屏最多挂载的分段卡片数，防止 20,000 段文档一次性创建数万个 DOM 节点。 */
+const SEGMENT_INITIAL_VISIBLE = 300;
+/** 每次点击「显示更多」追加挂载的分段数。 */
+const SEGMENT_VISIBLE_STEP = 500;
+
 type Mode = "text" | "document";
 type ViewMode = "translated" | "source" | "compare";
 
@@ -292,6 +299,10 @@ export function ManualTranslateWindow() {
   const lastRevision = useRef(0);
   /** 分段拉取请求序号：迟到的旧响应不得覆盖新状态。 */
   const segmentsReq = useRef(0);
+  /** 上次完成分段拉取的时间戳与已完成的 done 计数（用于节流）。 */
+  const lastSegmentFetchAt = useRef(0);
+  const lastSegmentFetchDone = useRef(0);
+  const segmentRefreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** 文件拖入窗口时的落点高亮（原生拖放事件）。 */
   const [dragActive, setDragActive] = useState(false);
   /** 破坏性操作确认：清除当前任务 / 导入新文档替换当前任务。 */
@@ -312,6 +323,16 @@ export function ManualTranslateWindow() {
   const providerLabel = result
     ? (PROVIDER_LABELS[result.provider] ?? result.provider)
     : "";
+
+  // 卸载时清理节流定时器
+  useEffect(() => {
+    return () => {
+      if (segmentRefreshTimer.current !== null) {
+        clearTimeout(segmentRefreshTimer.current);
+        segmentRefreshTimer.current = null;
+      }
+    };
+  }, []);
 
   // 切回文本模式时把焦点还给书写区（打开窗口即直接可输入）
   useEffect(() => {
@@ -338,26 +359,55 @@ export function ManualTranslateWindow() {
     });
   });
 
-  // 分段视图：每完成一段就刷新一次（流式查看译文），终态再拉一次保证完整。
+  // 分段视图：流式查看译文但按 500ms 节流（首次出译文与终态立即拉取），
+  // 避免 20,000 段文档每完成 1 段就全量 IPC 拉取 + setState 触发整页重渲染。
   // 用请求序号挡住乱序响应：较早发出的请求晚到时不得覆盖更新的分段。
   useEffect(() => {
     if (!job || !doc) return;
     const terminal = ["completed", "partial", "cancelled", "failed"].includes(job.state);
-    if (!terminal && job.done === 0) return;
-    const req = ++segmentsReq.current;
-    let cancelled = false;
-    void getDocumentSegments(job.job_id)
-      .then((views) => {
-        if (cancelled || req !== segmentsReq.current) return;
-        setSegments(views);
-      })
-      .catch(() => {
-        /* 分段拉取失败不影响进度显示 */
-      });
-    return () => {
-      cancelled = true;
+    if (!terminal && job.done === 0 && job.failed === 0) return;
+
+    const clearPendingTimer = () => {
+      if (segmentRefreshTimer.current !== null) {
+        clearTimeout(segmentRefreshTimer.current);
+        segmentRefreshTimer.current = null;
+      }
     };
-  }, [job?.job_id, job?.state, job?.done, doc]);
+
+    const pull = () => {
+      segmentRefreshTimer.current = null;
+      const req = ++segmentsReq.current;
+      lastSegmentFetchAt.current = Date.now();
+      lastSegmentFetchDone.current = job.done;
+      void getDocumentSegments(job.job_id)
+        .then((views) => {
+          if (req !== segmentsReq.current) return;
+          setSegments(views);
+        })
+        .catch(() => {
+          /* 分段拉取失败不影响进度显示 */
+        });
+    };
+
+    clearPendingTimer();
+    const now = Date.now();
+    const isFirstContent = lastSegmentFetchDone.current === 0;
+    const progressStep = job.done - lastSegmentFetchDone.current;
+    if (terminal || isFirstContent || now - lastSegmentFetchAt.current >= SEGMENT_REFRESH_INTERVAL_MS) {
+      pull();
+    } else {
+      const delay = Math.max(10, SEGMENT_REFRESH_INTERVAL_MS - (now - lastSegmentFetchAt.current));
+      segmentRefreshTimer.current = setTimeout(() => {
+        // 定时器触发时只拉一次；组件卸载或任务切换由清理函数取消。
+        pull();
+      }, delay);
+    }
+    return () => {
+      clearPendingTimer();
+      // 取消可能未落定的旧请求结果写回
+      segmentsReq.current += 1;
+    };
+  }, [job?.job_id, job?.state, job?.done, job?.failed, doc]);
 
   // 打开窗口时恢复未完成任务（窗口隐藏而非销毁，但重开也应能看到）
   useEffect(() => {
@@ -1121,6 +1171,43 @@ function DocumentPanel({
   onExport,
   onDiscard,
 }: DocumentPanelProps) {
+  /** 当前挂载的分段卡片数量上限：切换任务或阅读方式时重置，避免 2 万段一次全挂载。 */
+  const [visibleSegmentLimit, setVisibleSegmentLimit] = useState(SEGMENT_INITIAL_VISIBLE);
+  useEffect(() => {
+    setVisibleSegmentLimit(SEGMENT_INITIAL_VISIBLE);
+  }, [job?.job_id, viewMode]);
+
+  // 「复制全部」按钮文案与点击时取全量：不在每次 render 拼接 MB 级字符串。
+  // 点击时重新拉一次后端全量分段（本地 IPC 毫秒级），保证复制的是最新译文而非节流前的缓存。
+  const copyAllLabel =
+    viewMode === "source"
+      ? "复制全部原文"
+      : viewMode === "translated"
+        ? "复制全部译文"
+        : "复制全部对照";
+  const copyAllDisabled =
+    !job || (viewMode !== "source" && job.done === 0 && segments.every((s) => !s.translated_text));
+
+  const handleCopyAllLoad = useCallback(async (): Promise<string> => {
+    if (!job) return "";
+    const all = await getDocumentSegments(job.job_id).catch(() => segments);
+    if (viewMode === "source") {
+      return all.map((s) => s.source_text).join("\n\n");
+    }
+    if (viewMode === "translated") {
+      return all
+        .map((s) => s.translated_text)
+        .filter((t): t is string => Boolean(t))
+        .join("\n\n");
+    }
+    return all
+      .map((s) => [s.translated_text, s.source_text].filter(Boolean).join("\n"))
+      .join("\n\n");
+  }, [job, viewMode, segments]);
+
+  const displayedSegments = segments.slice(0, visibleSegmentLimit);
+
+
   if (!job) {
     return (
       <section
@@ -1227,28 +1314,6 @@ function DocumentPanel({
     doc?.page_count ? `${doc.page_count} 页` : null,
     `导出为 ${exportExt.toUpperCase()}`,
   ].filter(Boolean);
-
-  // 「复制全部」必须与当前阅读方式一致：译文视图只复制已翻译的段落
-  // （不把未翻译的原文混进去），原文视图复制全部原文，对照视图按
-  // 屏幕顺序复制「译文 + 原文」。
-  const copyAll = (() => {
-    if (viewMode === "source") {
-      return {
-        text: segments.map((s) => s.source_text).join("\n\n"),
-        label: "复制全部原文",
-      };
-    }
-    if (viewMode === "translated") {
-      const parts = segments
-        .map((s) => s.translated_text)
-        .filter((t): t is string => Boolean(t));
-      return { text: parts.join("\n\n"), label: "复制全部译文" };
-    }
-    const parts = segments.map((s) =>
-      [s.translated_text, s.source_text].filter(Boolean).join("\n")
-    );
-    return { text: parts.join("\n\n"), label: "复制全部对照" };
-  })();
 
   return (
     <section
@@ -1487,11 +1552,13 @@ function DocumentPanel({
               {segments.length} 段
             </span>
             <div className="-mr-1 ml-auto">
-              {copyAll.text && (
+              {job && (
                 <CopyButton
                   key={viewMode}
-                  text={copyAll.text}
-                  label={copyAll.label}
+                  text=""
+                  loadText={handleCopyAllLoad}
+                  disabled={copyAllDisabled}
+                  label={copyAllLabel}
                 />
               )}
             </div>
@@ -1507,7 +1574,7 @@ function DocumentPanel({
           aria-labelledby={`workspace-view-tab-${viewMode}`}
           className="space-y-2 pt-2"
         >
-            {segments.map((seg) => {
+            {displayedSegments.map((seg) => {
               const copyText =
                 viewMode === "source" ? seg.source_text : seg.translated_text;
               return (
@@ -1565,6 +1632,31 @@ function DocumentPanel({
                 </article>
               );
             })}
+          {segments.length > displayedSegments.length && (
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 pb-2 text-[12px] text-[var(--text-secondary)]">
+              <span className="tabular-nums">
+                已显示前 {displayedSegments.length} 段，共 {segments.length} 段
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  className={BTN_SECONDARY}
+                  onClick={() =>
+                    setVisibleSegmentLimit((n) => n + SEGMENT_VISIBLE_STEP)
+                  }
+                >
+                  再显示 {Math.min(SEGMENT_VISIBLE_STEP, segments.length - displayedSegments.length)} 段
+                </button>
+                <button
+                  type="button"
+                  className={BTN_SECONDARY}
+                  onClick={() => setVisibleSegmentLimit(segments.length)}
+                >
+                  显示全部
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </section>

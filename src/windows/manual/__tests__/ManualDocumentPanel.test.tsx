@@ -238,6 +238,77 @@ describe("ManualTranslateWindow 文稿面板", () => {
     expect(container.textContent).toContain("待开始");
   });
 
+  it("大文档首屏只挂载前 300 段，点「再显示」按需扩展窗口", async () => {
+    mockedPick.mockResolvedValue("C:/docs/big.docx");
+    mockedImport.mockResolvedValue({ ...INFO, total_segments: 1000, translatable_segments: 1000 });
+    const manyViews: DocumentSegmentView[] = Array.from({ length: 1000 }, (_, i) => ({
+      index: i,
+      status: "done",
+      source_text: `source-${i}`,
+      translated_text: `译文-${i}`,
+      error_code: null,
+    }));
+    mockedSegments.mockImplementation(async () => manyViews);
+
+    render();
+    openDocumentTab();
+    clickByText(container, "选择文件…");
+    await flush();
+    emitProgress(snap({ revision: 2, state: "completed", done: 1000, translatable: 1000, progress: 100 }));
+    await flush();
+
+    let articles = container.querySelectorAll("#workspace-view-panel article");
+    expect(articles.length, "首屏最多挂载 300 个分段卡片").toBe(300);
+    expect(container.textContent).toContain("已显示前 300 段，共 1000 段");
+
+    clickByText(container, "再显示 500 段");
+    await flush();
+    articles = container.querySelectorAll("#workspace-view-panel article");
+    expect(articles.length).toBe(800);
+
+    clickByText(container, "显示全部");
+    await flush();
+    expect(container.querySelectorAll("#workspace-view-panel article").length).toBe(1000);
+  });
+
+  it("「复制全部」在点击时拉取最新全量分段，而不是用节流前的旧缓存", async () => {
+    mockedPick.mockResolvedValue("C:/docs/big2.docx");
+    mockedImport.mockResolvedValue({ ...INFO, total_segments: 500, translatable_segments: 500 });
+    const initialViews: DocumentSegmentView[] = Array.from({ length: 500 }, (_, i) => ({
+      index: i,
+      status: i === 0 ? "done" : "pending",
+      source_text: `原文${i}`,
+      translated_text: i === 0 ? "首段旧译文" : null,
+      error_code: null,
+    }));
+    mockedSegments.mockResolvedValueOnce(initialViews);
+    const fullViews: DocumentSegmentView[] = Array.from({ length: 500 }, (_, i) => ({
+      index: i,
+      status: "done",
+      source_text: `原文${i}`,
+      translated_text: `最新译文${i}`,
+      error_code: null,
+    }));
+    mockedSegments.mockResolvedValueOnce(fullViews);
+
+    render();
+    openDocumentTab();
+    clickByText(container, "选择文件…");
+    await flush();
+    emitProgress(snap({ revision: 2, state: "running", done: 1, progress: 1 }));
+    await flush();
+
+    clickByText(container, "复制全部译文");
+    await flush();
+    await flush();
+
+    const calls = mockedCopy.mock.calls;
+    const lastCopy = calls[calls.length - 1]?.[0] as string;
+    expect(lastCopy.split("\n\n").length).toBe(500);
+    expect(lastCopy).toContain("最新译文499");
+    expect(lastCopy).not.toContain("首段旧译文");
+  });
+
   it("进度事件驱动分段流式刷新，每段有独立复制按钮", async () => {
     mockedPick.mockResolvedValue("C:/docs/report.docx");
     mockedImport.mockResolvedValue(INFO);
