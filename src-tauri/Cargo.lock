@@ -3589,6 +3589,7 @@ dependencies = [
  "base64 0.22.1",
  "core-graphics",
  "encoding_rs",
+ "flate2",
  "hex",
  "hmac",
  "lopdf",

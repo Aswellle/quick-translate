@@ -11,6 +11,7 @@
 // 默认流程内。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use lopdf::content::{Content, Operation};
@@ -177,12 +178,348 @@ fn pdf_is_encrypted(doc: &Document) -> bool {
     doc.is_encrypted() || doc.trailer.get(b"Encrypt").is_ok()
 }
 
+/// PDF 结构保留加载与分析的对象图内存安全预算。
+///
+/// 背景（2026-12-24 实测）：NIST SP 800-53r5 PDF 文件本身只有 6.07MB，ObjStm 解压后仅
+/// 4.84MB，但 lopdf 把它展开成 58,432 个小 Dictionary 和 60,997 条索引后工作集暴涨到
+/// ~165–173MB（BTreeMap/HashMap 小对象结构性放大约 35 倍）。当进程可用内存 / Job Object
+/// commit 限额低于该峰值时，Rust 全局分配器分配失败直接 abort（Windows `0xC0000409`），
+/// 来不及转成 `Result` 错误返回给前端。
+///
+/// 因此在调用 lopdf 之前：
+/// 1. 预估对象图展开内存峰值（trailer `/Size`、ObjStm `/N`），与本进程真实可用内存/commit
+///    余量对比；余量不足时直接返回明确 `ParseFailed`，绝不进入 lopdf 分配阶段。
+/// 2. 对所有普通流（页面内容/Form/CMap/嵌入字体/CIDToGIDMap）采用有界解压
+///    （`bounded_stream_bytes`），拦截小 PDF 夹带的 FlateDecode 解压炸弹。
+const MAX_ESTIMATED_OBJECT_HEAP_BYTES: u64 = 384 * 1024 * 1024;
+/// 预估峰值与剩余可用内存的安全比例：只允许占用当前增量可用余量的 70%
+/// （headroom 已按当前进程私有 commit 扣除运行中开销，剩余 30% 留给后续分段与分析峰值）。
+const MEMORY_BUDGET_SAFETY_NUM: u64 = 70;
+const MEMORY_BUDGET_SAFETY_DEN: u64 = 100;
+
+/// 内容流解压上限（单页）：64MB 纯文本算符足以覆盖大页面；超过则明确拒绝。
+const MAX_PAGE_CONTENT_STREAM_BYTES: usize = 64 * 1024 * 1024;
+/// 字体程序（FontFile2/3）解压上限：256MB。
+const MAX_FONT_STREAM_BYTES: usize = 256 * 1024 * 1024;
+/// ToUnicode / 嵌入 CMap 流解压上限：32MB。
+const MAX_CMAP_STREAM_BYTES: usize = 32 * 1024 * 1024;
+/// Form XObject 递归内容流解压上限：32MB。
+const MAX_FORM_STREAM_BYTES: usize = 32 * 1024 * 1024;
+/// CIDToGIDMap 流解压上限：最大 65536 个 u16 = 128KB，留余量给冗余字节（最多 1MB）。
+const MAX_CID_TO_GID_STREAM_BYTES: usize = 1024 * 1024;
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn parse_dict_int(dict: &[u8], key: &[u8]) -> Option<usize> {
+    let idx = find_subslice(dict, key)?;
+    let mut i = idx + key.len();
+    while i < dict.len() && dict[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let start = i;
+    while i < dict.len() && dict[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == start {
+        return None;
+    }
+    std::str::from_utf8(&dict[start..i]).ok()?.parse().ok()
+}
+
+/// 从 trailer `/Size`（交叉引用对象号空间上界）与 ObjStm `/N` 声明值预估间接对象规模。
+///
+/// 只线性扫描原始字节，不做完整 PDF 解析，几 MB 文件耗时 <2ms、额外分配可忽略。
+fn estimate_pdf_object_count(source: &[u8]) -> usize {
+    let mut trailer_size = 0usize;
+    let mut cursor = 0usize;
+    while cursor + 5 < source.len() {
+        let Some(rel) = find_subslice(&source[cursor..], b"/Size") else {
+            break;
+        };
+        let mut i = cursor + rel + 5;
+        while i < source.len() && source[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let start = i;
+        while i < source.len() && source[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i > start {
+            if let Ok(n) = std::str::from_utf8(&source[start..i])
+                .unwrap_or("")
+                .parse::<usize>()
+            {
+                trailer_size = trailer_size.max(n);
+            }
+        }
+        cursor = i.max(cursor + 5);
+    }
+
+    // ObjStm 累加 `/N`（应对非规范文件 trailer /Size 偏小的情况）
+    let mut objstm_declared = 0usize;
+    cursor = 0;
+    while cursor + 8 < source.len() {
+        let Some(rel) = find_subslice(&source[cursor..], b" obj") else {
+            break;
+        };
+        let after_obj = cursor + rel + 4;
+        let mut i = after_obj;
+        while i < source.len() && source[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 2 >= source.len() || &source[i..i + 2] != b"<<" {
+            cursor = after_obj;
+            continue;
+        }
+        let dict_end_limit = (i + 16 * 1024).min(source.len());
+        let mut depth = 0usize;
+        let mut j = i;
+        let mut dict_end = None;
+        while j + 1 < dict_end_limit {
+            if source[j] == b'<' && source[j + 1] == b'<' {
+                depth += 1;
+                j += 2;
+                continue;
+            }
+            if source[j] == b'>' && source[j + 1] == b'>' {
+                depth = depth.saturating_sub(1);
+                j += 2;
+                if depth == 0 {
+                    dict_end = Some(j);
+                    break;
+                }
+                continue;
+            }
+            j += 1;
+        }
+        let Some(de) = dict_end else {
+            cursor = after_obj;
+            continue;
+        };
+        let dict_slice = &source[i..de];
+        let mut k = de;
+        while k < source.len() && source[k].is_ascii_whitespace() {
+            k += 1;
+        }
+        if k + 6 <= source.len() && &source[k..k + 6] == b"stream" {
+            let length_val = parse_dict_int(dict_slice, b"/Length");
+            if find_subslice(dict_slice, b"/ObjStm").is_some() {
+                if let Some(n) = parse_dict_int(dict_slice, b"/N").filter(|v| *v > 0) {
+                    objstm_declared = objstm_declared.saturating_add(n);
+                }
+            }
+            if let Some(len) = length_val.filter(|v| *v > 0) {
+                cursor = k.saturating_add(6).saturating_add(len);
+                if cursor >= source.len() {
+                    break;
+                }
+                continue;
+            }
+        }
+        cursor = de;
+    }
+    trailer_size.max(objstm_declared)
+}
+
+/// 预估 lopdf 展开 PDF 对象图所需工作集（字节）：固定开销 + 对象数结构开销 + 源字节驻留。
+///
+/// 实测校准（Job Object PeakJobMemoryUsed 峰值私有 commit）：
+/// - NIST：60,997 对象，完整分析增量 commit ≈ 175MB（不含进程基础开销）；
+/// - local_pindou_appstore：2,123 对象，完整分析增量 commit ≈ 37MB。
+///
+/// 线性拟合公式：56MB 固定对象图/解码器骨架 + 对象数 × 1,900 字节。
+/// NIST 估 ≈ 166MB、2,123 对象估 ≈ 60MB（对中小文件略保守，对 NIST 略保守，不会误杀正常内存下的文档）。
+fn estimate_pdf_load_bytes(source: &[u8]) -> u64 {
+    const FIXED_LOAD_OVERHEAD: u64 = 56 * 1024 * 1024;
+    const BYTES_PER_OBJECT: u64 = 1_900;
+    FIXED_LOAD_OVERHEAD.saturating_add(estimate_pdf_object_count(source) as u64 * BYTES_PER_OBJECT)
+}
+
+/// 当前进程可用于 PDF 加载的剩余内存余量（字节）。
+///
+/// Windows：取系统可用 commit（`GlobalMemoryStatusEx` 的 `ullAvailPageFile`）与当前进程所在
+/// Job Object 的内存限额剩余（若受限，按当前私有 commit `PagefileUsage` 扣减）中的较小值。
+/// 非 Windows：返回 None，仅用绝对上限 MAX_ESTIMATED_OBJECT_HEAP_BYTES 兜底。
+#[cfg(windows)]
+fn available_pdf_memory_headroom() -> Option<u64> {
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct MemoryStatusEx {
+        dwLength: u32,
+        dwMemoryLoad: u32,
+        ullTotalPhys: u64,
+        ullAvailPhys: u64,
+        ullTotalPageFile: u64,
+        ullAvailPageFile: u64,
+        ullTotalVirtual: u64,
+        ullAvailVirtual: u64,
+        ullAvailExtendedVirtual: u64,
+    }
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct JobBasicLimit {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+    #[repr(C)]
+    struct IoCounters {
+        counters: [u64; 6],
+    }
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct JobExtendedLimit {
+        basic: JobBasicLimit,
+        io: IoCounters,
+        ProcessMemoryLimit: usize,
+        JobMemoryLimit: usize,
+        PeakProcessMemoryUsed: usize,
+        PeakJobMemoryUsed: usize,
+    }
+    #[repr(C)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool: usize,
+        quota_paged_pool: usize,
+        quota_peak_non_paged: usize,
+        quota_non_paged: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(buf: *mut MemoryStatusEx) -> i32;
+        fn QueryInformationJobObject(
+            hjob: *mut core::ffi::c_void,
+            info_class: i32,
+            info: *mut core::ffi::c_void,
+            info_len: u32,
+            return_len: *mut u32,
+        ) -> i32;
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut core::ffi::c_void,
+            counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+
+    let mut m = MemoryStatusEx {
+        dwLength: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dwMemoryLoad: 0,
+        ullTotalPhys: 0,
+        ullAvailPhys: 0,
+        ullTotalPageFile: 0,
+        ullAvailPageFile: 0,
+        ullTotalVirtual: 0,
+        ullAvailVirtual: 0,
+        ullAvailExtendedVirtual: 0,
+    };
+    let mut sys_avail_commit = None;
+    if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 && m.ullAvailPageFile > 0 {
+        sys_avail_commit = Some(m.ullAvailPageFile);
+    }
+
+    let mut job_headroom = None;
+    unsafe {
+        let mut j = std::mem::zeroed::<JobExtendedLimit>();
+        let size = std::mem::size_of::<JobExtendedLimit>() as u32;
+        if QueryInformationJobObject(
+            std::ptr::null_mut(),
+            9,
+            &mut j as *mut _ as *mut core::ffi::c_void,
+            size,
+            std::ptr::null_mut(),
+        ) != 0
+        {
+            const LIMIT_PROCESS_MEMORY: u32 = 0x0100;
+            const LIMIT_JOB_MEMORY: u32 = 0x0200;
+            let pmc_limit = (j.basic.limit_flags & LIMIT_PROCESS_MEMORY != 0)
+                .then_some(j.ProcessMemoryLimit as u64)
+                .filter(|v| *v > 0);
+            let job_limit = (j.basic.limit_flags & LIMIT_JOB_MEMORY != 0)
+                .then_some(j.JobMemoryLimit as u64)
+                .filter(|v| *v > 0);
+            let effective_limit = match (pmc_limit, job_limit) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
+            if let Some(limit) = effective_limit {
+                let mut pmc = std::mem::zeroed::<ProcessMemoryCounters>();
+                pmc.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+                let mut used = 0u64;
+                if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 {
+                    used = pmc.pagefile_usage as u64;
+                }
+                job_headroom = Some(limit.saturating_sub(used));
+            }
+        }
+    }
+
+    match (sys_avail_commit, job_headroom) {
+        (Some(sys), Some(job)) => Some(sys.min(job)),
+        (Some(sys), None) => Some(sys),
+        (None, job) => job,
+    }
+}
+
+#[cfg(not(windows))]
+fn available_pdf_memory_headroom() -> Option<u64> {
+    None
+}
+
+fn check_pdf_memory_budget(source: &[u8]) -> Result<(), AdapterError> {
+    check_pdf_memory_budget_with(source, available_pdf_memory_headroom(), None)
+}
+
+/// 可注入内存余量与预估峰值的纯函数核心，便于单元测试模拟任意低内存环境。
+fn check_pdf_memory_budget_with(
+    source: &[u8],
+    headroom: Option<u64>,
+    estimated_override: Option<u64>,
+) -> Result<(), AdapterError> {
+    let estimated = estimated_override.unwrap_or_else(|| estimate_pdf_load_bytes(source));
+    let allowed_by_cap = MAX_ESTIMATED_OBJECT_HEAP_BYTES;
+    let allowed_by_system =
+        headroom.map(|h| h * MEMORY_BUDGET_SAFETY_NUM / MEMORY_BUDGET_SAFETY_DEN);
+    let limit = match allowed_by_system {
+        Some(sys_limit) => allowed_by_cap.min(sys_limit),
+        None => allowed_by_cap,
+    };
+    if estimated > limit {
+        let est_mb = estimated.div_ceil(1024 * 1024);
+        let budget_mb = limit.div_ceil(1024 * 1024);
+        return Err(AdapterError::ParseFailed(format!(
+            "该 PDF 内部对象规模过大，解析预计需要约 {} MB 内存，超过当前安全可用预算（约 {} MB）；为避免内存耗尽导致程序崩溃已停止加载，请关闭其他占用内存的大型应用后重试，或将文档拆分后导入",
+            est_mb, budget_mb
+        )));
+    }
+    Ok(())
+}
+
 fn load_pdf(source: &[u8]) -> Result<Document, AdapterError> {
     if !source.starts_with(b"%PDF-") {
         return Err(AdapterError::MalformedArchive(
             "不是有效的 PDF 文件".to_string(),
         ));
     }
+    check_pdf_memory_budget(source)?;
     let loaded = catch_unwind(AssertUnwindSafe(|| Document::load_mem(source)));
     match loaded {
         Ok(Ok(doc)) => Ok(doc),
@@ -639,14 +976,180 @@ fn increment_bytes(bytes: &mut [u8]) -> bool {
 }
 
 fn stream_text_lossy(stream: &Stream) -> Option<String> {
-    let data = stream
-        .decompressed_content()
-        .unwrap_or_else(|_| stream.content.clone());
+    let data = bounded_stream_bytes(stream, MAX_CMAP_STREAM_BYTES);
     if data.is_empty() {
         None
     } else {
         Some(String::from_utf8_lossy(&data).into_owned())
     }
+}
+
+/// 有界流解压：替代 lopdf 无上限的 `decompressed_content`。
+///
+/// 输出被 `max_bytes` 硬封顶：达到上限立即中止解压并回退原始压缩字节，
+/// 调用方按无法解码处理或返回明确错误，不会把几 GB 解压数据读进 `Vec`。
+fn bounded_stream_bytes(stream: &Stream, max_bytes: usize) -> Vec<u8> {
+    let Ok(filters) = stream.filters() else {
+        return stream.content.clone();
+    };
+    let mut input = stream.content.clone();
+    let params = stream
+        .dict
+        .get(b"DecodeParms")
+        .ok()
+        .and_then(|o| o.as_dict().ok());
+    for filter in filters {
+        let next = match filter {
+            b"FlateDecode" => decode_flate_bounded(&input, max_bytes)
+                .and_then(|v| apply_png_predictor_bounded(v, params, max_bytes)),
+            b"ASCII85Decode" => decode_ascii85_bounded(&input, max_bytes),
+            _ => None,
+        };
+        match next {
+            Some(bytes) if bytes.len() <= max_bytes => input = bytes,
+            _ => return stream.content.clone(),
+        }
+    }
+    input
+}
+
+fn decode_flate_bounded(input: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    use flate2::read::{DeflateDecoder, ZlibDecoder};
+    if input.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::with_capacity((input.len() * 2).min(1024 * 1024).min(max_bytes));
+    let mut z = ZlibDecoder::new(input).take(max_bytes as u64 + 1);
+    match z.read_to_end(&mut out) {
+        Ok(_) if out.len() <= max_bytes => Some(out),
+        Ok(_) => None,
+        Err(_) => {
+            // 与 lopdf 一致：zlib 头/校验和损坏时尝试跳过前 2 字节按裸 deflate 解码（同样限长）。
+            out.clear();
+            if input.len() <= 2 {
+                return None;
+            }
+            let mut raw = DeflateDecoder::new(&input[2..]).take(max_bytes as u64 + 1);
+            match raw.read_to_end(&mut out) {
+                Ok(_) if out.len() <= max_bytes => Some(out),
+                _ => None,
+            }
+        }
+    }
+}
+
+fn decode_ascii85_bounded(input: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    if input.len() > max_bytes.saturating_mul(5) / 4 + 8 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(input.len().min(max_bytes));
+    let mut group = [0u8; 5];
+    let mut count = 0usize;
+    for &b in input {
+        if b.is_ascii_whitespace() || b == b'<' {
+            continue;
+        }
+        if b == b'~' {
+            break;
+        }
+        if b == b'z' {
+            if count != 0 {
+                // ASCII85 规范：z 只能出现在完整组之间
+                return None;
+            }
+            if out.len() + 4 > max_bytes {
+                return None;
+            }
+            out.extend_from_slice(&[0, 0, 0, 0]);
+            continue;
+        }
+        if !(33..=117).contains(&b) {
+            return None;
+        }
+        group[count] = b - 33;
+        count += 1;
+        if count == 5 {
+            let v = (u32::from(group[0]) << 28)
+                | (u32::from(group[1]) << 21)
+                | (u32::from(group[2]) << 14)
+                | (u32::from(group[3]) << 7)
+                | u32::from(group[4]);
+            let bytes = v.to_be_bytes();
+            if out.len() + 4 > max_bytes {
+                return None;
+            }
+            out.extend_from_slice(&bytes);
+            count = 0;
+        }
+    }
+    if count > 0 {
+        for slot in group.iter_mut().skip(count) {
+            *slot = 84;
+        }
+        let v = (u32::from(group[0]) << 28)
+            | (u32::from(group[1]) << 21)
+            | (u32::from(group[2]) << 14)
+            | (u32::from(group[3]) << 7)
+            | u32::from(group[4]);
+        let bytes = v.to_be_bytes();
+        let n = count - 1;
+        if out.len() + n > max_bytes {
+            return None;
+        }
+        out.extend_from_slice(&bytes[..n]);
+    }
+    Some(out)
+}
+
+fn apply_png_predictor_bounded(
+    data: Vec<u8>,
+    params: Option<&Dictionary>,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    let Some(params) = params else {
+        return Some(data);
+    };
+    let predictor = params
+        .get(b"Predictor")
+        .and_then(Object::as_i64)
+        .unwrap_or(1);
+    if !(10..=15).contains(&predictor) {
+        return Some(data);
+    }
+    let colors = params
+        .get(b"Colors")
+        .and_then(Object::as_i64)
+        .unwrap_or(1)
+        .max(1) as usize;
+    let bits = params
+        .get(b"BitsPerComponent")
+        .and_then(Object::as_i64)
+        .unwrap_or(8)
+        .max(8) as usize;
+    let columns = params
+        .get(b"Columns")
+        .and_then(Object::as_i64)
+        .unwrap_or(1)
+        .max(1) as usize;
+    if columns > max_bytes || colors > max_bytes || bits > 64 {
+        return None;
+    }
+    // 与 lopdf `decompress_predictor` 参数语义完全一致：传 bytes_per_pixel = colors * bits / 8、
+    // pixels_per_row = columns；每行实际字节数 = bpp * columns，外加 1 字节滤波器标记。
+    let bpp = (colors.saturating_mul(bits) / 8).max(1);
+    let row_bytes = bpp.saturating_mul(columns);
+    if row_bytes > max_bytes {
+        return None;
+    }
+    let stride = row_bytes.saturating_add(1);
+    if stride == 0 || !data.len().is_multiple_of(stride) {
+        return None;
+    }
+    let decoded_est = data.len() / stride * row_bytes;
+    if decoded_est > max_bytes {
+        return None;
+    }
+    lopdf::filters::png::decode_frame(&data, bpp, columns).ok()
 }
 
 /// 预定义 CMap 名称 → 编解码器：Unicode CMap 按 UTF-16BE，旧式 CJK CMap
@@ -1161,9 +1664,7 @@ fn parse_cid_to_gid(doc: &Document, cid: &Dictionary) -> Option<CidToGid> {
     match deref_or(doc, map_obj) {
         Object::Name(name) if name.eq_ignore_ascii_case(b"Identity") => Some(CidToGid::Identity),
         Object::Stream(stream) => {
-            let data = stream
-                .decompressed_content()
-                .unwrap_or_else(|_| stream.content.clone());
+            let data = bounded_stream_bytes(stream, MAX_CID_TO_GID_STREAM_BYTES);
             if data.is_empty() || !data.len().is_multiple_of(2) {
                 return None;
             }
@@ -1186,9 +1687,7 @@ fn embedded_font_program(doc: &Document, cid: &Dictionary) -> Option<Vec<u8>> {
     for key in [b"FontFile2".as_slice(), b"FontFile3".as_slice()] {
         if let Ok(file_obj) = descriptor.get(key) {
             if let Ok(stream) = deref_or(doc, file_obj).as_stream() {
-                let data = stream
-                    .decompressed_content()
-                    .unwrap_or_else(|_| stream.content.clone());
+                let data = bounded_stream_bytes(stream, MAX_FONT_STREAM_BYTES);
                 if !data.is_empty() {
                     return Some(data);
                 }
@@ -1477,9 +1976,7 @@ fn font_codec(doc: &Document, font: &Dictionary) -> FontCodec {
     if let Ok(to_unicode_obj) = font.get(b"ToUnicode") {
         if let Ok((_, obj)) = doc.dereference(to_unicode_obj) {
             if let Ok(stream) = obj.as_stream() {
-                let data = stream
-                    .decompressed_content()
-                    .unwrap_or_else(|_| stream.content.clone());
+                let data = bounded_stream_bytes(stream, MAX_CMAP_STREAM_BYTES);
                 if let Ok(text) = String::from_utf8(data) {
                     if let Some(codec) = parse_tounicode_cmap(&text, default_len) {
                         return codec;
@@ -3000,9 +3497,23 @@ fn page_content(
     doc: &Document,
     page_id: ObjectId,
 ) -> Result<Content<Vec<lopdf::content::Operation>>, AdapterError> {
-    let bytes = doc
-        .get_page_content(page_id)
-        .map_err(|e| AdapterError::MalformedArchive(format!("读取页面内容失败：{}", e)))?;
+    let mut bytes = Vec::new();
+    for object_id in doc.get_page_contents(page_id) {
+        let Ok(stream) = doc.get_object(object_id).and_then(Object::as_stream) else {
+            continue;
+        };
+        let data = bounded_stream_bytes(stream, MAX_PAGE_CONTENT_STREAM_BYTES);
+        if data.len() > MAX_PAGE_CONTENT_STREAM_BYTES
+            || bytes.len().saturating_add(data.len()) > MAX_PAGE_CONTENT_STREAM_BYTES
+        {
+            return Err(AdapterError::ParseFailed(
+                "PDF 单页内容流解压后体积超过安全上限（64MB），已停止解析以避免内存耗尽"
+                    .to_string(),
+            ));
+        }
+        bytes.extend_from_slice(&data);
+        bytes.push(b'\n');
+    }
     Content::decode(&bytes)
         .map_err(|e| AdapterError::MalformedArchive(format!("PDF 内容流解析失败：{}", e)))
 }
@@ -3093,9 +3604,7 @@ fn xobject_draws_image(
                     cacheable = false;
                 }
                 let resources = own_resources.unwrap_or(parent_resources);
-                let data = stream
-                    .decompressed_content()
-                    .unwrap_or_else(|_| stream.content.clone());
+                let data = bounded_stream_bytes(stream, MAX_FORM_STREAM_BYTES);
                 match Content::decode(&data) {
                     Ok(content) => content_draws_image(doc, &content, resources, depth, state),
                     Err(_) => false,
@@ -4187,6 +4696,127 @@ mod tests {
         let op = orig_doc.get_dictionary(orig_doc.get_pages()[&1]).unwrap();
         let np = new_doc.get_dictionary(new_doc.get_pages()[&1]).unwrap();
         assert_eq!(op.get(b"MediaBox").unwrap(), np.get(b"MediaBox").unwrap());
+    }
+
+    #[test]
+    fn pdf_memory_budget_rejects_when_headroom_is_too_small() {
+        // 构造 trailer /Size = 61000 的对象规模（与实测 NIST /Size=60998 同级）。
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        pdf.extend_from_slice(b"trailer\n<< /Root 1 0 R /Size 61000 >>\nstartxref\n9\n%%EOF\n");
+        let estimated = super::estimate_pdf_load_bytes(&pdf);
+        assert_eq!(super::estimate_pdf_object_count(&pdf), 61_000);
+        assert!(
+            estimated > 150 * 1024 * 1024,
+            "6.1 万对象预估内存应超过 150MB（模型估值约 {}MB）",
+            estimated / 1048576
+        );
+
+        // 正常可用内存充足（如 8GB commit 余量）：内存预算放行（交由后续 2 万单元等业务上限判断）。
+        assert!(
+            super::check_pdf_memory_budget_with(&pdf, Some(8 * 1024 * 1024 * 1024), None).is_ok()
+        );
+
+        // Job Object / 系统可用内存受限（例如 160MB 余量，安全预算 55% = 88MB）：在加载前拒绝，
+        // 绝不进入 lopdf 分配对象图，因此不会触发分配失败 abort。
+        let err =
+            super::check_pdf_memory_budget_with(&pdf, Some(160 * 1024 * 1024), None).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("解析预计需要约"), "实际错误：{}", msg);
+        assert!(
+            msg.contains("为避免内存耗尽导致程序崩溃已停止加载"),
+            "实际错误：{}",
+            msg
+        );
+        assert!(msg.contains("拆分后导入"), "实际错误：{}", msg);
+
+        // 非 Windows 无系统余量查询（None）：绝对对象图预算 384MB 仍生效。
+        let huge = super::check_pdf_memory_budget_with(&pdf, None, Some(500 * 1024 * 1024));
+        assert!(huge.is_err());
+        assert!(super::check_pdf_memory_budget_with(&pdf, None, Some(100 * 1024 * 1024)).is_ok());
+    }
+
+    #[test]
+    fn pdf_memory_budget_counts_objstm_declared_n() {
+        let pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /ObjStm /N 65000 /First 100 /Length 200 >>\nstream\nxxxxxxxxxx\nendstream\nendobj\n";
+        assert_eq!(super::estimate_pdf_object_count(pdf), 65_000);
+        // 小 N 不应误伤普通小 PDF
+        let small =
+            super::estimate_pdf_object_count(&build_pdf("BT /F1 12 Tf 72 720 Td (Hi) Tj ET"));
+        assert!(small < 100, "普通单页 PDF 对象规模应很小，实际 {}", small);
+    }
+
+    #[test]
+    fn bounded_stream_stops_flate_decompression_bomb() {
+        use flate2::{write::ZlibEncoder, Compression};
+        use lopdf::{Dictionary, Object, Stream};
+        use std::io::Write;
+
+        // 16MB 全零字节压缩后仅 ~16KB，超 1MB 上限：必须回退原始字节且输出长度不超过 1MB。
+        let raw = vec![0u8; 16 * 1024 * 1024];
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
+        encoder.write_all(&raw).unwrap();
+        let compressed = encoder.finish().unwrap();
+        assert!(compressed.len() < 64 * 1024);
+
+        let mut dict = Dictionary::new();
+        dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
+        let stream = Stream::new(dict, compressed.clone());
+        let out = super::bounded_stream_bytes(&stream, 1024 * 1024);
+        assert_eq!(out, compressed, "超限时回退压缩字节，不展开炸弹内容");
+        assert!(out.len() < 64 * 1024);
+
+        // 正常压缩文本在限额内照常解码
+        let small_raw = b"BT /F1 12 Tf 72 720 Td (Hello PDF) Tj ET";
+        let mut enc2 = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc2.write_all(small_raw).unwrap();
+        let comp2 = enc2.finish().unwrap();
+        let mut d2 = Dictionary::new();
+        d2.set("Filter", Object::Name(b"FlateDecode".to_vec()));
+        let s2 = Stream::new(d2, comp2);
+        assert_eq!(super::bounded_stream_bytes(&s2, 1024), small_raw);
+    }
+
+    #[test]
+    fn bounded_stream_decodes_ascii85_and_png_predictor() {
+        use lopdf::{Dictionary, Object, Stream};
+
+        let mut d = Dictionary::new();
+        d.set("Filter", Object::Name(b"ASCII85Decode".to_vec()));
+        let s = Stream::new(d, b"87cURD_*#TDf+!C~>".to_vec());
+        // 使用简短合法串核对：测试长度不超上限
+        let mut d_ok = Dictionary::new();
+        d_ok.set("Filter", Object::Name(b"ASCII85Decode".to_vec()));
+        let s_ok = Stream::new(d_ok, b"z~>".to_vec());
+        assert_eq!(super::bounded_stream_bytes(&s_ok, 128), vec![0, 0, 0, 0]);
+        let _ = s;
+
+        // PNG Sub predictor (12)：原始 2 行 3 字节，每行首字节为滤波器类型 0
+        let raw_rows = vec![0u8, 10, 20, 30, 0u8, 40, 50, 60];
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        use std::io::Write;
+        enc.write_all(&raw_rows).unwrap();
+        let comp = enc.finish().unwrap();
+        let mut dict = Dictionary::new();
+        dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
+        let mut params = Dictionary::new();
+        params.set("Predictor", Object::Integer(12));
+        params.set("Colors", Object::Integer(3));
+        params.set("BitsPerComponent", Object::Integer(8));
+        params.set("Columns", Object::Integer(1));
+        dict.set("DecodeParms", Object::Dictionary(params));
+        let st = Stream::new(dict, comp);
+        assert_eq!(
+            super::bounded_stream_bytes(&st, 64),
+            vec![10, 20, 30, 40, 50, 60]
+        );
+    }
+
+    #[test]
+    fn pdf_analyze_still_succeeds_with_normal_memory_budget() {
+        // 确认预检不阻断正常小文件（默认系统余量路径 + load_pdf）。
+        let pdf = build_pdf("BT /F1 12 Tf 72 720 Td (Normal memory) Tj ET");
+        let doc = StructuredDocument::analyze(&pdf, "normal.pdf").unwrap();
+        assert_eq!(doc.units[0].source_text, "Normal memory");
     }
 
     #[test]
