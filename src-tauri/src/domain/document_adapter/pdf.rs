@@ -3,10 +3,10 @@
 // 按同一基线分组数字原生 PDF 页面内容流中的文本显示操作（Tj / TJ / ' / "），
 // 保留页面尺寸、旋转、资源、图片、矢量图形、注释与书签等对象。文本优先按
 // 原字体的 ToUnicode / 嵌入式 CMap 流 / 预定义 Unicode 或旧式 CJK CMap /
-// WinAnsi / MacRoman / ASCII 编码安全写回；原字体无法表示译文时改用 PDF
-// 标准替代字体（Helvetica，或非嵌入中文 CID 字体；竖排原字体使用对应
-// `-V` 竖排 CMap 与 `/DW2`、`/W2`），可能带来字体样式与文字宽度变化，并
-// 在导出警告中明确提示。
+// 嵌入 TrueType/OpenType 字体 cmap 反查 / WinAnsi / MacRoman / ASCII 编码安全
+// 写回；原字体无法表示译文时改用 PDF 标准替代字体（Helvetica，或非嵌入中文
+// CID 字体；竖排原字体使用对应 `-V` 竖排 CMap 与 `/DW2`、`/W2`），可能带来
+// 字体样式与文字宽度变化，并在导出警告中明确提示。
 // 扫描版 PDF 会在分析阶段被识别并拒绝，不伪造布局转换；OCR/图像清理不在
 // 默认流程内。
 
@@ -725,6 +725,634 @@ fn type0_encoding_codec(doc: &Document, font: &Dictionary) -> Option<FontCodec> 
     }
 }
 
+#[derive(Debug)]
+enum CidToken {
+    Hex(Vec<u8>),
+    Int(i64),
+}
+
+fn tokenize_cid_block(block: &str) -> Vec<CidToken> {
+    let bytes = block.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'<' if i + 1 < bytes.len() && bytes[i + 1] != b'<' => {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end] != b'>' {
+                    end += 1;
+                }
+                if end >= bytes.len() {
+                    break;
+                }
+                if let Some(hex) = std::str::from_utf8(&bytes[start..end])
+                    .ok()
+                    .and_then(parse_hex_bytes)
+                {
+                    tokens.push(CidToken::Hex(hex));
+                }
+                i = end + 1;
+            }
+            b'<' => i += 2,
+            b'>' => {
+                i += if i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+                    2
+                } else {
+                    1
+                };
+            }
+            b if b.is_ascii_digit()
+                || ((b == b'-' || b == b'+')
+                    && i + 1 < bytes.len()
+                    && bytes[i + 1].is_ascii_digit()) =>
+            {
+                let start = i;
+                if b == b'-' || b == b'+' {
+                    i += 1;
+                }
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if let Ok(value) = std::str::from_utf8(&bytes[start..i])
+                    .unwrap_or("")
+                    .parse::<i64>()
+                {
+                    tokens.push(CidToken::Int(value));
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    tokens
+}
+
+fn cmap_blocks<'a>(text: &'a str, tag: &str, end_tag: &str) -> Vec<&'a str> {
+    let mut blocks = Vec::new();
+    let mut search = 0usize;
+    while let Some(rel) = text[search..].find(tag) {
+        let start = search + rel + tag.len();
+        let Some(end_rel) = text[start..].find(end_tag) else {
+            break;
+        };
+        blocks.push(&text[start..start + end_rel]);
+        search = start + end_rel + end_tag.len();
+    }
+    blocks
+}
+
+fn hex_code(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() || bytes.len() > 4 {
+        return None;
+    }
+    let mut code = 0u32;
+    for byte in bytes {
+        code = (code << 8) | u32::from(*byte);
+    }
+    Some(code)
+}
+
+fn cid_token_u16(token: &CidToken) -> Option<u16> {
+    match token {
+        CidToken::Int(value) => u16::try_from(*value).ok(),
+        CidToken::Hex(bytes) if bytes.len() == 2 => Some(u16::from_be_bytes([bytes[0], bytes[1]])),
+        CidToken::Hex(bytes) if bytes.len() == 1 => Some(u16::from(bytes[0])),
+        _ => None,
+    }
+}
+
+fn parse_cid_code_map(text: &str) -> (Option<usize>, Vec<(u32, usize, u16)>) {
+    const MAX_CID_MAP_ENTRIES: usize = 131_072;
+    let mut codespace_len: Option<usize> = None;
+    for block in cmap_blocks(text, "begincodespacerange", "endcodespacerange") {
+        let tokens = tokenize_cid_block(block);
+        let mut j = 0usize;
+        while j + 1 < tokens.len() {
+            if let (CidToken::Hex(lo), CidToken::Hex(hi)) = (&tokens[j], &tokens[j + 1]) {
+                if lo.len() == hi.len() && !lo.is_empty() && lo.len() <= 4 {
+                    codespace_len = Some(codespace_len.map_or(lo.len(), |cur| cur.min(lo.len())));
+                }
+            }
+            j += 2;
+        }
+    }
+    let mut entries: Vec<(u32, usize, u16)> = Vec::new();
+    for block in cmap_blocks(text, "begincidchar", "endcidchar") {
+        let tokens = tokenize_cid_block(block);
+        let mut j = 0usize;
+        while j + 1 < tokens.len() && entries.len() < MAX_CID_MAP_ENTRIES {
+            if let (CidToken::Hex(src), Some(cid)) = (&tokens[j], cid_token_u16(&tokens[j + 1])) {
+                if let Some(code) = hex_code(src) {
+                    entries.push((code, src.len(), cid));
+                }
+            }
+            j += 2;
+        }
+    }
+    for block in cmap_blocks(text, "begincidrange", "endcidrange") {
+        if entries.len() >= MAX_CID_MAP_ENTRIES {
+            break;
+        }
+        let tokens = tokenize_cid_block(block);
+        let mut j = 0usize;
+        while j + 2 < tokens.len() && entries.len() < MAX_CID_MAP_ENTRIES {
+            let (CidToken::Hex(lo), CidToken::Hex(hi), Some(start_cid)) =
+                (&tokens[j], &tokens[j + 1], cid_token_u16(&tokens[j + 2]))
+            else {
+                j += 1;
+                continue;
+            };
+            let (Some(lo_code), Some(hi_code)) = (hex_code(lo), hex_code(hi)) else {
+                j += 3;
+                continue;
+            };
+            if lo.len() != hi.len() || lo.is_empty() || hi_code < lo_code {
+                j += 3;
+                continue;
+            }
+            if hi_code - lo_code > 0xFFFF {
+                j += 3;
+                continue;
+            }
+            for offset in 0..=(hi_code - lo_code) {
+                if entries.len() >= MAX_CID_MAP_ENTRIES {
+                    break;
+                }
+                let Some(cid) = u32::from(start_cid)
+                    .checked_add(offset)
+                    .and_then(|value| u16::try_from(value).ok())
+                else {
+                    break;
+                };
+                entries.push((lo_code + offset, lo.len(), cid));
+            }
+            j += 3;
+        }
+    }
+    (codespace_len, entries)
+}
+
+#[derive(Debug)]
+enum CidToGid {
+    Identity,
+    Table(Vec<u16>),
+}
+
+impl CidToGid {
+    fn gid_for(&self, cid: u16) -> Option<u16> {
+        match self {
+            Self::Identity => Some(cid),
+            Self::Table(table) => table.get(usize::from(cid)).copied(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct CidMapping {
+    code_len: usize,
+    identity: bool,
+    inherited: Option<Box<CidMapping>>,
+    map: HashMap<u32, u16>,
+}
+
+fn cid_mapping_from_name(name: &[u8]) -> Option<CidMapping> {
+    let lower = String::from_utf8_lossy(name).to_ascii_lowercase();
+    if lower == "identity-h" || lower == "identity-v" {
+        Some(CidMapping {
+            code_len: 2,
+            identity: true,
+            inherited: None,
+            map: HashMap::new(),
+        })
+    } else {
+        None
+    }
+}
+
+fn cid_mapping_base(
+    doc: &Document,
+    dict: &Dictionary,
+    text: Option<&str>,
+    depth: usize,
+) -> Option<CidMapping> {
+    if depth > 4 {
+        return None;
+    }
+    if let Ok(use_obj) = dict.get(b"UseCMap") {
+        let found = match deref_or(doc, use_obj) {
+            Object::Name(name) => cid_mapping_from_name(name),
+            Object::Stream(stream) => cid_mapping_stream(doc, stream, depth + 1),
+            Object::Dictionary(sub) => cid_mapping_dict(doc, sub, depth + 1),
+            _ => None,
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+    if let Some(text) = text {
+        for name in parse_cmap_usecmap_names(text)
+            .into_iter()
+            .chain(parse_cmap_key_name(text, "/UseCMap"))
+        {
+            if let Some(base) = cid_mapping_from_name(name.as_bytes()) {
+                return Some(base);
+            }
+        }
+    }
+    let cmap_name = cmap_key_name(doc, dict, b"CMapName").or_else(|| {
+        text.and_then(|text| parse_cmap_key_name(text, "/CMapName"))
+            .map(String::into_bytes)
+    });
+    cmap_name.and_then(|name| cid_mapping_from_name(&name))
+}
+
+fn cid_mapping_dict(doc: &Document, dict: &Dictionary, depth: usize) -> Option<CidMapping> {
+    if depth > 4 {
+        return None;
+    }
+    cid_mapping_base(doc, dict, None, depth)
+}
+
+fn cid_mapping_stream(doc: &Document, stream: &Stream, depth: usize) -> Option<CidMapping> {
+    if depth > 4 {
+        return None;
+    }
+    let text = stream_text_lossy(stream)?;
+    cid_mapping_from_text(doc, &stream.dict, &text, depth)
+}
+
+fn cid_mapping_from_text(
+    doc: &Document,
+    dict: &Dictionary,
+    text: &str,
+    depth: usize,
+) -> Option<CidMapping> {
+    let inherited = cid_mapping_base(doc, dict, Some(text), depth);
+    let (codespace_len, entries) = parse_cid_code_map(text);
+    if entries.is_empty() && inherited.is_none() {
+        return None;
+    }
+    let mut length_counts: HashMap<usize, usize> = HashMap::new();
+    for (_, len, _) in &entries {
+        *length_counts.entry(*len).or_insert(0) += 1;
+    }
+    let entry_len = length_counts
+        .into_iter()
+        .max_by_key(|(len, count)| (*count, *len))
+        .map(|(len, _)| len);
+    let code_len = entry_len
+        .or(codespace_len)
+        .or_else(|| {
+            inherited
+                .as_ref()
+                .map(|base| base.code_len)
+                .filter(|len| *len > 0)
+        })
+        .unwrap_or(2);
+    let mut map = HashMap::new();
+    for (code, len, cid) in entries {
+        if len == code_len {
+            map.insert(code, cid);
+        }
+    }
+    if map.is_empty() && inherited.is_none() {
+        return None;
+    }
+    Some(CidMapping {
+        code_len,
+        identity: false,
+        inherited: inherited.map(Box::new),
+        map,
+    })
+}
+
+fn cid_mapping_for_encoding(doc: &Document, encoding: &Object, depth: usize) -> Option<CidMapping> {
+    if depth > 4 {
+        return None;
+    }
+    match deref_or(doc, encoding) {
+        Object::Name(name) => cid_mapping_from_name(name),
+        Object::Stream(stream) => cid_mapping_stream(doc, stream, depth),
+        Object::Dictionary(dict) => cid_mapping_dict(doc, dict, depth),
+        _ => None,
+    }
+}
+
+fn parse_cid_to_gid(doc: &Document, cid: &Dictionary) -> Option<CidToGid> {
+    let Ok(map_obj) = cid.get(b"CIDToGIDMap") else {
+        // CIDFontType2 未声明时按规范等价于 /Identity。
+        return Some(CidToGid::Identity);
+    };
+    match deref_or(doc, map_obj) {
+        Object::Name(name) if name.eq_ignore_ascii_case(b"Identity") => Some(CidToGid::Identity),
+        Object::Stream(stream) => {
+            let data = stream
+                .decompressed_content()
+                .unwrap_or_else(|_| stream.content.clone());
+            if data.is_empty() || !data.len().is_multiple_of(2) {
+                return None;
+            }
+            let table = data
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .take(usize::from(u16::MAX) + 1)
+                .map(|chunk| u16::from_be_bytes(*chunk))
+                .collect();
+            Some(CidToGid::Table(table))
+        }
+        _ => None,
+    }
+}
+
+fn embedded_font_program(doc: &Document, cid: &Dictionary) -> Option<Vec<u8>> {
+    let descriptor_obj = cid.get(b"FontDescriptor").ok()?;
+    let descriptor = deref_or(doc, descriptor_obj).as_dict().ok()?;
+    for key in [b"FontFile2".as_slice(), b"FontFile3".as_slice()] {
+        if let Ok(file_obj) = descriptor.get(key) {
+            if let Ok(stream) = deref_or(doc, file_obj).as_stream() {
+                let data = stream
+                    .decompressed_content()
+                    .unwrap_or_else(|_| stream.content.clone());
+                if !data.is_empty() {
+                    return Some(data);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn be_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+    let slice = bytes.get(offset..offset.checked_add(2)?)?;
+    Some(u16::from_be_bytes([slice[0], slice[1]]))
+}
+
+fn be_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset.checked_add(4)?)?;
+    Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn cmap_code_to_char(code: u32) -> Option<char> {
+    if code < 0x20 || (0xD800..=0xDFFF).contains(&code) || code == 0xFFFD || code > 0x10FFFF {
+        return None;
+    }
+    char::from_u32(code)
+}
+
+fn embedded_font_cmap_table(font: &[u8]) -> Option<&[u8]> {
+    let num_tables = usize::from(be_u16(font, 4)?);
+    for index in 0..num_tables.min(256) {
+        let record = 12 + index * 16;
+        if font.get(record..record + 4) != Some(b"cmap") {
+            continue;
+        }
+        let offset = be_u32(font, record + 8)? as usize;
+        let length = be_u32(font, record + 12)? as usize;
+        return font.get(offset..offset.checked_add(length)?);
+    }
+    None
+}
+
+fn parse_cmap_format12(cmap: &[u8], offset: usize) -> HashMap<u16, char> {
+    let mut out = HashMap::new();
+    let groups = be_u32(cmap, offset + 12).unwrap_or(0) as usize;
+    let mut budget = 200_000usize;
+    for index in 0..groups.min(65_536) {
+        if budget == 0 {
+            break;
+        }
+        let base = offset + 16 + index * 12;
+        let (Some(start), Some(end), Some(start_gid)) = (
+            be_u32(cmap, base),
+            be_u32(cmap, base + 4),
+            be_u32(cmap, base + 8),
+        ) else {
+            break;
+        };
+        if end < start {
+            continue;
+        }
+        let mut code = start;
+        let mut gid = start_gid;
+        while code <= end && budget > 0 {
+            budget -= 1;
+            if (1..=0xFFFF).contains(&gid) {
+                if let Some(ch) = cmap_code_to_char(code) {
+                    out.entry(gid as u16).or_insert(ch);
+                }
+            }
+            if code == u32::MAX {
+                break;
+            }
+            code += 1;
+            gid = gid.saturating_add(1);
+        }
+    }
+    out
+}
+
+fn parse_cmap_format4(cmap: &[u8], offset: usize) -> HashMap<u16, char> {
+    let mut out = HashMap::new();
+    let seg_count = usize::from(be_u16(cmap, offset + 6).unwrap_or(0)) / 2;
+    if seg_count == 0 {
+        return out;
+    }
+    let end_codes = offset + 14;
+    let start_codes = end_codes + seg_count * 2 + 2;
+    let id_deltas = start_codes + seg_count * 2;
+    let id_range_offsets = id_deltas + seg_count * 2;
+    let mut budget = 200_000usize;
+    for index in 0..seg_count {
+        if budget == 0 {
+            break;
+        }
+        let Some(end) = be_u16(cmap, end_codes + index * 2) else {
+            break;
+        };
+        let Some(start) = be_u16(cmap, start_codes + index * 2) else {
+            break;
+        };
+        let delta = be_u16(cmap, id_deltas + index * 2).unwrap_or(0);
+        let range_offset = usize::from(be_u16(cmap, id_range_offsets + index * 2).unwrap_or(0));
+        if start > end {
+            continue;
+        }
+        for code in start..=end {
+            if budget == 0 {
+                break;
+            }
+            budget -= 1;
+            if code == 0xFFFF {
+                continue;
+            }
+            let gid = if range_offset == 0 {
+                code.wrapping_add(delta)
+            } else {
+                let glyph_pos =
+                    id_range_offsets + index * 2 + range_offset + 2 * usize::from(code - start);
+                match be_u16(cmap, glyph_pos) {
+                    Some(0) | None => continue,
+                    Some(raw) => raw.wrapping_add(delta),
+                }
+            };
+            if gid == 0 {
+                continue;
+            }
+            if let Some(ch) = cmap_code_to_char(u32::from(code)) {
+                out.entry(gid).or_insert(ch);
+            }
+        }
+        if start == 0xFFFF {
+            break;
+        }
+    }
+    out
+}
+
+fn embedded_font_gid_to_unicode(font: &[u8]) -> HashMap<u16, char> {
+    let Some(cmap) = embedded_font_cmap_table(font) else {
+        return HashMap::new();
+    };
+    let num_records = usize::from(be_u16(cmap, 2).unwrap_or(0));
+    let mut candidates: Vec<(u8, usize)> = Vec::new();
+    for index in 0..num_records.min(256) {
+        let record = 4 + index * 8;
+        let platform = be_u16(cmap, record).unwrap_or(0);
+        let encoding = be_u16(cmap, record + 2).unwrap_or(0);
+        let offset = be_u32(cmap, record + 4).unwrap_or(u32::MAX) as usize;
+        if platform == 3 && encoding == 0 {
+            continue;
+        }
+        let format = be_u16(cmap, offset).unwrap_or(0);
+        let rank = match (platform, encoding, format) {
+            (3, 10, 12) => 0,
+            (0, _, 12) => 1,
+            (_, _, 12) => 2,
+            (3, 1, 4) => 3,
+            (0, _, 4) => 4,
+            (_, _, 4) => 5,
+            _ => continue,
+        };
+        candidates.push((rank, offset));
+    }
+    candidates.sort_by_key(|(rank, _)| *rank);
+    for (_, offset) in candidates {
+        let format = be_u16(cmap, offset).unwrap_or(0);
+        let map = match format {
+            12 => parse_cmap_format12(cmap, offset),
+            4 => parse_cmap_format4(cmap, offset),
+            _ => continue,
+        };
+        if !map.is_empty() {
+            return map;
+        }
+    }
+    HashMap::new()
+}
+
+fn apply_cid_mapping(
+    mapping: &CidMapping,
+    gid_to_chars: &HashMap<u16, char>,
+    cid_to_gid: &CidToGid,
+    decode: &mut HashMap<u32, String>,
+) {
+    if let Some(base) = &mapping.inherited {
+        apply_cid_mapping(base, gid_to_chars, cid_to_gid, decode);
+    }
+    if mapping.identity {
+        match cid_to_gid {
+            CidToGid::Identity => {
+                for (&gid, &ch) in gid_to_chars {
+                    decode.insert(u32::from(gid), ch.to_string());
+                }
+            }
+            CidToGid::Table(table) => {
+                for (index, &gid) in table.iter().enumerate() {
+                    let Ok(cid) = u16::try_from(index) else {
+                        break;
+                    };
+                    if gid == 0 {
+                        continue;
+                    }
+                    if let Some(&ch) = gid_to_chars.get(&gid) {
+                        decode
+                            .entry(u32::from(cid))
+                            .or_insert_with(|| ch.to_string());
+                    }
+                }
+            }
+        }
+    }
+    for (&code, &cid) in &mapping.map {
+        decode.remove(&code);
+        let Some(gid) = cid_to_gid.gid_for(cid) else {
+            continue;
+        };
+        if gid == 0 {
+            continue;
+        }
+        if let Some(&ch) = gid_to_chars.get(&gid) {
+            decode.insert(code, ch.to_string());
+        }
+    }
+}
+
+/// 对没有 ToUnicode 且 Encoding 为 Identity-H/V 或自定义 CID CMap 的 Type0
+/// CIDFontType2，从嵌入 TrueType/OpenType 字体的 cmap 表反查 GID → Unicode，
+/// 再经 CMap 的 code → CID 与 `/CIDToGIDMap` 还原内容流码 → 字符映射。
+fn embedded_font_codec(doc: &Document, font: &Dictionary) -> Option<FontCodec> {
+    let descendants_obj = font.get(b"DescendantFonts").ok()?;
+    let descendants = deref_or(doc, descendants_obj).as_array().ok()?;
+    let cid = deref_or(doc, descendants.first()?).as_dict().ok()?;
+    let subtype = cid.get(b"Subtype").ok()?.as_name().ok()?;
+    if !subtype.eq_ignore_ascii_case(b"CIDFontType2") {
+        return None;
+    }
+    let font_program = embedded_font_program(doc, cid)?;
+    let gid_to_chars = embedded_font_gid_to_unicode(&font_program);
+    if gid_to_chars.is_empty() {
+        return None;
+    }
+    let cid_to_gid = parse_cid_to_gid(doc, cid)?;
+    let encoding = font.get(b"Encoding").ok()?;
+    let mapping = cid_mapping_for_encoding(doc, encoding, 0)?;
+    let code_len = if (1..=4).contains(&mapping.code_len) {
+        mapping.code_len
+    } else {
+        2
+    };
+    let mut decode = HashMap::new();
+    apply_cid_mapping(&mapping, &gid_to_chars, &cid_to_gid, &mut decode);
+    if code_len < 4 {
+        let max_code = 1u32 << (code_len * 8);
+        decode.retain(|code, _| *code < max_code);
+    }
+    if decode.is_empty() {
+        return None;
+    }
+    let mut encode = HashMap::new();
+    for (&code, unicode) in &decode {
+        let mut chars = unicode.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            let entry = encode.entry(ch).or_insert(code);
+            if code < *entry {
+                *entry = code;
+            }
+        }
+    }
+    Some(FontCodec::ToUnicode {
+        code_len,
+        decode,
+        encode,
+    })
+}
+
 fn font_codec(doc: &Document, font: &Dictionary) -> FontCodec {
     let subtype = font
         .get(b"Subtype")
@@ -752,6 +1380,9 @@ fn font_codec(doc: &Document, font: &Dictionary) -> FontCodec {
     }
     if subtype.as_deref() == Some(&b"type0"[..]) {
         if let Some(codec) = type0_encoding_codec(doc, font) {
+            return codec;
+        }
+        if let Some(codec) = embedded_font_codec(doc, font) {
             return codec;
         }
         return FontCodec::Unsupported;
@@ -4001,6 +4632,146 @@ mod tests {
         out
     }
 
+    fn minimal_sfnt_with_cmap(cmap: &[u8]) -> Vec<u8> {
+        let mut font = Vec::new();
+        font.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        font.extend_from_slice(&1u16.to_be_bytes());
+        font.extend_from_slice(&0u16.to_be_bytes());
+        font.extend_from_slice(&0u16.to_be_bytes());
+        font.extend_from_slice(&0u16.to_be_bytes());
+        font.extend_from_slice(b"cmap");
+        font.extend_from_slice(&0u32.to_be_bytes());
+        font.extend_from_slice(&28u32.to_be_bytes());
+        font.extend_from_slice(&(cmap.len() as u32).to_be_bytes());
+        font.extend_from_slice(cmap);
+        font
+    }
+
+    fn minimal_ttf_with_format12_cmap(pairs: &[(u32, u16)]) -> Vec<u8> {
+        let mut groups = pairs.to_vec();
+        groups.sort_by_key(|(code, _)| *code);
+        let sub_len = 16 + groups.len() * 12;
+        let cmap_len = 12 + sub_len;
+        let mut cmap = Vec::with_capacity(cmap_len);
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&3u16.to_be_bytes());
+        cmap.extend_from_slice(&10u16.to_be_bytes());
+        cmap.extend_from_slice(&12u32.to_be_bytes());
+        cmap.extend_from_slice(&12u16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&(sub_len as u32).to_be_bytes());
+        cmap.extend_from_slice(&0u32.to_be_bytes());
+        cmap.extend_from_slice(&(groups.len() as u32).to_be_bytes());
+        for (code, gid) in &groups {
+            cmap.extend_from_slice(&code.to_be_bytes());
+            cmap.extend_from_slice(&code.to_be_bytes());
+            cmap.extend_from_slice(&u32::from(*gid).to_be_bytes());
+        }
+        minimal_sfnt_with_cmap(&cmap)
+    }
+
+    fn minimal_ttf_with_format4_cmap(pairs: &[(u16, u16)]) -> Vec<u8> {
+        let mut entries = pairs.to_vec();
+        entries.sort_by_key(|(code, _)| *code);
+        entries.push((0xFFFF, 0));
+        let seg_count = entries.len() as u16;
+        let seg_count_x2 = seg_count * 2;
+        let sub_len = 16 + usize::from(seg_count) * 8;
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&3u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&12u32.to_be_bytes());
+        cmap.extend_from_slice(&4u16.to_be_bytes());
+        cmap.extend_from_slice(&(sub_len as u16).to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&seg_count_x2.to_be_bytes());
+        cmap.extend_from_slice(&seg_count_x2.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        for (code, _) in &entries {
+            cmap.extend_from_slice(&code.to_be_bytes());
+        }
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        for (code, _) in &entries {
+            cmap.extend_from_slice(&code.to_be_bytes());
+        }
+        for (code, gid) in &entries {
+            let delta = gid.wrapping_sub(*code);
+            cmap.extend_from_slice(&delta.to_be_bytes());
+        }
+        for _ in &entries {
+            cmap.extend_from_slice(&0u16.to_be_bytes());
+        }
+        minimal_sfnt_with_cmap(&cmap)
+    }
+
+    fn pdf_with_embedded_cidfont(
+        content: &str,
+        encoding_name: Option<&str>,
+        cmap_text: Option<&str>,
+        cid_to_gid_map: Option<&[u8]>,
+        cmap_pairs: &[(u32, u16)],
+    ) -> Vec<u8> {
+        use lopdf::{Dictionary, Object, Stream};
+
+        let base = build_pdf(content);
+        let mut doc = lopdf::Document::load_mem(&base).unwrap();
+        let font_file_id = doc.add_object(Object::Stream(Stream::new(
+            Dictionary::new(),
+            minimal_ttf_with_format12_cmap(cmap_pairs),
+        )));
+        let mut descriptor = Dictionary::new();
+        descriptor.set("Type", Object::Name(b"FontDescriptor".to_vec()));
+        descriptor.set("FontName", Object::Name(b"TestEmbedded".to_vec()));
+        descriptor.set("FontFile2", Object::Reference(font_file_id));
+        let descriptor_id = doc.add_object(Object::Dictionary(descriptor));
+        let mut cid = Dictionary::new();
+        cid.set("Type", Object::Name(b"Font".to_vec()));
+        cid.set("Subtype", Object::Name(b"CIDFontType2".to_vec()));
+        cid.set("BaseFont", Object::Name(b"TestEmbedded".to_vec()));
+        cid.set("FontDescriptor", Object::Reference(descriptor_id));
+        cid.set("DW", Object::Integer(1000));
+        cid.set(
+            "DW2",
+            Object::Array(vec![Object::Integer(880), Object::Integer(-1000)]),
+        );
+        match cid_to_gid_map {
+            Some(bytes) => {
+                let map_id = doc.add_object(Object::Stream(Stream::new(
+                    Dictionary::new(),
+                    bytes.to_vec(),
+                )));
+                cid.set("CIDToGIDMap", Object::Reference(map_id));
+            }
+            None => cid.set("CIDToGIDMap", Object::Name(b"Identity".to_vec())),
+        }
+        let cid_id = doc.add_object(Object::Dictionary(cid));
+        let mut font = Dictionary::new();
+        font.set("Type", Object::Name(b"Font".to_vec()));
+        font.set("Subtype", Object::Name(b"Type0".to_vec()));
+        font.set("BaseFont", Object::Name(b"TestEmbedded".to_vec()));
+        if let Some(name) = encoding_name {
+            font.set("Encoding", Object::Name(name.as_bytes().to_vec()));
+        } else if let Some(text) = cmap_text {
+            let cmap_id = doc.add_object(Object::Stream(Stream::new(
+                Dictionary::new(),
+                text.as_bytes().to_vec(),
+            )));
+            font.set("Encoding", Object::Reference(cmap_id));
+        }
+        font.set(
+            "DescendantFonts",
+            Object::Array(vec![Object::Reference(cid_id)]),
+        );
+        doc.objects.insert((4, 0), Object::Dictionary(font));
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    }
+
     fn tf_sizes(pdf: &[u8]) -> Vec<f64> {
         let doc = lopdf::Document::load_mem(pdf).unwrap();
         let page_id = doc.get_pages()[&1];
@@ -4941,6 +5712,152 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.code == "pdf_unsupported_font_preserved"));
+    }
+
+    #[test]
+    fn embedded_font_cmap_format4_reverse_maps_gid_to_unicode() {
+        let font = minimal_ttf_with_format4_cmap(&[(0x0041, 1), (0x0042, 2), (0x4F60, 3)]);
+        let map = super::embedded_font_gid_to_unicode(&font);
+        assert_eq!(map.get(&1), Some(&'A'));
+        assert_eq!(map.get(&2), Some(&'B'));
+        assert_eq!(map.get(&3), Some(&'你'));
+        assert_eq!(map.len(), 3);
+
+        // idRangeOffset 指向 glyphIdArray 的格式 4 子表。
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&3u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&12u32.to_be_bytes());
+        cmap.extend_from_slice(&4u16.to_be_bytes());
+        cmap.extend_from_slice(&38u16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&4u16.to_be_bytes());
+        cmap.extend_from_slice(&4u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&0x0043u16.to_be_bytes());
+        cmap.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&0x0041u16.to_be_bytes());
+        cmap.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&4u16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        for gid in [5u16, 6, 7] {
+            cmap.extend_from_slice(&gid.to_be_bytes());
+        }
+        let font = minimal_sfnt_with_cmap(&cmap);
+        let map = super::embedded_font_gid_to_unicode(&font);
+        assert_eq!(map.get(&5), Some(&'A'));
+        assert_eq!(map.get(&6), Some(&'B'));
+        assert_eq!(map.get(&7), Some(&'C'));
+        assert_eq!(map.len(), 3);
+    }
+
+    #[test]
+    fn pdf_embedded_font_cmap_recovers_unicode_for_identity_encoding() {
+        let content = "BT /F1 12 Tf 1 0 0 1 100 700 Tm <000100020003> Tj ET";
+        let pdf = pdf_with_embedded_cidfont(
+            content,
+            Some("Identity-V"),
+            None,
+            None,
+            &[(0x4F60, 1), (0x597D, 2), (0x0041, 3)],
+        );
+        let doc = StructuredDocument::analyze(&pdf, "embedded-identity.pdf").unwrap();
+        assert_eq!(doc.units.len(), 1);
+        assert_eq!(doc.units[0].source_text, "你好A");
+        assert!(!doc
+            .manifest
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_unmapped_text_preserved"));
+        assert!(!doc
+            .manifest
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_unsupported_font_preserved"));
+
+        let results = vec![UnitResult::done(&doc.units[0], "好你")];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(!artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_fallback_font_used"));
+        let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        assert_eq!(out.units[0].source_text, "好你");
+
+        // 嵌入字体 cmap 未覆盖的译文仍回退竖排标准字体安全写回。
+        let results = vec![UnitResult::done(&doc.units[0], "Hello")];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_fallback_font_used"));
+        let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        assert_eq!(out.units[0].source_text, "Hello");
+    }
+
+    #[test]
+    fn pdf_embedded_font_cmap_recovers_unicode_for_custom_cid_cmap() {
+        let cmap = "begincmap\n/CMapName /Custom-V def\n/WMode 1 def\n\
+            1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n\
+            1 begincidrange\n<0001> <0002> 10\nendcidrange\n\
+            1 begincidchar\n<0005> 12\nendcidchar\nendcmap\n";
+        let mut cid_to_gid = vec![0u8; 13 * 2];
+        for (cid, gid) in [(10u16, 1u16), (11, 2), (12, 3)] {
+            let at = usize::from(cid) * 2;
+            cid_to_gid[at..at + 2].copy_from_slice(&gid.to_be_bytes());
+        }
+        let content = "BT /F1 12 Tf 1 0 0 1 100 700 Tm <000100020005> Tj ET";
+        let pdf = pdf_with_embedded_cidfont(
+            content,
+            None,
+            Some(cmap),
+            Some(&cid_to_gid),
+            &[(0x4F60, 1), (0x597D, 2), (0x0041, 3)],
+        );
+        let doc = StructuredDocument::analyze(&pdf, "embedded-cmap.pdf").unwrap();
+        assert_eq!(doc.units.len(), 1);
+        assert_eq!(doc.units[0].source_text, "你好A");
+        assert!(!doc
+            .manifest
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_unmapped_text_preserved"));
+        let results = vec![UnitResult::done(&doc.units[0], "好你")];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(!artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_fallback_font_used"));
+        let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        assert_eq!(out.units[0].source_text, "好你");
+
+        // 自定义 CMap 流通过 usecmap 继承 Identity-V，码位直接等于 CID。
+        let cmap = "begincmap\n/Identity-V usecmap\n\
+            1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\nendcmap\n";
+        let pdf = pdf_with_embedded_cidfont(
+            "BT /F1 12 Tf 1 0 0 1 100 700 Tm <00010002> Tj ET",
+            None,
+            Some(cmap),
+            None,
+            &[(0x4F60, 1), (0x597D, 2)],
+        );
+        let doc = StructuredDocument::analyze(&pdf, "embedded-usecmap.pdf").unwrap();
+        assert_eq!(doc.units.len(), 1);
+        assert_eq!(doc.units[0].source_text, "你好");
+        let results = vec![UnitResult::done(&doc.units[0], "好你")];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(!artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_fallback_font_used"));
+        let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        assert_eq!(out.units[0].source_text, "好你");
     }
 
     #[test]
