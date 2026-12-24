@@ -2,9 +2,10 @@
 //
 // 按同一基线分组数字原生 PDF 页面内容流中的文本显示操作（Tj / TJ / ' / "），
 // 保留页面尺寸、旋转、资源、图片、矢量图形、注释与书签等对象。文本优先按
-// 原字体的 ToUnicode / WinAnsi / MacRoman / ASCII 编码安全写回；原字体无法
-// 表示译文时改用 PDF 标准替代字体（Helvetica 或预定义 Unicode CMap 的中文
-// CID 字体），可能带来字体样式与文字宽度变化，并在导出警告中明确提示。
+// 原字体的 ToUnicode / 嵌入式 CMap 流 / 预定义 Unicode 或旧式 CJK CMap /
+// WinAnsi / MacRoman / ASCII 编码安全写回；原字体无法表示译文时改用 PDF
+// 标准替代字体（Helvetica，或非嵌入中文 CID 字体），可能带来字体样式与
+// 文字宽度变化，并在导出警告中明确提示。
 // 扫描版 PDF 会在分析阶段被识别并拒绝，不伪造布局转换；OCR/图像清理不在
 // 默认流程内。
 
@@ -37,6 +38,9 @@ enum FontCodec {
     /// Type0 预定义 Unicode CMap（Uni*-UCS2-H / Uni*-UTF16-H）按 UTF-16BE
     /// 直接映射 Unicode；用来读写标准替代字体的文本。
     Utf16Be,
+    /// 旧式 CJK 编码 CMap（GBK/GB18030/Big5/Shift_JIS/EUC-JP/EUC-KR 及其竖排
+    /// 变体）；用于解码/重编码内容流文本字节。
+    Legacy(&'static encoding_rs::Encoding),
     WinAnsi,
     MacRoman,
     Ascii,
@@ -73,6 +77,13 @@ impl FontCodec {
                     .map(|chunk| u16::from_be_bytes(*chunk))
                     .collect();
                 String::from_utf16(&units).ok()
+            }
+            Self::Legacy(encoding) => {
+                let (text, _, had_errors) = encoding.decode(bytes);
+                if had_errors {
+                    return None;
+                }
+                Some(text.into_owned())
             }
             Self::WinAnsi => {
                 let (text, _, had_errors) = encoding_rs::WINDOWS_1252.decode(bytes);
@@ -122,6 +133,14 @@ impl FontCodec {
                     out.extend_from_slice(&unit.to_be_bytes());
                 }
                 Some(out)
+            }
+            Self::Legacy(encoding) => {
+                let (bytes, _, had_unmappable) = encoding.encode(text);
+                if had_unmappable {
+                    None
+                } else {
+                    Some(bytes.into_owned())
+                }
             }
             Self::WinAnsi => {
                 let (bytes, _, had_unmappable) = encoding_rs::WINDOWS_1252.encode(text);
@@ -508,6 +527,203 @@ fn increment_bytes(bytes: &mut [u8]) -> bool {
     false
 }
 
+fn stream_text_lossy(stream: &Stream) -> Option<String> {
+    let data = stream
+        .decompressed_content()
+        .unwrap_or_else(|_| stream.content.clone());
+    if data.is_empty() {
+        None
+    } else {
+        Some(String::from_utf8_lossy(&data).into_owned())
+    }
+}
+
+/// 预定义 CMap 名称 → 编解码器：Unicode CMap 按 UTF-16BE，旧式 CJK CMap
+/// 交给 encoding_rs。`Identity-H/V` 等不携带 Unicode 映射的名称返回 None。
+fn predefined_cmap_codec(name: &[u8]) -> Option<FontCodec> {
+    let lower = String::from_utf8_lossy(name).to_ascii_lowercase();
+    if lower.contains("ucs2") || lower.contains("utf16") {
+        return Some(FontCodec::Utf16Be);
+    }
+    if lower.contains("gbk2k") || lower.contains("gb18030") {
+        return Some(FontCodec::Legacy(encoding_rs::GB18030));
+    }
+    if lower.contains("gbk")
+        || lower.contains("gb-euc")
+        || lower.contains("gbpc-euc")
+        || lower.contains("gb2312")
+    {
+        return Some(FontCodec::Legacy(encoding_rs::GBK));
+    }
+    if lower.contains("etens")
+        || lower.contains("eteb")
+        || lower.contains("big5")
+        || lower.contains("hkbig")
+        || lower.contains("hk-euc")
+    {
+        return Some(FontCodec::Legacy(encoding_rs::BIG5));
+    }
+    if lower.contains("rksj")
+        || lower.contains("sjis")
+        || lower.contains("shift_jis")
+        || lower.contains("shift-jis")
+        || lower.contains("90ms")
+        || lower.contains("90pv")
+        || lower.contains("83pv")
+    {
+        return Some(FontCodec::Legacy(encoding_rs::SHIFT_JIS));
+    }
+    if lower.contains("euc-jp") || lower.contains("eucjp") || lower == "euc-h" || lower == "euc-v" {
+        return Some(FontCodec::Legacy(encoding_rs::EUC_JP));
+    }
+    if lower.contains("ksc") || lower.contains("uhc") || lower.contains("korean") {
+        return Some(FontCodec::Legacy(encoding_rs::EUC_KR));
+    }
+    None
+}
+
+fn cmap_key_name(doc: &Document, dict: &Dictionary, key: &[u8]) -> Option<Vec<u8>> {
+    let obj = dict.get(key).ok()?;
+    let resolved = deref_or(doc, obj);
+    resolved.as_name().ok().map(|name| name.to_vec())
+}
+
+/// 从 CMap 流文本中读取 `/<key> /Name`（如 `/CMapName /UniGB-UCS2-V`）。
+fn parse_cmap_key_name(text: &str, key: &str) -> Option<String> {
+    let mut search = 0usize;
+    while let Some(rel) = text[search..].find(key) {
+        let idx = search + rel;
+        let after = &text[idx + key.len()..];
+        let trimmed = after.trim_start();
+        if let Some(rest) = trimmed.strip_prefix('/') {
+            let end = rest
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(c, '/' | '<' | '>' | '[' | ']' | '(' | ')' | '{' | '}')
+                })
+                .unwrap_or(rest.len());
+            if end > 0 {
+                return Some(rest[..end].to_string());
+            }
+        }
+        search = idx + key.len();
+    }
+    None
+}
+
+/// 读取 CMap 文本里的 `/Base usecmap` 基 CMap 名称（可能跨行）。
+fn parse_cmap_usecmap_names(text: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut search = 0usize;
+    while let Some(rel) = text[search..].find("usecmap") {
+        let idx = search + rel;
+        let before = text[..idx].trim_end();
+        if let Some(slash) = before.rfind('/') {
+            let name = &before[slash + 1..];
+            if !name.is_empty()
+                && !name.contains(char::is_whitespace)
+                && !name.contains(['/', '<', '>', '[', ']', '(', ')', '{', '}'])
+            {
+                names.push(name.to_string());
+            }
+        }
+        search = idx + "usecmap".len();
+    }
+    names
+}
+
+/// 解析嵌入式 CMap（Encoding 流或其字典）为编解码器：
+/// 先尝试流内的 Unicode 映射（bfchar/bfrange），再依次追 `UseCMap`/`usecmap`
+/// 与 `CMapName` 指向的预定义 Unicode/旧式 CJK CMap。
+fn embedded_cmap_codec(doc: &Document, stream: &Stream, depth: usize) -> Option<FontCodec> {
+    if depth > 4 {
+        return None;
+    }
+    let text = stream_text_lossy(stream);
+    if let Some(text) = text.as_deref() {
+        if text.contains("beginbfchar") || text.contains("beginbfrange") {
+            if let Some(codec) = parse_tounicode_cmap(text, 2) {
+                return Some(codec);
+            }
+        }
+    }
+    if let Some(codec) = cmap_use_cmap_codec(doc, &stream.dict, text.as_deref(), depth) {
+        return Some(codec);
+    }
+    let names = [
+        cmap_key_name(doc, &stream.dict, b"CMapName"),
+        text.as_deref()
+            .and_then(|text| parse_cmap_key_name(text, "/CMapName"))
+            .map(String::into_bytes),
+    ];
+    for name in names.into_iter().flatten() {
+        if let Some(codec) = predefined_cmap_codec(&name) {
+            return Some(codec);
+        }
+    }
+    None
+}
+
+fn cmap_use_cmap_codec(
+    doc: &Document,
+    dict: &Dictionary,
+    text: Option<&str>,
+    depth: usize,
+) -> Option<FontCodec> {
+    if let Ok(use_obj) = dict.get(b"UseCMap") {
+        let resolved = deref_or(doc, use_obj);
+        match resolved {
+            Object::Name(name) => {
+                if let Some(codec) = predefined_cmap_codec(name) {
+                    return Some(codec);
+                }
+            }
+            Object::Stream(stream) => {
+                if let Some(codec) = embedded_cmap_codec(doc, stream, depth + 1) {
+                    return Some(codec);
+                }
+            }
+            Object::Dictionary(dict) => {
+                if let Some(codec) = cmap_dict_codec(doc, dict, depth + 1) {
+                    return Some(codec);
+                }
+            }
+            _ => {}
+        }
+    }
+    let text_names = text
+        .map(parse_cmap_usecmap_names)
+        .unwrap_or_default()
+        .into_iter()
+        .chain(text.and_then(|text| parse_cmap_key_name(text, "/UseCMap")));
+    for name in text_names {
+        if let Some(codec) = predefined_cmap_codec(name.as_bytes()) {
+            return Some(codec);
+        }
+    }
+    None
+}
+
+fn cmap_dict_codec(doc: &Document, dict: &Dictionary, depth: usize) -> Option<FontCodec> {
+    if depth > 4 {
+        return None;
+    }
+    if let Some(codec) = cmap_use_cmap_codec(doc, dict, None, depth) {
+        return Some(codec);
+    }
+    cmap_key_name(doc, dict, b"CMapName").and_then(|name| predefined_cmap_codec(&name))
+}
+
+fn type0_encoding_codec(doc: &Document, font: &Dictionary) -> Option<FontCodec> {
+    let encoding = font.get(b"Encoding").ok()?;
+    match deref_or(doc, encoding) {
+        Object::Name(name) => predefined_cmap_codec(name),
+        Object::Stream(stream) => embedded_cmap_codec(doc, stream, 0),
+        Object::Dictionary(dict) => cmap_dict_codec(doc, dict, 0),
+        _ => None,
+    }
+}
+
 fn font_codec(doc: &Document, font: &Dictionary) -> FontCodec {
     let subtype = font
         .get(b"Subtype")
@@ -534,11 +750,8 @@ fn font_codec(doc: &Document, font: &Dictionary) -> FontCodec {
         }
     }
     if subtype.as_deref() == Some(&b"type0"[..]) {
-        if let Ok(Object::Name(name)) = font.get(b"Encoding") {
-            let lower = String::from_utf8_lossy(name).to_ascii_lowercase();
-            if lower.contains("ucs2-h") || lower.contains("utf16-h") {
-                return FontCodec::Utf16Be;
-            }
+        if let Some(codec) = type0_encoding_codec(doc, font) {
+            return codec;
         }
         return FontCodec::Unsupported;
     }
@@ -3164,6 +3377,71 @@ mod tests {
         out
     }
 
+    fn pdf_with_embedded_cmap_stream(
+        content: &str,
+        media_box: [i64; 4],
+        cmap_text: &str,
+        wmode_in_dict: Option<i64>,
+        use_cmap: Option<&str>,
+        to_unicode: Option<&str>,
+    ) -> Vec<u8> {
+        use lopdf::{Dictionary, Object, Stream};
+
+        let base = build_pdf(content);
+        let mut doc = lopdf::Document::load_mem(&base).unwrap();
+        let mut cmap_dict = Dictionary::new();
+        cmap_dict.set("Type", Object::Name(b"CMap".to_vec()));
+        if let Some(mode) = wmode_in_dict {
+            cmap_dict.set("WMode", Object::Integer(mode));
+        }
+        if let Some(name) = use_cmap {
+            cmap_dict.set("UseCMap", Object::Name(name.as_bytes().to_vec()));
+        }
+        let cmap_id = doc.add_object(Object::Stream(Stream::new(
+            cmap_dict,
+            cmap_text.as_bytes().to_vec(),
+        )));
+        let mut cid = Dictionary::new();
+        cid.set("Type", Object::Name(b"Font".to_vec()));
+        cid.set("Subtype", Object::Name(b"CIDFontType2".to_vec()));
+        cid.set("BaseFont", Object::Name(b"TestCJK".to_vec()));
+        cid.set("DW", Object::Integer(1000));
+        cid.set(
+            "W",
+            Object::Array(vec![
+                Object::Integer(1),
+                Object::Integer(95),
+                Object::Integer(500),
+            ]),
+        );
+        let cid_id = doc.add_object(Object::Dictionary(cid));
+        let mut font = Dictionary::new();
+        font.set("Type", Object::Name(b"Font".to_vec()));
+        font.set("Subtype", Object::Name(b"Type0".to_vec()));
+        font.set("BaseFont", Object::Name(b"TestCJK".to_vec()));
+        font.set("Encoding", Object::Reference(cmap_id));
+        if let Some(text) = to_unicode {
+            let to_unicode_id = doc.add_object(Object::Stream(Stream::new(
+                Dictionary::new(),
+                text.as_bytes().to_vec(),
+            )));
+            font.set("ToUnicode", Object::Reference(to_unicode_id));
+        }
+        font.set(
+            "DescendantFonts",
+            Object::Array(vec![Object::Reference(cid_id)]),
+        );
+        doc.objects.insert((4, 0), Object::Dictionary(font));
+        let page_id = doc.get_pages()[&1];
+        doc.get_dictionary_mut(page_id).unwrap().set(
+            "MediaBox",
+            Object::Array(media_box.into_iter().map(Object::Integer).collect()),
+        );
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    }
+
     fn tf_sizes(pdf: &[u8]) -> Vec<f64> {
         let doc = lopdf::Document::load_mem(pdf).unwrap();
         let page_id = doc.get_pages()[&1];
@@ -3655,6 +3933,115 @@ mod tests {
         assert_eq!(metrics.width_em('['), Some(0.25));
         // 未列出的 CID 使用 /DW 默认宽度。
         assert_eq!(metrics.width_em('C'), Some(1.0));
+    }
+
+    #[test]
+    fn pdf_embedded_cmap_stream_decodes_known_cmaps() {
+        // CMapName 指向预定义 Unicode 竖排 CMap，/WMode 1 写在流内容中。
+        let cmap = "begincmap\n/CMapName /UniGB-UCS2-V def\n/WMode 1 def\n\
+            1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\nendcmap\n";
+        let pdf = pdf_with_embedded_cmap_stream(
+            "BT /F1 12 Tf 1 0 0 1 10 180 Tm <00410042> Tj ET",
+            [0, 0, 300, 200],
+            cmap,
+            None,
+            None,
+            None,
+        );
+        let doc = StructuredDocument::analyze(&pdf, "cmap-unicode.pdf").unwrap();
+        assert_eq!(doc.units.len(), 1);
+        assert_eq!(doc.units[0].source_text, "AB");
+        let results = vec![UnitResult::done(&doc.units[0], "你好")];
+        let artifact = doc.rebuild(&results).unwrap();
+        let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        assert_eq!(out.units[0].source_text, "你好");
+
+        // 嵌入式 CMap 通过 usecmap 继承旧式 GBK 编码。
+        let (gbk, _, had_unmappable) = encoding_rs::GBK.encode("你好");
+        assert!(!had_unmappable);
+        let hex: String = gbk.iter().map(|byte| format!("{:02X}", byte)).collect();
+        let content = format!("BT /F1 12 Tf 50 100 Td <{hex}> Tj ET");
+        let cmap = "begincmap\n/CMapName /Custom-GBK-H def\n/WMode 0 def\n\
+            1 begincodespacerange\n<00> <FF>\nendcodespacerange\n\
+            /GBK-EUC-H usecmap\nendcmap\n";
+        let pdf = pdf_with_embedded_cmap_stream(&content, [0, 0, 300, 200], cmap, None, None, None);
+        let doc = StructuredDocument::analyze(&pdf, "cmap-gbk.pdf").unwrap();
+        assert_eq!(doc.units.len(), 1);
+        assert_eq!(doc.units[0].source_text, "你好");
+        let results = vec![UnitResult::done(&doc.units[0], "Bonjour")];
+        let artifact = doc.rebuild(&results).unwrap();
+        let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        assert_eq!(out.units[0].source_text, "Bonjour");
+
+        // 嵌入式 Encoding 流自身携带 bfchar 映射。
+        let content = "BT /F1 12 Tf 1 0 0 1 10 180 Tm <00010002> Tj ET";
+        let cmap = "begincmap\n/WMode 1 def\n1 begincodespacerange\n<0000> <FFFF>\n\
+            endcodespacerange\n2 beginbfchar\n<0001> <4F60>\n<0002> <597D>\n\
+            endbfchar\nendcmap\n";
+        let pdf = pdf_with_embedded_cmap_stream(content, [0, 0, 300, 200], cmap, None, None, None);
+        let doc = StructuredDocument::analyze(&pdf, "cmap-bfchar.pdf").unwrap();
+        assert_eq!(doc.units.len(), 1);
+        assert_eq!(doc.units[0].source_text, "你好");
+        let results = vec![UnitResult::done(&doc.units[0], "好你")];
+        let artifact = doc.rebuild(&results).unwrap();
+        let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        assert_eq!(out.units[0].source_text, "好你");
+
+        // CMap 流字典通过 /UseCMap 指向预定义竖排 CMap。
+        let cmap = "begincmap\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\nendcmap\n";
+        let pdf = pdf_with_embedded_cmap_stream(
+            "BT /F1 12 Tf 1 0 0 1 10 180 Tm <00410042> Tj ET",
+            [0, 0, 300, 200],
+            cmap,
+            None,
+            Some("UniGB-UCS2-V"),
+            None,
+        );
+        let doc = StructuredDocument::analyze(&pdf, "cmap-use.pdf").unwrap();
+        assert_eq!(doc.units.len(), 1);
+        assert_eq!(doc.units[0].source_text, "AB");
+        let results = vec![UnitResult::done(&doc.units[0], "CD")];
+        let artifact = doc.rebuild(&results).unwrap();
+        let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        assert_eq!(out.units[0].source_text, "CD");
+    }
+
+    #[test]
+    fn pdf_embedded_cmap_without_unicode_mapping_keeps_original_with_warnings() {
+        use lopdf::{Dictionary, Object};
+
+        let cmap = "begincmap\n/CMapName /Custom-Identity-H def\n/WMode 0 def\n\
+            1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n\
+            1 begincidrange\n<0000> <FFFF> 0\nendcidrange\nendcmap\n";
+        let content = "BT /F1 12 Tf 10 180 Td <00010002> Tj ET \
+             BT /F2 12 Tf 10 100 Td (Hello) Tj ET";
+        let pdf = pdf_with_embedded_cmap_stream(content, [0, 0, 300, 200], cmap, None, None, None);
+        let mut doc = lopdf::Document::load_mem(&pdf).unwrap();
+        let mut helvetica = Dictionary::new();
+        helvetica.set("Type", Object::Name(b"Font".to_vec()));
+        helvetica.set("Subtype", Object::Name(b"Type1".to_vec()));
+        helvetica.set("BaseFont", Object::Name(b"Helvetica".to_vec()));
+        helvetica.set("Encoding", Object::Name(b"WinAnsiEncoding".to_vec()));
+        let helvetica_id = doc.add_object(Object::Dictionary(helvetica));
+        let page_id = doc.get_pages()[&1];
+        super::install_page_font_resources(&mut doc, page_id, &[(b"F2".to_vec(), helvetica_id)])
+            .unwrap();
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+
+        let analyzed = StructuredDocument::analyze(&bytes, "unmapped-cmap.pdf").unwrap();
+        assert_eq!(analyzed.units.len(), 1);
+        assert_eq!(analyzed.units[0].source_text, "Hello");
+        assert!(analyzed
+            .manifest
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_unmapped_text_preserved"));
+        assert!(analyzed
+            .manifest
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_unsupported_font_preserved"));
     }
 
     #[test]
