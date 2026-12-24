@@ -97,12 +97,19 @@ pub async fn import_document_from_path(
 
     // 文件读取、解析、ZIP/XML/PDF 分析全部放到阻塞线程池，避免占用
     // Tokio 异步 worker；源文件仍只由后端读取。
+    let sensitive_enabled = state
+        .config
+        .read()
+        .await
+        .get("sensitive_filter_enabled")
+        .map(|v| v == "true")
+        .unwrap_or(true);
     type ParsedImport = (
         String,
         Arc<StructuredDocument>,
         Vec<SegmentSpec>,
         usize,
-        String,
+        Option<String>,
     );
     let parsed = tauri::async_runtime::spawn_blocking(move || -> Result<ParsedImport, AppError> {
         let path = path_buf;
@@ -140,24 +147,37 @@ pub async fn import_document_from_path(
             .iter()
             .map(|u| u.source_text.chars().count())
             .sum();
-        let sensitive_text = structured
-            .units
-            .iter()
-            .map(|u| u.source_text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
+        // 敏感扫描是 CPU 密集的字节匹配（大文档最长 200 万字符），放在阻塞线程池执行，
+        // 扫描完立即释放拼接缓冲，不把全文 String 带回 async 任务常驻。
+        let sensitive_rule = if sensitive_enabled {
+            let mut sensitive_text = String::with_capacity(total_chars + specs.len());
+            for (i, u) in structured.units.iter().enumerate() {
+                if i > 0 {
+                    sensitive_text.push('\n');
+                }
+                sensitive_text.push_str(&u.source_text);
+            }
+            match crate::domain::clipboard_filter::classify(&sensitive_text) {
+                crate::domain::clipboard_filter::FilterDecision::BlockSensitive { rule } => {
+                    Some(rule.code().to_string())
+                }
+                crate::domain::clipboard_filter::FilterDecision::Allow => None,
+            }
+        } else {
+            None
+        };
         Ok((
             file_name,
             Arc::new(structured),
             specs,
             total_chars,
-            sensitive_text,
+            sensitive_rule,
         ))
     })
     .await
     .map_err(|e| AppError::DocumentImportFailed(format!("文档解析任务失败: {}", e)))??;
 
-    let (file_name, structured, specs, total_chars, sensitive_text) = parsed;
+    let (file_name, structured, specs, total_chars, sensitive_rule) = parsed;
 
     let job_id = uuid::Uuid::new_v4().to_string();
     let source_path = Some(std::path::PathBuf::from(path.trim()));
@@ -172,9 +192,7 @@ pub async fn import_document_from_path(
     );
 
     let manager = state.documents.clone();
-    manager
-        .register_with_sensitivity(job, sensitive_rule_for(&state, &sensitive_text).await)
-        .await;
+    manager.register_with_sensitivity(job, sensitive_rule).await;
 
     let caps = &structured.manifest.capabilities;
     let info = ImportedDocumentInfo {
@@ -322,7 +340,12 @@ pub async fn pause_document_job(
         .get(&job_id)
         .await
         .ok_or_else(|| AppError::ConfigError("任务不存在".to_string()))?;
-    Ok(handle.pause().await)
+    let paused = handle.pause().await;
+    if paused {
+        // 排队中的任务尚未进入 run_job 循环，需要主动发一次快照让前端立即显示“已暂停”。
+        state.documents.emit_snapshot(&handle).await;
+    }
+    Ok(paused)
 }
 
 /// 继续任务。
@@ -336,7 +359,9 @@ pub async fn resume_document_job(
         .get(&job_id)
         .await
         .ok_or_else(|| AppError::ConfigError("任务不存在".to_string()))?;
-    handle.resume().await;
+    if !handle.resume().await {
+        return Ok(());
+    }
 
     let translator = Arc::new(EngineSegmentTranslator {
         state: state.inner().clone(),
@@ -441,8 +466,8 @@ pub async fn get_document_segments(
     Ok(views
         .into_iter()
         .enumerate()
-        .map(|(index, v)| SegmentViewDto {
-            index,
+        .map(|(local, v)| SegmentViewDto {
+            index: local,
             status: v.status,
             source_text: v.source_text,
             translated_text: v.translated_text,
@@ -635,6 +660,45 @@ mod tests {
         assert!(segs
             .iter()
             .all(|s| s.text.chars().count() <= crate::domain::document::SEGMENT_TARGET_CHARS));
+    }
+
+    #[tokio::test]
+    async fn segment_views_range_slices_and_clamps_bounds() {
+        use crate::system::document::manager::{JobEvent, SegmentOutcome};
+        let manager = crate::system::document::DocumentJobManager::new(std::sync::Arc::new(
+            |_ev: JobEvent| {},
+        ));
+        let specs = (0..5)
+            .map(|i| SegmentSpec {
+                kind: SegmentKind::Translate,
+                text: format!("原文{i}"),
+            })
+            .collect();
+        let job = DocumentJob::new(
+            "j-page".to_string(),
+            "a.txt".to_string(),
+            "zh".to_string(),
+            None,
+            specs,
+        );
+        let handle = manager.register(job).await;
+        {
+            let _ = SegmentOutcome {
+                translated: String::new(),
+                provider: None,
+            };
+        }
+        let page = handle.segment_views_range(2, 2).await;
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0].source_text, "原文2");
+        assert_eq!(page[1].source_text, "原文3");
+
+        let tail = handle.segment_views_range(4, 100).await;
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].source_text, "原文4");
+        assert!(handle.segment_views_range(5, 10).await.is_empty());
+        assert!(handle.segment_views_range(0, 0).await.is_empty());
+        assert_eq!(handle.segment_views().await.len(), 5);
     }
 
     #[test]

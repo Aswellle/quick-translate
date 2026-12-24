@@ -544,6 +544,17 @@ pub struct DocumentJob {
     pub structured: Option<Arc<StructuredDocument>>,
     /// 导入源文件路径（仅用于导出时防止覆盖源文件；不向前端回传）。
     pub source_path: Option<std::path::PathBuf>,
+    // ── 增量计数缓存：避免每次快照/next_pending_index 全表 O(N) 扫描 ──
+    // 大文档上限 20,000 段，若每次快照遍历全部段，单段 3 次事件会使调度总成本
+    // 变成 O(N²)（2 万段实测 release 纯状态机耗时 >3s）。
+    translatable_count: usize,
+    done_count: usize,
+    failed_count: usize,
+    /// 单调推进的待办游标，配合 `pending_rescan` 在取消/重试后回扫一次。
+    pending_cursor: usize,
+    pending_rescan: bool,
+    /// 缓存自 `structured.manifest.warnings`（任务生命周期内不变，避免每次快照深克隆）。
+    cached_warnings: Vec<crate::domain::document_adapter::DocumentWarning>,
 }
 
 impl DocumentJob {
@@ -555,16 +566,27 @@ impl DocumentJob {
         source_lang: Option<String>,
         specs: Vec<SegmentSpec>,
     ) -> Self {
+        let segments: Vec<Segment> = specs.into_iter().map(Segment::new).collect();
+        let translatable_count = segments
+            .iter()
+            .filter(|s| s.spec.kind == SegmentKind::Translate)
+            .count();
         Self {
             id,
             revision: 1,
             state: JobState::Pending,
-            segments: specs.into_iter().map(Segment::new).collect(),
+            segments,
             file_name,
             target_lang,
             source_lang,
             structured: None,
             source_path: None,
+            translatable_count,
+            done_count: 0,
+            failed_count: 0,
+            pending_cursor: 0,
+            pending_rescan: false,
+            cached_warnings: Vec::new(),
         }
     }
 
@@ -579,6 +601,7 @@ impl DocumentJob {
         source_path: Option<std::path::PathBuf>,
     ) -> Self {
         let mut job = Self::new(id, file_name, target_lang, source_lang, specs);
+        job.cached_warnings = structured.manifest.warnings.clone();
         job.structured = Some(structured);
         job.source_path = source_path;
         job
@@ -596,10 +619,7 @@ impl DocumentJob {
 
     /// 需要翻译的段数（不含 Preserve）。
     pub fn translatable_segments(&self) -> usize {
-        self.segments
-            .iter()
-            .filter(|s| s.spec.kind == SegmentKind::Translate)
-            .count()
+        self.translatable_count
     }
 
     /// 已完成的可翻译段数（仅 Translate 且 Done）。
@@ -607,18 +627,12 @@ impl DocumentJob {
     /// 与 `translatable_segments()` 同口径：Preserve 段从创建起就是终态，
     /// 若计入 done 会出现 `done > translatable`（例如 3/2 段）。
     pub fn done_segments(&self) -> usize {
-        self.segments
-            .iter()
-            .filter(|s| s.spec.kind == SegmentKind::Translate && s.status == SegmentStatus::Done)
-            .count()
+        self.done_count
     }
 
     /// 失败段数。
     pub fn failed_segments(&self) -> usize {
-        self.segments
-            .iter()
-            .filter(|s| s.status == SegmentStatus::Failed)
-            .count()
+        self.failed_count
     }
 
     /// 进度百分比（0..=100）。分母只算可翻译段，Preserve 段不计入分母。
@@ -640,6 +654,43 @@ impl DocumentJob {
         self.segments
             .iter()
             .position(|s| s.status == SegmentStatus::Pending)
+    }
+
+    /// 运行循环专用：取下一个 Pending 段并原地标记 Running，摊还 O(1)。
+    /// 游标单调向后推进；只有发生取消回退或重试重置时才回扫一次前缀，
+    /// 避免 20,000 段文档每轮从头 `position()` 造成 O(N²) 扫描。
+    pub fn take_next_pending(&mut self) -> Option<usize> {
+        let n = self.segments.len();
+        let start = self.pending_cursor.min(n);
+        for idx in start..n {
+            if self.segments[idx].status == SegmentStatus::Pending {
+                self.pending_cursor = idx + 1;
+                self.mark_segment_running(idx);
+                return Some(idx);
+            }
+        }
+        if self.pending_rescan {
+            self.pending_rescan = false;
+            for idx in 0..start.min(n) {
+                if self.segments[idx].status == SegmentStatus::Pending {
+                    self.pending_cursor = idx + 1;
+                    self.mark_segment_running(idx);
+                    return Some(idx);
+                }
+            }
+        }
+        self.pending_cursor = n;
+        None
+    }
+
+    /// 重试把 Failed 重置为 Pending 后调用：同步计数缓存并要求前缀回扫。
+    pub fn recount_after_retry_reset(&mut self) {
+        self.failed_count = self
+            .segments
+            .iter()
+            .filter(|s| s.status == SegmentStatus::Failed)
+            .count();
+        self.pending_rescan = true;
     }
 
     /// 是否还有待处理段。
@@ -669,8 +720,8 @@ impl DocumentJob {
         let Some(seg) = self.segments.get_mut(index) else {
             return false;
         };
-        // Done/Preserved 段永不回退 —— 成功段不可重译是硬不变量
-        if seg.status.counts_as_done() {
+        // 只有 Pending 段能开始处理：Done/Preserved 永不重译，Failed 必须先经 retry_failed。
+        if seg.status != SegmentStatus::Pending {
             return false;
         }
         seg.status = SegmentStatus::Running;
@@ -691,10 +742,17 @@ impl DocumentJob {
         if seg.status.counts_as_done() {
             return false;
         }
+        let was_failed = seg.status == SegmentStatus::Failed;
         seg.status = SegmentStatus::Done;
         seg.translated_text = Some(translated);
         seg.error_code = None;
         seg.provider = provider;
+        if seg.spec.kind == SegmentKind::Translate {
+            self.done_count += 1;
+        }
+        if was_failed {
+            self.failed_count = self.failed_count.saturating_sub(1);
+        }
         self.bump_revision();
         true
     }
@@ -707,8 +765,12 @@ impl DocumentJob {
         if seg.status.counts_as_done() {
             return false;
         }
+        let was_failed = seg.status == SegmentStatus::Failed;
         seg.status = SegmentStatus::Failed;
         seg.error_code = Some(code);
+        if !was_failed {
+            self.failed_count += 1;
+        }
         self.bump_revision();
         true
     }
@@ -738,22 +800,32 @@ impl DocumentJob {
 
     /// 为重试失败段重新打开任务。
     ///
-    /// 只有 Partial/Failed 能被重开 —— 它们的失败段会被重置为 Pending，
-    /// 任务必须同时回到可运行态，否则 `mark_running` 会以「终态不可复活」
-    /// 拒绝启动，重试变成空操作。Completed/Cancelled 不可重开。
+    /// Partial/Failed 与「用户取消后改主意重试失败段」的 Cancelled 可重开 ——
+    /// 失败段会被 `retry_failed` 重置为 Pending，任务同时回到可运行态，否则
+    /// `mark_running` 会以「终态不可复活」拒绝启动，重试变成空操作（历史 bug：
+    /// `manager::retry_failed` 放行了 Cancelled，但这里曾拒绝导致假重试）。
+    /// Completed 不可重开（无失败段可重试）。
     pub fn reopen_for_retry(&mut self) -> bool {
         match self.state {
-            JobState::Partial | JobState::Failed => {
+            JobState::Partial | JobState::Failed | JobState::Cancelled => {
                 self.state = JobState::Pending;
+                self.reset_pending_cursor();
                 true
             }
             _ => false,
         }
     }
 
+    fn reset_pending_cursor(&mut self) {
+        self.pending_cursor = 0;
+        self.pending_rescan = false;
+    }
+
     /// 标记暂停。只在 Running 时生效。
+    /// 标记暂停。Running 或仍在排队的 Pending 状态都允许进入 Paused，
+    /// 避免排队任务点了暂停后状态停在 Pending、拿到锁后又变成 Running。
     pub fn mark_paused(&mut self) -> bool {
-        if self.state == JobState::Running {
+        if matches!(self.state, JobState::Running | JobState::Pending) {
             self.state = JobState::Paused;
             self.bump_revision();
             true
@@ -763,12 +835,25 @@ impl DocumentJob {
     }
 
     /// 标记取消（任何非终态都可取消）。
+    ///
+    /// 同时把仍处于 Running 的分段退回 Pending：取消后 `segment_views` 不得残留
+    /// 永远不结束的“翻译中”分段，后续恢复/重试也能重新调度这些未完成段。
     pub fn mark_cancelled(&mut self) -> bool {
         if self.state.is_terminal() {
             return false;
         }
+        let mut changed = self.state != JobState::Cancelled;
         self.state = JobState::Cancelled;
-        self.bump_revision();
+        for seg in self.segments.iter_mut() {
+            if seg.status == SegmentStatus::Running {
+                seg.status = SegmentStatus::Pending;
+                self.pending_rescan = true;
+                changed = true;
+            }
+        }
+        if changed {
+            self.bump_revision();
+        }
         true
     }
 
@@ -875,11 +960,7 @@ impl DocumentJob {
                 .as_ref()
                 .map(|s| s.manifest.capabilities.supports_same_format_export)
                 .unwrap_or(false),
-            warnings: self
-                .structured
-                .as_ref()
-                .map(|s| s.manifest.warnings.clone())
-                .unwrap_or_default(),
+            warnings: self.cached_warnings.clone(),
         }
     }
 }
@@ -1168,11 +1249,13 @@ mod tests {
         done.settle();
         assert!(!done.reopen_for_retry());
 
-        // Cancelled 不可重开
+        // Cancelled 含失败段时可重开（与 manager::retry_failed 的契约一致）
         let mut cancelled = sample_job();
         cancelled.mark_running();
+        cancelled.mark_segment_failed(1, "TIMEOUT".into());
         cancelled.mark_cancelled();
-        assert!(!cancelled.reopen_for_retry());
+        assert!(cancelled.reopen_for_retry());
+        assert_eq!(cancelled.state, JobState::Pending);
     }
 
     #[test]
