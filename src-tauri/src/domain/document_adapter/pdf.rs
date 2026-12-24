@@ -3041,7 +3041,7 @@ impl DocumentAdapter for PdfAdapter {
         let mut image_only_pages: Vec<usize> = Vec::new();
         let mut empty_pages: Vec<usize> = Vec::new();
         let mut text_only_pages = 0usize;
-        let mut mixed_pages = 0usize;
+        let mut mixed_page_nums: Vec<usize> = Vec::new();
         let signed = pdf_has_signature(&doc);
         let mut image_scan = ImageScanState::default();
         for (page_num, page_id) in &pages {
@@ -3061,7 +3061,7 @@ impl DocumentAdapter for PdfAdapter {
             let has_text = !page_ops.is_empty() || unmapped > 0;
             let has_image = page_has_image(&doc, *page_id, &content, &mut image_scan);
             if has_text && has_image {
-                mixed_pages += 1;
+                mixed_page_nums.push(*page_num as usize);
             } else if has_text {
                 text_only_pages += 1;
             } else {
@@ -3143,6 +3143,16 @@ impl DocumentAdapter for PdfAdapter {
                 ),
             ));
         }
+        if !mixed_page_nums.is_empty() {
+            warnings.push(DocumentWarning::new(
+                "pdf_mixed_pages",
+                format!(
+                    "有 {} 页同时包含文本与图片（{}）；仅翻译可提取的文本层，页面图片及图片内文字保持原样（未启用 OCR）",
+                    mixed_page_nums.len(),
+                    format_page_list(&mixed_page_nums)
+                ),
+            ));
+        }
         if signed {
             warnings.push(DocumentWarning::new(
                 "pdf_signature_detected",
@@ -3172,7 +3182,7 @@ impl DocumentAdapter for PdfAdapter {
         caps.notes.push(format!(
             "页面分类：文本页 {}、混合（文本+图片）页 {}、图片/扫描页 {}、空白/纯图形页 {}",
             text_only_pages,
-            mixed_pages,
+            mixed_page_nums.len(),
             image_only_pages.len(),
             empty_pages.len()
         ));
@@ -4262,6 +4272,20 @@ mod tests {
         assert!(warning.message.contains("未启用 OCR"));
         assert!(!warning.message.contains("第 1 页"));
         assert!(!warning.message.contains("第 4 页"));
+        let mixed = analyzed
+            .manifest
+            .warnings
+            .iter()
+            .find(|w| w.code == "pdf_mixed_pages")
+            .expect("应提示混合页图片文字保持原样");
+        assert!(
+            mixed.message.contains("第 4 页"),
+            "实际提示：{}",
+            mixed.message
+        );
+        assert!(mixed.message.contains("未启用 OCR"));
+        assert!(!mixed.message.contains("第 1 页"));
+        assert!(!mixed.message.contains("第 2 页"));
         assert!(analyzed.manifest.capabilities.notes.iter().any(|note| note
             == "页面分类：文本页 1、混合（文本+图片）页 1、图片/扫描页 1、空白/纯图形页 1"));
     }
@@ -4330,6 +4354,11 @@ mod tests {
         doc.save_to(&mut bytes).unwrap();
         let analyzed = StructuredDocument::analyze(&bytes, "form.pdf").unwrap();
         assert_eq!(analyzed.units.len(), 1);
+        assert!(analyzed
+            .manifest
+            .warnings
+            .iter()
+            .any(|w| { w.code == "pdf_mixed_pages" && w.message.contains("第 1 页") }));
         assert!(analyzed.manifest.capabilities.notes.iter().any(|note| note
             == "页面分类：文本页 0、混合（文本+图片）页 1、图片/扫描页 0、空白/纯图形页 0"));
     }
