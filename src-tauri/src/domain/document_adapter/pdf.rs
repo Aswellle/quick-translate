@@ -2289,7 +2289,10 @@ fn font_metrics(doc: &Document, font: &Dictionary, codec: &FontCodec) -> FontMet
         .map(|n| String::from_utf8_lossy(n).to_ascii_lowercase())
         .unwrap_or_default();
     let mut metrics = FontMetrics::default();
-    if subtype.as_deref() == Some(&b"type0"[..]) {
+    let is_type0 = subtype.as_deref() == Some(&b"type0"[..]);
+    metrics.is_type0 = is_type0;
+    read_font_ascent(doc, font, is_type0, &mut metrics);
+    if is_type0 {
         metrics.vertical = font_is_vertical(doc, font);
         if let Ok(descendants) = font.get(b"DescendantFonts") {
             if let Ok(array) = deref_or(doc, descendants).as_array() {
@@ -2587,8 +2590,46 @@ struct FontMetrics {
     vertical_metrics: HashMap<char, VerticalGlyphMetric>,
     default_vertical_width: Option<f64>,
     default_vertical_v_y: Option<f64>,
+    ascent_em: Option<f64>,
     vertical: bool,
     monospace: bool,
+    is_type0: bool,
+}
+
+/// 从 `/FontDescriptor`（简单字体直接挂在字体字典上，Type0 挂在其 `/DescendantFonts`
+/// 首个 CIDFont 上）读取字体 ascent（`/Ascent`，缺失时回退 `/FontBBox` 顶边 ymax）。
+/// 单位从 1/1000 em 换算为 em；明显越界或非有限值忽略，由默认近似值兜底。
+fn read_font_ascent(doc: &Document, font: &Dictionary, is_type0: bool, metrics: &mut FontMetrics) {
+    let descriptor_obj = if is_type0 {
+        font.get(b"DescendantFonts")
+            .ok()
+            .and_then(|obj| deref_or(doc, obj).as_array().ok())
+            .and_then(|array| array.first())
+            .and_then(|first| deref_or(doc, first).as_dict().ok())
+            .and_then(|cid| cid.get(b"FontDescriptor").ok())
+    } else {
+        font.get(b"FontDescriptor").ok()
+    };
+    let Some(dict) = descriptor_obj.and_then(|obj| deref_or(doc, obj).as_dict().ok()) else {
+        return;
+    };
+    if let Some(ascent) = dict
+        .get(b"Ascent")
+        .ok()
+        .and_then(|o| object_number(doc, o))
+        .filter(|value| value.is_finite() && (100.0..=2500.0).contains(value))
+    {
+        metrics.ascent_em = Some(ascent / 1000.0);
+    } else if let Some(ymax) = dict
+        .get(b"FontBBox")
+        .ok()
+        .and_then(|obj| deref_or(doc, obj).as_array().ok())
+        .and_then(|array| array.get(3))
+        .and_then(|o| object_number(doc, o))
+        .filter(|value| value.is_finite() && (200.0..=2500.0).contains(value))
+    {
+        metrics.ascent_em = Some(ymax / 1000.0);
+    }
 }
 
 impl FontMetrics {
@@ -2625,6 +2666,10 @@ impl FontMetrics {
         }
         self.horizontal_width_em(ch)
     }
+
+    fn ascent_em(&self) -> f64 {
+        self.ascent_em.unwrap_or(DEFAULT_VERTICAL_ASCENT_EM)
+    }
 }
 
 /// 竖排字形盒相对文本位置（竖排原点，origin 1）的起点偏移。
@@ -2649,11 +2694,12 @@ fn vertical_box_start(
         v_x_em: 0.5,
         v_y_em: DEFAULT_DW2_V_Y / 1000.0,
     };
+    let ascent_em = metrics.map_or(DEFAULT_VERTICAL_ASCENT_EM, FontMetrics::ascent_em);
     let metric = metrics
         .map(|m| m.vertical_glyph_metric(ch))
         .unwrap_or(default_metric);
     let off_x_em = -metric.v_x_em;
-    let off_y_em = DEFAULT_VERTICAL_ASCENT_EM - metric.v_y_em;
+    let off_y_em = ascent_em - metric.v_y_em;
     let dx = font_size * (matrix[0] * off_x_em + matrix[2] * off_y_em);
     let dy = font_size * (matrix[1] * off_x_em + matrix[3] * off_y_em);
     if dx.is_finite() && dy.is_finite() {
@@ -2716,20 +2762,84 @@ fn deref_or<'a>(doc: &'a Document, obj: &'a Object) -> &'a Object {
     }
 }
 
+/// 文本间距与水平缩放参数（ISO 32000 9.3.3）：字距 `Tc`、词距 `Tw`（仅作用于未编码
+/// 为双字节字符的 0x20 空格）与水平缩放 `Tz`（百分数）。三者都属于图形状态（随
+/// `q/Q` 保存恢复）。竖排字体不适用词距 `Tw`，水平缩放按 1.0 处理（竖排前进方向由 `/W2` 决定）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TextSpacing {
+    char_spacing: f64,
+    word_spacing: f64,
+    horizontal_scaling: f64,
+}
+
+impl Default for TextSpacing {
+    fn default() -> Self {
+        Self {
+            char_spacing: 0.0,
+            word_spacing: 0.0,
+            horizontal_scaling: 1.0,
+        }
+    }
+}
+
+impl TextSpacing {
+    fn sanitized(char_spacing: f64, word_spacing: f64, horizontal_scaling_pct: f64) -> Self {
+        let finite_or_zero = |v: f64| if v.is_finite() { v } else { 0.0 };
+        let th = horizontal_scaling_pct / 100.0;
+        Self {
+            char_spacing: finite_or_zero(char_spacing).clamp(-1000.0, 1000.0),
+            word_spacing: finite_or_zero(word_spacing).clamp(-1000.0, 1000.0),
+            horizontal_scaling: if th.is_finite() && (0.05..=20.0).contains(&th) {
+                th
+            } else {
+                1.0
+            },
+        }
+    }
+}
+
+/// 估算文本在文本空间中的水平前进量（未乘水平缩放 `Tz`，单位为 pt）：
+/// `Σ字宽 * 字号 + 字符数 * Tc + 单字节空格数 * Tw`。
+/// PDF 规范中 `Tw` 只作用于以单字节编码的 0x20 空格（简单字体），Type0 双字节编码不适用。
+fn text_advance_inner(
+    text: &str,
+    font_size: f64,
+    fallback: Option<FallbackKind>,
+    metrics: Option<&FontMetrics>,
+    spacing: TextSpacing,
+    is_type0: bool,
+) -> f64 {
+    let mut glyph_sum = 0.0;
+    let mut char_count = 0usize;
+    let mut spaces = 0usize;
+    for ch in text.chars() {
+        let width = metrics
+            .and_then(|m| m.width_em(ch))
+            .unwrap_or_else(|| char_width_em(ch, fallback));
+        glyph_sum += width * font_size;
+        char_count += 1;
+        if ch == ' ' && !is_type0 {
+            spaces += 1;
+        }
+    }
+    glyph_sum + spacing.char_spacing * char_count as f64 + spacing.word_spacing * spaces as f64
+}
+
 fn estimate_text_width(
     text: &str,
     font_size: f64,
     fallback: Option<FallbackKind>,
     metrics: Option<&FontMetrics>,
+    spacing: TextSpacing,
+    is_type0: bool,
 ) -> f64 {
-    text.chars()
-        .map(|ch| {
-            metrics
-                .and_then(|m| m.width_em(ch))
-                .unwrap_or_else(|| char_width_em(ch, fallback))
-        })
-        .sum::<f64>()
-        * font_size
+    let inner = text_advance_inner(text, font_size, fallback, metrics, spacing, is_type0);
+    let scale = if metrics.is_some_and(|m| m.vertical) {
+        1.0
+    } else {
+        spacing.horizontal_scaling
+    };
+    inner * scale
 }
 
 /// 估算文本包围范围：在前进宽度基础上计入竖排首尾字符位置向量修正。
@@ -2738,8 +2848,16 @@ fn estimate_text_extent(
     font_size: f64,
     fallback: Option<FallbackKind>,
     metrics: Option<&FontMetrics>,
+    spacing: TextSpacing,
 ) -> f64 {
-    estimate_text_width(text, font_size, fallback, metrics)
+    let is_type0 = metrics.map_or(
+        matches!(
+            fallback,
+            Some(FallbackKind::CjkUcs2 | FallbackKind::CjkUtf16)
+        ),
+        |m| m.is_type0,
+    );
+    estimate_text_width(text, font_size, fallback, metrics, spacing, is_type0)
         + vertical_box_adjust_em(text, metrics) * font_size
 }
 
@@ -2770,6 +2888,7 @@ fn fit_text_scale(
     page_box: Option<PageBox>,
     fallback: Option<FallbackKind>,
     metrics: Option<&FontMetrics>,
+    spacing: TextSpacing,
 ) -> Option<TextFit> {
     if !font_size.is_finite() || font_size <= 0.0 {
         return None;
@@ -2808,7 +2927,7 @@ fn fit_text_scale(
     if limit <= 1.0 {
         return None;
     }
-    let width = estimate_text_extent(text, effective_size, fallback, metrics);
+    let width = estimate_text_extent(text, effective_size, fallback, metrics, spacing);
     if !width.is_finite() {
         return None;
     }
@@ -3317,7 +3436,8 @@ fn extract_page_ops(
     let mut unmapped = 0usize;
     let mut current_font: Option<Vec<u8>> = None;
     let mut current_size = 12.0f64;
-    let mut font_stack: Vec<(Option<Vec<u8>>, f64)> = Vec::new();
+    let mut text_spacing = TextSpacing::default();
+    let mut font_stack: Vec<(Option<Vec<u8>>, f64, TextSpacing)> = Vec::new();
     let mut ctm = IDENTITY;
     let mut ctm_stack: Vec<[f64; 6]> = Vec::new();
     let mut tm = IDENTITY;
@@ -3327,14 +3447,18 @@ fn extract_page_ops(
     for (op_index, op) in content.operations.iter().enumerate() {
         match op.operator.as_str() {
             "q" => {
-                font_stack.push((current_font.clone(), current_size));
+                font_stack.push((current_font.clone(), current_size, text_spacing));
                 ctm_stack.push(ctm);
                 continue;
             }
             "Q" => {
-                let (font, size) = font_stack.pop().unwrap_or((None, 12.0));
+                let (font, size, restored_text_spacing) =
+                    font_stack
+                        .pop()
+                        .unwrap_or((None, 12.0, TextSpacing::default()));
                 current_font = font;
                 current_size = size;
+                text_spacing = restored_text_spacing;
                 ctm = ctm_stack.pop().unwrap_or(IDENTITY);
                 continue;
             }
@@ -3385,6 +3509,36 @@ fn extract_page_ops(
                 }
                 continue;
             }
+            "Tc" => {
+                if let Some(value) = op.operands.first().and_then(operand_number) {
+                    text_spacing = TextSpacing::sanitized(
+                        value,
+                        text_spacing.word_spacing,
+                        text_spacing.horizontal_scaling * 100.0,
+                    );
+                }
+                continue;
+            }
+            "Tw" => {
+                if let Some(value) = op.operands.first().and_then(operand_number) {
+                    text_spacing = TextSpacing::sanitized(
+                        text_spacing.char_spacing,
+                        value,
+                        text_spacing.horizontal_scaling * 100.0,
+                    );
+                }
+                continue;
+            }
+            "Tz" => {
+                if let Some(value) = op.operands.first().and_then(operand_number) {
+                    text_spacing = TextSpacing::sanitized(
+                        text_spacing.char_spacing,
+                        text_spacing.word_spacing,
+                        value,
+                    );
+                }
+                continue;
+            }
             "T*" | "'" | "\"" => {
                 if op.operator != "T*" {
                     // "'" 和 """ 先执行 T* 再显示文本。
@@ -3427,6 +3581,7 @@ fn extract_page_ops(
         let combined = matrix_mul(tm, ctm);
         let baseline_y = combined[5];
         let start_x = combined[4];
+        let current_metrics = current_font.as_ref().and_then(|name| metrics.get(name));
         let horizontal = !vertical_font
             && combined[0].is_finite()
             && combined[0].abs() > 0.01
@@ -3437,7 +3592,15 @@ fn extract_page_ops(
             0.0
         };
         let width = if horizontal {
-            estimate_text_width(&decoded, effective_size, None, None)
+            let is_type0 = current_metrics.is_some_and(|m| m.is_type0);
+            estimate_text_width(
+                &decoded,
+                effective_size,
+                None,
+                current_metrics,
+                text_spacing,
+                is_type0,
+            )
         } else {
             0.0
         };
@@ -3977,7 +4140,8 @@ impl DocumentAdapter for PdfAdapter {
                 HashMap::new();
             let mut current_font: Option<Vec<u8>> = None;
             let mut current_size: Option<Object> = None;
-            let mut font_stack: Vec<(Option<Vec<u8>>, Option<Object>)> = Vec::new();
+            let mut text_spacing = TextSpacing::default();
+            let mut font_stack: Vec<(Option<Vec<u8>>, Option<Object>, TextSpacing)> = Vec::new();
             let mut ctm = IDENTITY;
             let mut ctm_stack: Vec<[f64; 6]> = Vec::new();
             let mut tm = IDENTITY;
@@ -4011,14 +4175,18 @@ impl DocumentAdapter for PdfAdapter {
             for (op_index, op) in content.operations.iter_mut().enumerate() {
                 match op.operator.as_str() {
                     "q" => {
-                        font_stack.push((current_font.clone(), current_size.clone()));
+                        font_stack.push((current_font.clone(), current_size.clone(), text_spacing));
                         ctm_stack.push(ctm);
                         continue;
                     }
                     "Q" => {
-                        let (font, size) = font_stack.pop().unwrap_or((None, None));
+                        let (font, size, restored_text_spacing) =
+                            font_stack
+                                .pop()
+                                .unwrap_or((None, None, TextSpacing::default()));
                         current_font = font;
                         current_size = size;
+                        text_spacing = restored_text_spacing;
                         ctm = ctm_stack.pop().unwrap_or(IDENTITY);
                         continue;
                     }
@@ -4064,6 +4232,36 @@ impl DocumentAdapter for PdfAdapter {
                     "TL" => {
                         if let Some(value) = op.operands.first().and_then(operand_number) {
                             leading = value;
+                        }
+                        continue;
+                    }
+                    "Tc" => {
+                        if let Some(value) = op.operands.first().and_then(operand_number) {
+                            text_spacing = TextSpacing::sanitized(
+                                value,
+                                text_spacing.word_spacing,
+                                text_spacing.horizontal_scaling * 100.0,
+                            );
+                        }
+                        continue;
+                    }
+                    "Tw" => {
+                        if let Some(value) = op.operands.first().and_then(operand_number) {
+                            text_spacing = TextSpacing::sanitized(
+                                text_spacing.char_spacing,
+                                value,
+                                text_spacing.horizontal_scaling * 100.0,
+                            );
+                        }
+                        continue;
+                    }
+                    "Tz" => {
+                        if let Some(value) = op.operands.first().and_then(operand_number) {
+                            text_spacing = TextSpacing::sanitized(
+                                text_spacing.char_spacing,
+                                text_spacing.word_spacing,
+                                value,
+                            );
                         }
                         continue;
                     }
@@ -4164,6 +4362,7 @@ impl DocumentAdapter for PdfAdapter {
                         page_box,
                         fallback,
                         metrics,
+                        text_spacing,
                     )
                 };
                 if fit_for(None, current_metrics).is_none() {
@@ -4175,12 +4374,14 @@ impl DocumentAdapter for PdfAdapter {
                                 effective_size,
                                 None,
                                 current_metrics,
+                                text_spacing,
                             );
                             let translated_width = estimate_text_extent(
                                 &replacement_text,
                                 effective_size,
                                 None,
                                 current_metrics,
+                                text_spacing,
                             );
                             if translated_width > source_width * 1.05 + 0.01 {
                                 unscaled_long_units += 1;
@@ -4207,6 +4408,7 @@ impl DocumentAdapter for PdfAdapter {
                                 collision_size,
                                 None,
                                 current_metrics,
+                                text_spacing,
                             ) * final_scale,
                         ) {
                             collision_units += 1;
@@ -4267,6 +4469,7 @@ impl DocumentAdapter for PdfAdapter {
                             collision_size,
                             Some(fallback_kind),
                             None,
+                            text_spacing,
                         ) * final_scale,
                     ) {
                         collision_units += 1;
@@ -6204,6 +6407,185 @@ mod tests {
         assert_eq!(metrics.width_em('['), Some(0.25));
         // 未列出的 CID 使用 /DW 默认宽度。
         assert_eq!(metrics.width_em('C'), Some(1.0));
+    }
+
+    #[test]
+    fn pdf_font_metrics_reads_font_descriptor_ascent() {
+        use lopdf::{Dictionary, Object};
+
+        // 简单字体：/FontDescriptor /Ascent
+        let base = build_pdf("BT /F1 12 Tf 10 100 Td (Hi) Tj ET");
+        let mut doc = lopdf::Document::load_mem(&base).unwrap();
+        let mut descriptor = Dictionary::new();
+        descriptor.set("Ascent", Object::Integer(760));
+        let desc_id = doc.add_object(Object::Dictionary(descriptor));
+        doc.get_object_mut((4, 0))
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("FontDescriptor", Object::Reference(desc_id));
+        let font_dict = doc.get_dictionary((4, 0)).unwrap();
+        let metrics = super::font_metrics(&doc, font_dict, &super::FontCodec::Ascii);
+        assert_eq!(metrics.ascent_em, Some(0.76));
+
+        // /Ascent 缺失时回退 /FontBBox 顶边 ymax
+        doc.get_object_mut(desc_id)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .remove(b"Ascent");
+        doc.get_object_mut(desc_id)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set(
+                "FontBBox",
+                Object::Array(
+                    [0, -200, 1000, 910]
+                        .into_iter()
+                        .map(Object::Integer)
+                        .collect(),
+                ),
+            );
+        let font_dict = doc.get_dictionary((4, 0)).unwrap();
+        let metrics = super::font_metrics(&doc, font_dict, &super::FontCodec::Ascii);
+        assert_eq!(metrics.ascent_em, Some(0.91));
+
+        // 越界值忽略，回退默认 0.88
+        doc.get_object_mut(desc_id)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set(
+                "FontBBox",
+                Object::Array(
+                    [0, -200, 1000, 9999]
+                        .into_iter()
+                        .map(Object::Integer)
+                        .collect(),
+                ),
+            );
+        let font_dict = doc.get_dictionary((4, 0)).unwrap();
+        let metrics = super::font_metrics(&doc, font_dict, &super::FontCodec::Ascii);
+        assert_eq!(metrics.ascent_em, None);
+        assert!((metrics.ascent_em() - 0.88).abs() < 1e-9);
+
+        // Type0：/FontDescriptor 位于 DescendantFonts[0] 的 CIDFont 上
+        let pdf = pdf_with_vertical_type0_font(
+            "BT /F1 12 Tf 1 0 0 1 10 190 Tm <0041> Tj ET",
+            [0, 0, 300, 200],
+            [880, -1000],
+            Vec::new(),
+        );
+        let mut doc = lopdf::Document::load_mem(&pdf).unwrap();
+        let descendants = doc
+            .get_dictionary((4, 0))
+            .unwrap()
+            .get(b"DescendantFonts")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .clone();
+        let cid_id = descendants[0].as_reference().unwrap();
+        let mut descriptor = Dictionary::new();
+        descriptor.set("Ascent", Object::Integer(840));
+        let desc_id = doc.add_object(Object::Dictionary(descriptor));
+        doc.get_object_mut(cid_id)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("FontDescriptor", Object::Reference(desc_id));
+        let font_dict = doc.get_dictionary((4, 0)).unwrap();
+        let metrics = super::font_metrics(&doc, font_dict, &super::FontCodec::Utf16Be);
+        assert_eq!(metrics.ascent_em, Some(0.84));
+
+        // 竖排字形盒起点使用真实 ascent：ascent 0.84、v_y 0.88 → 上移 -0.04em（-0.48pt）
+        let (x, y) = super::vertical_box_start(
+            [1.0, 0.0, 0.0, 1.0, 100.0, 100.0],
+            12.0,
+            true,
+            Some(&metrics),
+            Some('A'),
+        );
+        assert!((x - (100.0 - metrics.vertical_glyph_metric('A').v_x_em * 12.0)).abs() < 1e-6);
+        assert!((y - 99.52).abs() < 1e-6, "应按 /Ascent 计算字形盒顶边：{y}");
+    }
+
+    #[test]
+    fn pdf_char_word_spacing_and_horizontal_scaling_affect_fit() {
+        // 字号 12pt、页面宽 140pt、起点 x=10 → 可用宽度 (130)*0.98 ≈ 127.4pt。
+        // "iiiiiiiiiiii" 默认宽约 8*12*0.222 = 21.3pt；加 Tc=10 后每字符多 10pt → 超过可用宽度触发缩放。
+        let plain_pdf = pdf_with_media_box("BT /F1 12 Tf 10 100 Td (Hi) Tj ET", [0, 0, 140, 200]);
+        let doc = StructuredDocument::analyze(&plain_pdf, "sp0.pdf").unwrap();
+        let translated = "iiiiiiiiiiii";
+        let results = vec![UnitResult::done(&doc.units[0], translated)];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(!artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_scaled"));
+
+        let spaced_pdf =
+            pdf_with_media_box("BT /F1 12 Tf 10 Tc 10 100 Td (Hi) Tj ET", [0, 0, 140, 200]);
+        let doc = StructuredDocument::analyze(&spaced_pdf, "sp1.pdf").unwrap();
+        let results = vec![UnitResult::done(&doc.units[0], translated)];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(
+            artifact
+                .warnings
+                .iter()
+                .any(|w| w.code == "pdf_text_scaled"),
+            "Tc=10 的字距应计入宽度估算并触发缩放"
+        );
+
+        // Tw=30 对空格生效；Tz=60 把宽度压回 60% 后不再缩放。
+        let word_spaced =
+            pdf_with_media_box("BT /F1 12 Tf 30 Tw 10 100 Td (Hi) Tj ET", [0, 0, 150, 200]);
+        let doc = StructuredDocument::analyze(&word_spaced, "sp2.pdf").unwrap();
+        let translated_words = "i i i i i i";
+        let results = vec![UnitResult::done(&doc.units[0], translated_words)];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(
+            artifact
+                .warnings
+                .iter()
+                .any(|w| w.code == "pdf_text_scaled"),
+            "Tw=30 词距应计入空格宽度并触发缩放"
+        );
+
+        let condensed = pdf_with_media_box(
+            "BT /F1 12 Tf 10 Tc 60 Tz 10 100 Td (Hi) Tj ET",
+            [0, 0, 140, 200],
+        );
+        let doc = StructuredDocument::analyze(&condensed, "sp3.pdf").unwrap();
+        let results = vec![UnitResult::done(&doc.units[0], translated)];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(
+            !artifact
+                .warnings
+                .iter()
+                .any(|w| w.code == "pdf_text_scaled"),
+            "Tz=60 应缩短估算宽度从而避免不必要的缩小字号"
+        );
+
+        // q/Q 保存并恢复 Tc：Q 之后的文本不继承 q 块内的 Tc，不触发缩放。
+        let scoped = pdf_with_media_box(
+            "BT /F1 12 Tf q 10 Tc 1 0 0 1 10 100 Tm (Hi) Tj Q 1 0 0 1 10 50 Tm (Ho) Tj ET",
+            [0, 0, 140, 200],
+        );
+        let doc = StructuredDocument::analyze(&scoped, "sp4.pdf").unwrap();
+        assert_eq!(doc.units.len(), 2);
+        let results = vec![
+            UnitResult::done(&doc.units[0], translated),
+            UnitResult::done(&doc.units[1], translated),
+        ];
+        let artifact = doc.rebuild(&results).unwrap();
+        let sizes = tf_sizes(&artifact.bytes);
+        assert_eq!(
+            sizes.iter().filter(|s| **s < 11.9).count(),
+            1,
+            "只有 q 块内带 Tc 的单元应缩小字号，Q 后的单元保持原字号：{sizes:?}"
+        );
     }
 
     #[test]
