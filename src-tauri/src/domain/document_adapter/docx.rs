@@ -63,9 +63,9 @@ const NUMERIC_FIELD_KEYWORDS: &[&str] = &[
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FieldClass {
-    NumericResult,
-    TocResult,
-    TextResult,
+    Numeric,
+    Toc,
+    Text,
 }
 
 struct FieldFrame {
@@ -79,7 +79,7 @@ struct FieldFrame {
 fn classify_field(instr: &str) -> FieldClass {
     let trimmed = instr.trim_start();
     if trimmed.starts_with('=') {
-        return FieldClass::NumericResult;
+        return FieldClass::Numeric;
     }
     let keyword = trimmed
         .split_whitespace()
@@ -87,11 +87,11 @@ fn classify_field(instr: &str) -> FieldClass {
         .unwrap_or("")
         .to_ascii_uppercase();
     if NUMERIC_FIELD_KEYWORDS.contains(&keyword.as_str()) {
-        FieldClass::NumericResult
+        FieldClass::Numeric
     } else if keyword == "TOC" {
-        FieldClass::TocResult
+        FieldClass::Toc
     } else {
-        FieldClass::TextResult
+        FieldClass::Text
     }
 }
 
@@ -186,11 +186,11 @@ impl<'a> DocxExtractor<'a> {
         self.in_instr_text
             || self.field_stack.iter().any(|f| {
                 if f.simple {
-                    f.class == FieldClass::NumericResult
+                    f.class == FieldClass::Numeric
                 } else {
                     !f.in_result
-                        || f.class == FieldClass::NumericResult
-                        || (f.class == FieldClass::TocResult && f.after_tab)
+                        || f.class == FieldClass::Numeric
+                        || (f.class == FieldClass::Toc && f.after_tab)
                 }
             })
     }
@@ -198,13 +198,18 @@ impl<'a> DocxExtractor<'a> {
     fn in_toc_result(&self) -> bool {
         self.field_stack
             .iter()
-            .any(|f| f.class == FieldClass::TocResult && f.in_result)
+            .any(|f| f.class == FieldClass::Toc && f.in_result)
     }
 
     /// 在域结果或换页/制表边界切分当前段落聚合，避免被跳过的数字结果把前后
     /// 两段文字拼成一个翻译单元。保留原段落的角色属性。
     fn split_current_para(&mut self) {
-        if self.paras.last().map(|p| p.spans.is_empty()).unwrap_or(true) {
+        if self
+            .paras
+            .last()
+            .map(|p| p.spans.is_empty())
+            .unwrap_or(true)
+        {
             return;
         }
         let (heading, list, table, link) = {
@@ -212,7 +217,13 @@ impl<'a> DocxExtractor<'a> {
             (cur.heading, cur.list, cur.table, cur.link)
         };
         if let Some(mut para) = self.paras.pop() {
-            Self::flush_para(&mut self.units, self.part, self.header, self.footer, &mut para);
+            Self::flush_para(
+                &mut self.units,
+                self.part,
+                self.header,
+                self.footer,
+                &mut para,
+            );
         }
         self.paras.push(ParaBuilder {
             heading,
@@ -230,7 +241,7 @@ impl<'a> DocxExtractor<'a> {
                 self.field_stack.push(FieldFrame {
                     simple: false,
                     in_result: false,
-                    class: FieldClass::TextResult,
+                    class: FieldClass::Text,
                     after_tab: false,
                     instr: String::new(),
                 });
@@ -502,7 +513,7 @@ impl<'a> DocxExtractor<'a> {
                             for frame in self
                                 .field_stack
                                 .iter_mut()
-                                .filter(|f| f.class == FieldClass::TocResult)
+                                .filter(|f| f.class == FieldClass::Toc)
                             {
                                 frame.after_tab = true;
                             }
@@ -676,7 +687,11 @@ fn discover_parts(source: &[u8]) -> Result<(Vec<String>, Vec<PackagePartSummary>
     }
     footers.sort();
     text_parts.extend(footers);
-    for note_part in ["word/footnotes.xml", "word/endnotes.xml", "word/comments.xml"] {
+    for note_part in [
+        "word/footnotes.xml",
+        "word/endnotes.xml",
+        "word/comments.xml",
+    ] {
         if names.iter().any(|n| n == note_part) {
             text_parts.push(note_part.to_string());
         }
@@ -1115,16 +1130,35 @@ mod tests {
         let doc = StructuredDocument::analyze(&bytes, "fields.docx").unwrap();
         let texts: Vec<&str> = doc.units.iter().map(|u| u.source_text.as_str()).collect();
         assert!(texts.contains(&"Page"), "页码前文字独立成单元：{texts:?}");
-        assert!(texts.contains(&"of"), "页码与总页数之间的文字独立成单元：{texts:?}");
-        assert!(texts.contains(&"total"), "总页数之后的文字独立成单元：{texts:?}");
-        assert!(texts.contains(&"Chapter One"), "目录标题正常翻译：{texts:?}");
+        assert!(
+            texts.contains(&"of"),
+            "页码与总页数之间的文字独立成单元：{texts:?}"
+        );
+        assert!(
+            texts.contains(&"total"),
+            "总页数之后的文字独立成单元：{texts:?}"
+        );
+        assert!(
+            texts.contains(&"Chapter One"),
+            "目录标题正常翻译：{texts:?}"
+        );
         assert!(texts.contains(&"Trailing prose"));
         assert!(texts.contains(&"Heading after ref"));
         assert!(texts.contains(&"Visit site"));
         assert!(texts.contains(&"see section Alpha"));
-        for forbidden in ["12", "48", "99", "PAGE", "NUMPAGES", "PAGEREF", "Chapter One 12"] {
+        for forbidden in [
+            "12",
+            "48",
+            "99",
+            "PAGE",
+            "NUMPAGES",
+            "PAGEREF",
+            "Chapter One 12",
+        ] {
             assert!(
-                !texts.iter().any(|t| *t == forbidden || t.contains(forbidden)),
+                !texts
+                    .iter()
+                    .any(|t| *t == forbidden || t.contains(forbidden)),
                 "不应提取域代码或数字结果 {forbidden}：{texts:?}"
             );
         }
@@ -1143,11 +1177,8 @@ mod tests {
         let artifact = doc.rebuild(&results).unwrap();
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&artifact.bytes)).unwrap();
         let mut out = String::new();
-        std::io::Read::read_to_string(
-            &mut archive.by_name("word/document.xml").unwrap(),
-            &mut out,
-        )
-        .unwrap();
+        std::io::Read::read_to_string(&mut archive.by_name("word/document.xml").unwrap(), &mut out)
+            .unwrap();
         assert!(out.contains("<w:instrText xml:space=\"preserve\"> PAGE </w:instrText>"));
         assert!(out.contains("<w:t>12</w:t>"));
         assert!(out.contains("<w:t>48</w:t>"));
@@ -1183,11 +1214,20 @@ mod tests {
         let bytes = build_docx(&[("word/document.xml", document.as_bytes())]);
         let doc = StructuredDocument::analyze(&bytes, "rev.docx").unwrap();
         let texts: Vec<&str> = doc.units.iter().map(|u| u.source_text.as_str()).collect();
-        assert!(texts.contains(&"Inserted sentenceMoved to sentence Normal text"), "{texts:?}");
+        assert!(
+            texts.contains(&"Inserted sentenceMoved to sentence Normal text"),
+            "{texts:?}"
+        );
         assert!(texts.contains(&"Real control content"));
         assert!(texts.contains(&"After controls"));
-        assert!(!texts.iter().any(|t| t.contains("Deleted run")), "{texts:?}");
-        assert!(!texts.iter().any(|t| t.contains("Moved from run")), "{texts:?}");
+        assert!(
+            !texts.iter().any(|t| t.contains("Deleted run")),
+            "{texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("Moved from run")),
+            "{texts:?}"
+        );
         assert!(!texts.iter().any(|t| t.contains("Click here")), "{texts:?}");
         assert!(doc
             .manifest
@@ -1198,17 +1238,13 @@ mod tests {
         let results: Vec<_> = doc
             .units
             .iter()
-            .map(|u| UnitResult::done(u, format!("<{}", u.source_text))
-            )
+            .map(|u| UnitResult::done(u, format!("<{}", u.source_text)))
             .collect();
         let artifact = doc.rebuild(&results).unwrap();
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&artifact.bytes)).unwrap();
         let mut out = String::new();
-        std::io::Read::read_to_string(
-            &mut archive.by_name("word/document.xml").unwrap(),
-            &mut out,
-        )
-        .unwrap();
+        std::io::Read::read_to_string(&mut archive.by_name("word/document.xml").unwrap(), &mut out)
+            .unwrap();
         assert!(out.contains("<w:delText>Deleted run</w:delText>"));
         assert!(out.contains("<w:t>Moved from run</w:t>"));
         assert!(out.contains("<w:t>Click here to enter text.</w:t>"));
