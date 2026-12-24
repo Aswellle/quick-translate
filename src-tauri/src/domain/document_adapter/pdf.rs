@@ -2289,7 +2289,10 @@ fn font_metrics(doc: &Document, font: &Dictionary, codec: &FontCodec) -> FontMet
         .map(|n| String::from_utf8_lossy(n).to_ascii_lowercase())
         .unwrap_or_default();
     let mut metrics = FontMetrics::default();
-    if subtype.as_deref() == Some(&b"type0"[..]) {
+    let is_type0 = subtype.as_deref() == Some(&b"type0"[..]);
+    metrics.is_type0 = is_type0;
+    read_font_ascent(doc, font, is_type0, &mut metrics);
+    if is_type0 {
         metrics.vertical = font_is_vertical(doc, font);
         if let Ok(descendants) = font.get(b"DescendantFonts") {
             if let Ok(array) = deref_or(doc, descendants).as_array() {
@@ -2511,10 +2514,14 @@ fn fallback_encoding(
 }
 
 /// 字号缩放下限：低于原字号 60% 时不再继续缩小，改为保留最小字号并给出
-/// 溢出风险警告。没有字符 bbox/真实字体度量时，这是可预期、可测试的保守值。
+/// 溢出风险警告。仅在无法确认安全换行区域（旋转/竖排/下方行距不足等）时才退到只缩放。
 const MIN_FONT_SCALE: f64 = 0.6;
 /// 宽度估算保留 2% 安全余量，避免不同阅读器字宽取整造成贴边裁切。
 const WIDTH_SAFETY: f64 = 0.98;
+/// 保守自动换行的上限折行数：最多在原单行下方新增 3 行，避免极端长译文无限向下铺开。
+const MAX_WRAP_LINES: usize = 4;
+/// 相邻行基线之间的最小行距倍数（相对当前有效字号），低于此值说明行距过密，不换行。
+const MIN_WRAP_LEADING_EM: f64 = 1.35;
 
 /// Helvetica 标准字宽（ASCII 32..=126，单位 1/1000 em）。
 /// 仅用于版式估算，不改变 PDF 字体资源；其它字符使用保守近似。
@@ -2543,6 +2550,15 @@ fn is_wide_char(ch: char) -> bool {
             | 0xFFE0..=0xFFE6
             | 0x20000..=0x3FFFD
     )
+}
+
+impl FontCodec {
+    fn is_type0(&self) -> bool {
+        matches!(
+            self,
+            Self::Utf16Be | Self::Legacy(_) | Self::ToUnicode { code_len: 2.., .. }
+        )
+    }
 }
 
 fn char_width_em(ch: char, fallback: Option<FallbackKind>) -> f64 {
@@ -2587,8 +2603,46 @@ struct FontMetrics {
     vertical_metrics: HashMap<char, VerticalGlyphMetric>,
     default_vertical_width: Option<f64>,
     default_vertical_v_y: Option<f64>,
+    ascent_em: Option<f64>,
     vertical: bool,
     monospace: bool,
+    is_type0: bool,
+}
+
+/// 从 `/FontDescriptor`（简单字体直接挂在字体字典上，Type0 挂在其 `/DescendantFonts`
+/// 首个 CIDFont 上）读取字体 ascent（`/Ascent`，缺失时回退 `/FontBBox` 顶边 ymax）。
+/// 单位从 1/1000 em 换算为 em；明显越界或非有限值忽略，由默认近似值兜底。
+fn read_font_ascent(doc: &Document, font: &Dictionary, is_type0: bool, metrics: &mut FontMetrics) {
+    let descriptor_obj = if is_type0 {
+        font.get(b"DescendantFonts")
+            .ok()
+            .and_then(|obj| deref_or(doc, obj).as_array().ok())
+            .and_then(|array| array.first())
+            .and_then(|first| deref_or(doc, first).as_dict().ok())
+            .and_then(|cid| cid.get(b"FontDescriptor").ok())
+    } else {
+        font.get(b"FontDescriptor").ok()
+    };
+    let Some(dict) = descriptor_obj.and_then(|obj| deref_or(doc, obj).as_dict().ok()) else {
+        return;
+    };
+    if let Some(ascent) = dict
+        .get(b"Ascent")
+        .ok()
+        .and_then(|o| object_number(doc, o))
+        .filter(|value| value.is_finite() && (100.0..=2500.0).contains(value))
+    {
+        metrics.ascent_em = Some(ascent / 1000.0);
+    } else if let Some(ymax) = dict
+        .get(b"FontBBox")
+        .ok()
+        .and_then(|obj| deref_or(doc, obj).as_array().ok())
+        .and_then(|array| array.get(3))
+        .and_then(|o| object_number(doc, o))
+        .filter(|value| value.is_finite() && (200.0..=2500.0).contains(value))
+    {
+        metrics.ascent_em = Some(ymax / 1000.0);
+    }
 }
 
 impl FontMetrics {
@@ -2625,6 +2679,10 @@ impl FontMetrics {
         }
         self.horizontal_width_em(ch)
     }
+
+    fn ascent_em(&self) -> f64 {
+        self.ascent_em.unwrap_or(DEFAULT_VERTICAL_ASCENT_EM)
+    }
 }
 
 /// 竖排字形盒相对文本位置（竖排原点，origin 1）的起点偏移。
@@ -2649,11 +2707,12 @@ fn vertical_box_start(
         v_x_em: 0.5,
         v_y_em: DEFAULT_DW2_V_Y / 1000.0,
     };
+    let ascent_em = metrics.map_or(DEFAULT_VERTICAL_ASCENT_EM, FontMetrics::ascent_em);
     let metric = metrics
         .map(|m| m.vertical_glyph_metric(ch))
         .unwrap_or(default_metric);
     let off_x_em = -metric.v_x_em;
-    let off_y_em = DEFAULT_VERTICAL_ASCENT_EM - metric.v_y_em;
+    let off_y_em = ascent_em - metric.v_y_em;
     let dx = font_size * (matrix[0] * off_x_em + matrix[2] * off_y_em);
     let dy = font_size * (matrix[1] * off_x_em + matrix[3] * off_y_em);
     if dx.is_finite() && dy.is_finite() {
@@ -2716,31 +2775,109 @@ fn deref_or<'a>(doc: &'a Document, obj: &'a Object) -> &'a Object {
     }
 }
 
+/// 文本间距与水平缩放参数（ISO 32000 9.3.3）：字距 `Tc`、词距 `Tw`（仅作用于未编码
+/// 为双字节字符的 0x20 空格）与水平缩放 `Tz`（百分数）。三者都属于图形状态（随
+/// `q/Q` 保存恢复）。竖排字体不适用词距 `Tw`，水平缩放按 1.0 处理（竖排前进方向由 `/W2` 决定）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TextSpacing {
+    char_spacing: f64,
+    word_spacing: f64,
+    horizontal_scaling: f64,
+}
+
+impl Default for TextSpacing {
+    fn default() -> Self {
+        Self {
+            char_spacing: 0.0,
+            word_spacing: 0.0,
+            horizontal_scaling: 1.0,
+        }
+    }
+}
+
+impl TextSpacing {
+    fn sanitized(char_spacing: f64, word_spacing: f64, horizontal_scaling_pct: f64) -> Self {
+        let finite_or_zero = |v: f64| if v.is_finite() { v } else { 0.0 };
+        let th = horizontal_scaling_pct / 100.0;
+        Self {
+            char_spacing: finite_or_zero(char_spacing).clamp(-1000.0, 1000.0),
+            word_spacing: finite_or_zero(word_spacing).clamp(-1000.0, 1000.0),
+            horizontal_scaling: if th.is_finite() && (0.05..=20.0).contains(&th) {
+                th
+            } else {
+                1.0
+            },
+        }
+    }
+}
+
+/// 把文本宽度拆为「随字号缩放的字宽部分（em 之和）」与「绝对间距部分（文本空间 pt）」。
+/// `Tc`/`Tw` 是文本空间绝对值，不随 `Tf` 字号变化；`Tw` 只作用于单字节 0x20 空格。
+fn text_advance_parts(
+    text: &str,
+    fallback: Option<FallbackKind>,
+    metrics: Option<&FontMetrics>,
+    spacing: TextSpacing,
+    is_type0: bool,
+) -> (f64, f64) {
+    let mut em_sum = 0.0;
+    let mut char_count = 0usize;
+    let mut spaces = 0usize;
+    for ch in text.chars() {
+        em_sum += metrics
+            .and_then(|m| m.width_em(ch))
+            .unwrap_or_else(|| char_width_em(ch, fallback));
+        char_count += 1;
+        if ch == ' ' && !is_type0 {
+            spaces += 1;
+        }
+    }
+    let fixed = spacing.char_spacing * char_count as f64 + spacing.word_spacing * spaces as f64;
+    (em_sum, fixed)
+}
+
+fn text_is_type0(fallback: Option<FallbackKind>, metrics: Option<&FontMetrics>) -> bool {
+    metrics.map_or(
+        matches!(
+            fallback,
+            Some(FallbackKind::CjkUcs2 | FallbackKind::CjkUtf16)
+        ),
+        |m| m.is_type0,
+    )
+}
+
+/// 估算文本在用户空间前进方向上的长度（pt）。
+/// `font_size` 为 Tf 字号，`direction_scale` 为 `Tm*CTM` 沿前进方向的缩放系数；
+/// 用户空间宽度 = `(Σ字宽em * font_size + 绝对间距) * Th * direction_scale`。
+/// 竖排字体沿文本空间 -y 推进，不使用 `Tz`，也不适用 `Tw`。
 fn estimate_text_width(
     text: &str,
     font_size: f64,
+    direction_scale: f64,
     fallback: Option<FallbackKind>,
     metrics: Option<&FontMetrics>,
+    spacing: TextSpacing,
 ) -> f64 {
-    text.chars()
-        .map(|ch| {
-            metrics
-                .and_then(|m| m.width_em(ch))
-                .unwrap_or_else(|| char_width_em(ch, fallback))
-        })
-        .sum::<f64>()
-        * font_size
+    let is_type0 = text_is_type0(fallback, metrics);
+    let (em_sum, fixed) = text_advance_parts(text, fallback, metrics, spacing, is_type0);
+    if metrics.is_some_and(|m| m.vertical) {
+        (em_sum * font_size + spacing.char_spacing * text.chars().count() as f64) * direction_scale
+    } else {
+        (em_sum * font_size + fixed) * spacing.horizontal_scaling * direction_scale
+    }
 }
 
 /// 估算文本包围范围：在前进宽度基础上计入竖排首尾字符位置向量修正。
 fn estimate_text_extent(
     text: &str,
     font_size: f64,
+    direction_scale: f64,
     fallback: Option<FallbackKind>,
     metrics: Option<&FontMetrics>,
+    spacing: TextSpacing,
 ) -> f64 {
-    estimate_text_width(text, font_size, fallback, metrics)
-        + vertical_box_adjust_em(text, metrics) * font_size
+    estimate_text_width(text, font_size, direction_scale, fallback, metrics, spacing)
+        + vertical_box_adjust_em(text, metrics) * font_size * direction_scale
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2770,6 +2907,7 @@ fn fit_text_scale(
     page_box: Option<PageBox>,
     fallback: Option<FallbackKind>,
     metrics: Option<&FontMetrics>,
+    spacing: TextSpacing,
 ) -> Option<TextFit> {
     if !font_size.is_finite() || font_size <= 0.0 {
         return None;
@@ -2802,13 +2940,12 @@ fn fit_text_scale(
     if !distance.is_finite() || distance <= 1.0 {
         return None;
     }
-    let effective_size = font_size * direction_scale;
     // 预留页面边缘安全余量；即使原文本身已超出页面，也按页面可用宽度缩小译文。
     let limit = distance * WIDTH_SAFETY;
     if limit <= 1.0 {
         return None;
     }
-    let width = estimate_text_extent(text, effective_size, fallback, metrics);
+    let width = estimate_text_extent(text, font_size, direction_scale, fallback, metrics, spacing);
     if !width.is_finite() {
         return None;
     }
@@ -2818,12 +2955,891 @@ fn fit_text_scale(
             overflow: false,
         });
     }
-    let ratio = limit / width;
+    // Tc/Tw 是绝对间距，不随 Tf 字号缩放：width(r) = glyph_part * r + spacing_part，
+    // 用线性关系反解字号比例，避免按整体比例缩放后仍因 Tc 超宽。
+    let is_vertical = metrics.is_some_and(|m| m.vertical);
+    let is_type0 = text_is_type0(fallback, metrics);
+    let (em_sum, fixed) = text_advance_parts(text, fallback, metrics, spacing, is_type0);
+    let th = if is_vertical {
+        1.0
+    } else {
+        spacing.horizontal_scaling
+    };
+    let glyph_part =
+        (em_sum + vertical_box_adjust_em(text, metrics)) * font_size * th * direction_scale;
+    let spacing_part = if is_vertical {
+        spacing.char_spacing * text.chars().count() as f64 * direction_scale
+    } else {
+        fixed * th * direction_scale
+    };
+    let ratio = if glyph_part > 0.0 {
+        ((limit - spacing_part) / glyph_part).max(0.0)
+    } else {
+        0.0
+    };
     let overflow = ratio < MIN_FONT_SCALE;
     Some(TextFit {
         scale: ratio.clamp(MIN_FONT_SCALE, 1.0),
         overflow,
     })
+}
+
+/// 保守自动换行方案：每一行在用户空间从原行起点沿局部 x 方向排布，
+/// 第 `k` 行基线相对原行基线沿文本局部 -y 下移 `k * line_step`。
+#[derive(Default)]
+struct OpInsertion {
+    prefix: Vec<Operation>,
+    suffix: Vec<Operation>,
+    /// 若设置，用该操作替换原显示操作（例如折行第 0 行或保留前进量的纯数字 TJ）。
+    replacement: Option<Operation>,
+}
+
+impl OpInsertion {
+    fn from_pair(prefix: Option<Operation>, suffix: Option<Operation>) -> Self {
+        Self {
+            prefix: prefix.into_iter().collect(),
+            suffix: suffix.into_iter().collect(),
+            replacement: None,
+        }
+    }
+}
+
+struct WrapPlan {
+    lines: Vec<String>,
+    line_step: f64,
+    scale: f64,
+}
+
+/// 行首禁则标点（不允许出现在新行行首的收尾标点）。
+fn is_closing_punctuation(ch: char) -> bool {
+    matches!(
+        ch,
+        '，' | '。'
+            | '、'
+            | '；'
+            | '：'
+            | '？'
+            | '！'
+            | '）'
+            | '】'
+            | '》'
+            | '”'
+            | '’'
+            | ','
+            | '.'
+            | ';'
+            | ':'
+            | '?'
+            | '!'
+            | ')'
+            | ']'
+            | '}'
+    )
+}
+
+fn is_opening_punctuation(ch: char) -> bool {
+    matches!(ch, '（' | '【' | '《' | '“' | '‘' | '(' | '[' | '{')
+}
+
+/// 按给定行宽把文本贪心折行：
+///
+/// - 拉丁文本只在空白边界换行，绝不从单词中间硬断；
+/// - CJK/全角字符之间允许换行，并遵循行首收尾标点、行尾开括号的禁则；
+/// - 最多折成 `max_lines` 行，超过或单字/单词放不下返回 None。
+fn greedy_wrap_lines(
+    text: &str,
+    max_width: f64,
+    char_widths: &[f64],
+    max_lines: usize,
+) -> Option<Vec<String>> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() != char_widths.len() || max_lines < 2 {
+        return None;
+    }
+    let mut prefix = Vec::with_capacity(chars.len() + 1);
+    prefix.push(0.0f64);
+    for w in char_widths {
+        if !w.is_finite() || *w < 0.0 {
+            return None;
+        }
+        prefix.push(prefix.last().copied().unwrap_or(0.0) + w);
+    }
+
+    let skip_ws = |mut idx: usize| -> usize {
+        while idx < chars.len() && chars[idx].is_whitespace() {
+            idx += 1;
+        }
+        idx
+    };
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut start = skip_ws(0);
+    while start < chars.len() {
+        if lines.len() >= max_lines {
+            return None;
+        }
+        // 能放下的最右字符位置 end（不含）
+        let mut end = start;
+        while end < chars.len() && prefix[end + 1] - prefix[start] <= max_width {
+            end += 1;
+        }
+        if end == start {
+            // 第一个非空白字符本身就超宽，行宽不足以安全换行。
+            return None;
+        }
+        if end == chars.len() {
+            let line: String = chars[start..end].iter().collect();
+            let trimmed = line.trim_end();
+            if !trimmed.is_empty() {
+                lines.push(trimmed.to_string());
+            }
+            break;
+        }
+
+        // 优先选择空白断点，其次 CJK/全角字符边界；均不得违反标点禁则。
+        let valid_break = |b: usize| -> bool {
+            if b <= start || b >= chars.len() {
+                return false;
+            }
+            if is_closing_punctuation(chars[b]) || is_opening_punctuation(chars[b - 1]) {
+                return false;
+            }
+            chars[b - 1].is_whitespace() || is_wide_char(chars[b - 1]) || is_wide_char(chars[b])
+        };
+        let is_ws_break = |b: usize| {
+            b > start && b < chars.len() && chars[b - 1].is_whitespace() && valid_break(b)
+        };
+
+        let ws_break = (start + 1..=end).rev().find(|&b| is_ws_break(b));
+        let chosen = ws_break.or_else(|| (start + 1..=end).rev().find(|&b| valid_break(b)));
+        let Some(b) = chosen else {
+            // 该段内没有合法断点（例如超长英文单词超出可用行宽），不换行。
+            return None;
+        };
+        let line: String = chars[start..b].iter().collect();
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() {
+            return None;
+        }
+        lines.push(trimmed.to_string());
+        start = skip_ws(b);
+    }
+
+    if lines.len() < 2 || lines.len() > max_lines {
+        return None;
+    }
+    Some(lines)
+}
+
+/// 用户空间中的水平文本障碍物矩形（含上下字形高度），用于验证折行后不压到任何其它文字。
+struct TextObstacle {
+    x0: f64,
+    x1: f64,
+    y_top: f64,
+    y_bottom: f64,
+}
+
+fn obstacles_collide(
+    rect_left: f64,
+    rect_right: f64,
+    rect_top: f64,
+    rect_bottom: f64,
+    obstacles: &[TextObstacle],
+) -> bool {
+    const TOUCH_EPS: f64 = 0.5;
+    obstacles.iter().any(|o| {
+        o.x1 > rect_left + TOUCH_EPS
+            && o.x0 < rect_right - TOUCH_EPS
+            && o.y_bottom < rect_top - TOUCH_EPS
+            && o.y_top > rect_bottom + TOUCH_EPS
+    })
+}
+
+fn text_ascent_em(metrics: Option<&FontMetrics>, fallback: Option<FallbackKind>) -> f64 {
+    if let Some(m) = metrics {
+        return m.ascent_em().clamp(0.5, 1.5);
+    }
+    match fallback {
+        Some(FallbackKind::CjkUcs2 | FallbackKind::CjkUtf16) => 0.88,
+        _ => 0.9,
+    }
+}
+
+/// 页面细线框约束（表格框线/分隔线/栏线）：
+/// - `h_lines`：细水平线（厚度 ≤ 3pt，长度 ≥ 20pt）的 `(x0, x1, y)`；
+/// - `v_lines`：细垂直线（厚度 ≤ 3pt，高度 ≥ 20pt）的 `(x, y0, y1)`。
+#[derive(Default)]
+struct PageRules {
+    h_lines: Vec<(f64, f64, f64)>,
+    v_lines: Vec<(f64, f64, f64)>,
+}
+
+/// 扫描页面内容流中的矢量路径绘制操作，提取表格/分栏的细水平线与细垂直线。
+/// 忽略大面积背景填充与整页外框，避免把页面装饰误判为单元格边界。
+fn collect_page_rules(content: &Content<Vec<Operation>>, page_box: Option<PageBox>) -> PageRules {
+    let mut rules = PageRules::default();
+    let mut ctm = IDENTITY;
+    let mut ctm_stack: Vec<[f64; 6]> = Vec::new();
+    let mut path_min = [f64::INFINITY; 2];
+    let mut path_max = [f64::NEG_INFINITY; 2];
+
+    let add_point = |x: f64, y: f64, ctm: &[f64; 6], min: &mut [f64; 2], max: &mut [f64; 2]| {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        let ux = ctm[0] * x + ctm[2] * y + ctm[4];
+        let uy = ctm[1] * x + ctm[3] * y + ctm[5];
+        if ux.is_finite() && uy.is_finite() {
+            min[0] = min[0].min(ux);
+            min[1] = min[1].min(uy);
+            max[0] = max[0].max(ux);
+            max[1] = max[1].max(uy);
+        }
+    };
+
+    let record_rect = |min: [f64; 2], max: [f64; 2], rules: &mut PageRules| {
+        if !min[0].is_finite() || !max[0].is_finite() {
+            return;
+        }
+        let w = max[0] - min[0];
+        let h = max[1] - min[1];
+        if w < 0.0 || h < 0.0 || !w.is_finite() || !h.is_finite() {
+            return;
+        }
+        if let Some(pb) = page_box {
+            let page_w = (pb.max_x - pb.min_x).max(1.0);
+            let page_h = (pb.max_y - pb.min_y).max(1.0);
+            // 忽略整页边框或背景块（宽度接近整页的横线若为页眉/页脚装饰可能误伤，不忽略细横线；仅忽略宽大色块）
+            if w > page_w * 0.9 && h > page_h * 0.4 {
+                return;
+            }
+        }
+        if h <= 3.0 && w >= 20.0 {
+            rules
+                .h_lines
+                .push((min[0], max[0], (min[1] + max[1]) * 0.5));
+        } else if w <= 3.0 && h >= 20.0 {
+            rules
+                .v_lines
+                .push(((min[0] + max[0]) * 0.5, min[1], max[1]));
+        }
+    };
+
+    for op in &content.operations {
+        match op.operator.as_str() {
+            "q" => ctm_stack.push(ctm),
+            "Q" => ctm = ctm_stack.pop().unwrap_or(IDENTITY),
+            "cm" => {
+                if let Some(m) = operand_matrix(op) {
+                    ctm = matrix_mul(m, ctm);
+                }
+            }
+            "m" | "l" => {
+                if op.operands.len() >= 2 {
+                    if let (Some(x), Some(y)) = (
+                        op.operands.first().and_then(operand_number),
+                        op.operands.get(1).and_then(operand_number),
+                    ) {
+                        add_point(x, y, &ctm, &mut path_min, &mut path_max);
+                    }
+                }
+            }
+            "re" => {
+                if op.operands.len() >= 4 {
+                    let vals: Vec<f64> =
+                        op.operands[..4].iter().filter_map(operand_number).collect();
+                    if vals.len() == 4 {
+                        let (x, y, w, h) = (vals[0], vals[1], vals[2], vals[3]);
+                        add_point(x, y, &ctm, &mut path_min, &mut path_max);
+                        add_point(x + w, y + h, &ctm, &mut path_min, &mut path_max);
+                    }
+                }
+            }
+            "c" | "v" | "y" => {
+                for pair in op.operands.chunks(2) {
+                    if pair.len() == 2 {
+                        if let (Some(x), Some(y)) =
+                            (operand_number(&pair[0]), operand_number(&pair[1]))
+                        {
+                            add_point(x, y, &ctm, &mut path_min, &mut path_max);
+                        }
+                    }
+                }
+            }
+            "h" => {
+                // closepath 不改变包围盒上限（起止点已在 path_min/max 内）
+            }
+            "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" => {
+                // 对纯路径线段，包围盒用所有顶点准确计算；带曲线的路径用控制点近似（只会略大，偏保守）。
+                record_rect(path_min, path_max, &mut rules);
+                path_min = [f64::INFINITY; 2];
+                path_max = [f64::NEG_INFINITY; 2];
+            }
+            "n" => {
+                path_min = [f64::INFINITY; 2];
+                path_max = [f64::NEG_INFINITY; 2];
+            }
+            _ => {}
+        }
+    }
+    rules
+}
+
+/// 保守自动换行规划：只处理页面未旋转（/Rotate = 0）且文本沿用户空间 +x 水平正向排布的文本
+/// （Tagged PDF 在调用侧已排除，以免拆乱 StructTree 的 ActualText 映射）。依次尝试原字号（1.0）
+/// 及 0.9/0.8/0.7/0.6 比例，选择第一个满足以下全部条件的方案：
+///
+/// 1. 折行数为 2..=MAX_WRAP_LINES，每行估算宽度不超过可用行宽；
+/// 2. 第 1..N 行（新增行）的包围矩形不与页面上任何其它文本障碍物相交（第 0 行保持在原位置不动）；
+/// 3. 所有行完整落在页面 CropBox/MediaBox 内部，且不跨越下方最近的横向表格线/下边框；
+/// 4. 新行之间以及与下方最近同栏文本之间均保持不小于最小行距的统一行距，不挤入原有行距造成交错。
+///
+/// Tc/Tw 为绝对间距不随 Tf 字号缩小，字宽部分随字号比例缩放。
+#[allow(clippy::too_many_arguments)]
+fn plan_conservative_wrap(
+    text: &str,
+    font_size: f64,
+    matrix: [f64; 6],
+    page_box: Option<PageBox>,
+    fallback: Option<FallbackKind>,
+    metrics: Option<&FontMetrics>,
+    spacing: TextSpacing,
+    line_width_limit: f64,
+    line_step: f64,
+    obstacles: &[TextObstacle],
+    h_rules: &[(f64, f64, f64)],
+    below_pitch: Option<f64>,
+    min_row_gap: f64,
+) -> Option<WrapPlan> {
+    let bounds = page_box?;
+    if !font_size.is_finite() || font_size <= 0.0 || !line_step.is_finite() || line_step <= 0.0 {
+        return None;
+    }
+    if !line_width_limit.is_finite() || line_width_limit <= 0.0 {
+        return None;
+    }
+    let direction_scale = (matrix[0] * matrix[0] + matrix[1] * matrix[1]).sqrt();
+    if direction_scale <= 0.01
+        || matrix[1].abs() > 0.02 * direction_scale
+        || matrix[0] <= 0.0
+        || matrix[3] <= 0.0
+    {
+        return None;
+    }
+    if metrics.is_some_and(|m| m.vertical) || fallback.is_some_and(|k| k.is_vertical()) {
+        return None;
+    }
+
+    let is_type0 = text_is_type0(fallback, metrics);
+    let start_x = matrix[4];
+    let baseline_y = matrix[5];
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() < 2 {
+        return None;
+    }
+    let th = spacing.horizontal_scaling;
+
+    for ratio in [1.0, 0.9, 0.8, 0.7, 0.6] {
+        let user_glyph_size = font_size * direction_scale * ratio;
+        let user_tc = spacing.char_spacing * direction_scale * th;
+        let user_tw = spacing.word_spacing * direction_scale * th;
+        let char_widths: Vec<f64> = chars
+            .iter()
+            .map(|&ch| {
+                let w_em = metrics
+                    .and_then(|m| m.width_em(ch))
+                    .unwrap_or_else(|| char_width_em(ch, fallback));
+                (w_em * user_glyph_size
+                    + user_tc
+                    + if ch == ' ' && !is_type0 { user_tw } else { 0.0 })
+                .max(0.0)
+            })
+            .collect();
+
+        let Some(lines) = greedy_wrap_lines(text, line_width_limit, &char_widths, MAX_WRAP_LINES)
+        else {
+            continue;
+        };
+        if line_step < min_row_gap {
+            continue;
+        }
+        // 均匀行距节奏约束：最后一行新增基线与下方最近原文本基线之间也必须保持至少 min_row_gap，
+        // 绝不把新行挤进原有行间距中形成疏密交错的排版。
+        if let Some(pitch) = below_pitch {
+            let last_new_baseline_drop = (lines.len() - 1) as f64 * line_step;
+            if last_new_baseline_drop + min_row_gap > pitch + 0.01 {
+                continue;
+            }
+        }
+
+        let ascent = text_ascent_em(metrics, fallback) * user_glyph_size;
+        let descent = 0.25 * user_glyph_size;
+        // 单元格下边框约束：任何严格低于原行基线的横向框线（含紧贴原行基线的底线）都可能构成单元格下边界。
+        // 取这些框线中最接近基线（位置最高）的一条作为下边界，新增行字形底边不得低于它上方安全距离。
+        let mut floor_y = bounds.min_y;
+        for &(hx0, hx1, hy) in h_rules {
+            if hy < baseline_y - 0.5 {
+                let crosses = hx1 > start_x + 2.0 && hx0 < start_x + line_width_limit * 0.5;
+                if crosses && hy + 0.4 * user_glyph_size > floor_y {
+                    floor_y = hy + 0.4 * user_glyph_size;
+                }
+            }
+        }
+        let mut all_ok = true;
+        for (k, line) in lines.iter().enumerate().skip(1) {
+            let y_k = baseline_y - k as f64 * line_step;
+            let width = line
+                .chars()
+                .map(|ch| {
+                    let w_em = metrics
+                        .and_then(|m| m.width_em(ch))
+                        .unwrap_or_else(|| char_width_em(ch, fallback));
+                    (w_em * user_glyph_size
+                        + user_tc
+                        + if ch == ' ' && !is_type0 { user_tw } else { 0.0 })
+                    .max(0.0)
+                })
+                .sum::<f64>();
+            if !width.is_finite() || width > line_width_limit + 0.01 {
+                all_ok = false;
+                break;
+            }
+            let pad_x = 0.2 * user_glyph_size;
+            let left = start_x - pad_x;
+            let right = start_x + width + pad_x;
+            let top = y_k + ascent;
+            let bottom = y_k - descent;
+            if left < bounds.min_x || right > bounds.max_x || top > bounds.max_y || bottom < floor_y
+            {
+                all_ok = false;
+                break;
+            }
+            if obstacles_collide(left, right, top, bottom, obstacles) {
+                all_ok = false;
+                break;
+            }
+            // 横向表格线/分隔线不得切入新行的字形高度带（基线下方 descent 到基线上方 ascent 之间）。
+            let rule_band_top = y_k + (0.35 * user_glyph_size);
+            let rule_band_bottom = y_k - (0.35 * user_glyph_size);
+            for &(hx0, hx1, hy) in h_rules {
+                let overlap =
+                    hx1 > start_x + 1.0 && hx0 < start_x + width.max(user_glyph_size) - 1.0;
+                if overlap && hy >= rule_band_bottom && hy <= rule_band_top {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if !all_ok {
+                break;
+            }
+        }
+        if all_ok {
+            return Some(WrapPlan {
+                lines,
+                line_step,
+                scale: ratio,
+            });
+        }
+    }
+    None
+}
+
+/// 提取原显示操作中 `TJ` 数字造成的额外位移（em 为单位；正数把文本拉近即负位移，负数拉开即正位移）。
+fn op_tj_kerning_shift(op: &Operation, kind: &ShowKind) -> f64 {
+    match kind {
+        ShowKind::Single => 0.0,
+        ShowKind::Array => match op.operands.last() {
+            Some(Object::Array(items)) => items
+                .iter()
+                .filter_map(operand_number)
+                .filter(|v| v.is_finite())
+                .map(|num| -num / 1000.0)
+                .sum(),
+            _ => 0.0,
+        },
+    }
+}
+
+/// 把被折行单元的后续文本显示操作替换为「纯数字 TJ」：
+/// 不绘制任何字形，只让 `Tm` 前进与原操作完全相同的距离（含 `Tc`/`Tw`/`TJ` 数字位移），
+/// 且保持 `Tlm` 不变（与 `Tj`/`TJ`/`'` 之外的普通显示操作一致）。
+/// 把被折行单元的后续文本显示操作替换为「纯数字 TJ」：
+/// 不绘制任何字形，只让 `Tm` 前进与原操作完全相同的距离（含 `Tc`/`Tw`/`TJ` 数字位移），
+/// 且保持 `Tlm` 不变（`Th` 在 TJ 推进与原字宽推进中同时相乘，计算 `n` 时抵消）。
+#[allow(clippy::too_many_arguments)]
+fn advance_preserving_show_op(
+    text: &str,
+    font_size: f64,
+    spacing: TextSpacing,
+    is_type0: bool,
+    kern_shift_em: f64,
+    metrics: Option<&FontMetrics>,
+    fallback: Option<FallbackKind>,
+) -> Option<Operation> {
+    let (em_sum, fixed) = text_advance_parts(text, fallback, metrics, spacing, is_type0);
+    let advance_local = em_sum * font_size + fixed + kern_shift_em * font_size;
+    if !advance_local.is_finite() || font_size <= 0.0 {
+        return None;
+    }
+    let n = -advance_local / font_size * 1000.0;
+    if !n.is_finite() {
+        return None;
+    }
+    Some(Operation::new(
+        "TJ",
+        vec![Object::Array(vec![real_operand(n)])],
+    ))
+}
+
+fn real_operand(value: f64) -> Object {
+    // 保留 4 位小数，保证 Tm/TJ 恢复位置精度到亚像素（远低于 0.001pt）。
+    let rounded = (value * 10000.0).round() / 10000.0;
+    if (rounded - rounded.round()).abs() < 1e-6 {
+        Object::Integer(rounded.round() as i64)
+    } else {
+        Object::Real(rounded as f32)
+    }
+}
+
+fn matrix_operands(matrix: [f64; 6]) -> Vec<Object> {
+    matrix.iter().map(|&v| real_operand(v)).collect()
+}
+
+fn show_string_op(encoded: Vec<u8>, hexadecimal: bool) -> Operation {
+    let format = if hexadecimal {
+        lopdf::StringFormat::Hexadecimal
+    } else {
+        lopdf::StringFormat::Literal
+    };
+    Operation::new("Tj", vec![Object::String(encoded, format)])
+}
+
+/// 为单个文本显示操作构造折行写回所需的插入操作（prefix 与 suffix）。
+/// 结构约定：调用方把原 `op` 的内容改为 `lines[0]`（位于原行起点），本函数生成：
+///
+/// - `prefix`：需要时插入缩小字号/替代字体的 `Tf`；
+/// - `suffix`：对第 1..N 行依次插入 `Tm(第 k 行矩阵)` + `Tj(第 k 行编码字节)`，
+///   随后恢复原 `Tf`（若插入过 `Tf`），最后用 `Tm(tlm_at_op)` + 纯数字 `TJ[n]`
+///   把 `Tlm` 与 `Tm` 精确恢复到原操作刚执行完时的状态（后续 `T*`/`Td`/`Tj` 位置零偏移）。
+///
+/// `restore_advance_local` 为原替换文本（含首尾空白与原文 TJ 字距）在文本空间未乘 `Th` 的总前进量。
+#[allow(clippy::too_many_arguments)]
+fn build_wrap_insertion(
+    tlm_at_op: [f64; 6],
+    combined_at_op: [f64; 6],
+    font_size: f64,
+    wrap_font_name: &[u8],
+    original_font_name: Option<&Vec<u8>>,
+    original_size_obj: Option<&Object>,
+    restore_advance_local: f64,
+    lines: &[String],
+    line_step: f64,
+    scale: f64,
+    encode_line: &dyn Fn(&str) -> Option<Vec<u8>>,
+    hexadecimal: bool,
+    first_kind_array: bool,
+) -> Option<OpInsertion> {
+    if lines.len() < 2 || !font_size.is_finite() || font_size <= 0.0 {
+        return None;
+    }
+    let mut encoded_rest: Vec<Vec<u8>> = Vec::with_capacity(lines.len() - 1);
+    for line in lines.iter().skip(1) {
+        let enc = encode_line(line)?;
+        if enc.is_empty() {
+            return None;
+        }
+        encoded_rest.push(enc);
+    }
+
+    let scaled_size = (font_size * scale) as f32;
+    let mut prefix: Vec<Operation> = Vec::new();
+    let mut suffix: Vec<Operation> = Vec::new();
+    let orig_font_bytes = original_font_name.map(|v| v.as_slice()).unwrap_or(&[]);
+    let changed_font_or_size = scale < 0.999 || wrap_font_name != orig_font_bytes;
+
+    if changed_font_or_size {
+        if original_font_name.is_none() || original_size_obj.is_none() {
+            return None;
+        }
+        prefix.push(Operation::new(
+            "Tf",
+            vec![
+                Object::Name(wrap_font_name.to_vec()),
+                Object::Real(scaled_size),
+            ],
+        ));
+    }
+
+    // 解 C*(dx_local, dy_local) = (0, -line_step)，其中 C 是 combined = CTM×Tm 的 2×2 线性部分，
+    // 使得第 k 行基线恰好在用户空间中沿 (0, -k*line_step) 平移（x 方向零漂移，兼容斜切矩阵）。
+    let c0 = combined_at_op[0];
+    let c2 = combined_at_op[2];
+    let det = c0 * combined_at_op[3] - c2 * combined_at_op[1];
+    if !det.is_finite() || det.abs() < 1e-6 {
+        return None;
+    }
+
+    suffix.reserve(encoded_rest.len() * 2 + 4);
+    for (idx, encoded) in encoded_rest.into_iter().enumerate() {
+        let step = (idx + 1) as f64 * line_step;
+        let dx_local = (c2 * step) / det;
+        let dy_local = (-c0 * step) / det;
+        let line_tm = matrix_mul(matrix_translate(dx_local, dy_local), tlm_at_op);
+        if !line_tm.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        suffix.push(Operation::new("Tm", matrix_operands(line_tm)));
+        suffix.push(show_string_op(encoded, hexadecimal));
+    }
+
+    if changed_font_or_size {
+        if let (Some(orig_font), Some(orig_size)) = (original_font_name, original_size_obj) {
+            suffix.push(Operation::new(
+                "Tf",
+                vec![Object::Name(orig_font.clone()), orig_size.clone()],
+            ));
+        }
+    }
+
+    // 此时字号已恢复原字号 font_size（或未改过字号，本来就是 font_size）。
+    // TJ[n] 在局部 x 方向推进 -n/1000*font_size*Th，与 restore_advance_local*Th 相等 -> n = -restore_advance_local/font_size*1000。
+    let n = -restore_advance_local / font_size * 1000.0;
+    if !n.is_finite() {
+        return None;
+    }
+    suffix.push(Operation::new("Tm", matrix_operands(tlm_at_op)));
+    suffix.push(Operation::new(
+        "TJ",
+        vec![Object::Array(vec![real_operand(n)])],
+    ));
+    let first_enc = encode_line(&lines[0])?;
+    let first_fmt = if hexadecimal {
+        lopdf::StringFormat::Hexadecimal
+    } else {
+        lopdf::StringFormat::Literal
+    };
+    let replacement = match first_kind_array {
+        true => Operation::new(
+            "TJ",
+            vec![Object::Array(vec![Object::String(first_enc, first_fmt)])],
+        ),
+        false => Operation::new("Tj", vec![Object::String(first_enc, first_fmt)]),
+    };
+    Some(OpInsertion {
+        prefix,
+        suffix,
+        replacement: Some(replacement),
+    })
+}
+
+/// 保守自动换行的上下文参数（避免辅助函数参数过多）。
+struct WrapContext<'a> {
+    page_box: Option<PageBox>,
+    matrix_at_op: [f64; 6],
+    tlm_at_op: [f64; 6],
+    kind_at_op: ShowKind,
+    rules: &'a PageRules,
+    page_rotation: i64,
+    obstacles: &'a [(usize, TextObstacle)],
+    font_size: f64,
+    spacing: TextSpacing,
+    leading: f64,
+    original_font_name: Option<&'a Vec<u8>>,
+    original_size_obj: Option<&'a Object>,
+    op0_source_text: &'a str,
+}
+
+/// 尝试为当前文本显示操作规划并构造保守自动换行插入序列。
+/// 只有满足以下条件才返回 Some：
+/// - 操作符为 `Tj` 或 `TJ`（`'`/`"` 自带换行动作，不介入）；
+/// - 文本沿用户空间 +x 水平正向排布（非旋转、非竖排、非镜像）；
+/// - 在可用行宽（页面右边界与同基线右侧邻居共同限定）内可折成 2..=MAX_WRAP_LINES 行；
+/// - 每一折行后的行包围矩形都不与页面上其它文本障碍物相交，且完整落在页面盒内。
+#[allow(clippy::too_many_arguments)]
+fn try_wrap_at_op(
+    op: &Operation,
+    text: &str,
+    own_op_indices: &[usize],
+    own_span_advance: f64,
+    ctx: &WrapContext<'_>,
+    encode_line: &dyn Fn(&str) -> Option<Vec<u8>>,
+    hexadecimal: bool,
+    fallback: Option<FallbackKind>,
+    metrics: Option<&FontMetrics>,
+    wrap_font_name: &[u8],
+    kern_shift_em: f64,
+) -> Option<(OpInsertion, f64)> {
+    if !matches!(op.operator.as_str(), "Tj" | "TJ") {
+        return None;
+    }
+    if ctx.page_rotation % 360 != 0 {
+        return None;
+    }
+    if !ctx.font_size.is_finite() || ctx.font_size <= 0.0 {
+        return None;
+    }
+    let bounds = ctx.page_box?;
+    let combined = ctx.matrix_at_op;
+    let x_scale = (combined[0] * combined[0] + combined[1] * combined[1]).sqrt();
+    if x_scale <= 0.01
+        || combined[0] <= 0.0
+        || combined[1].abs() > 0.02 * x_scale
+        || combined[3] <= 0.0
+    {
+        return None;
+    }
+    if metrics.is_some_and(|m| m.vertical) || fallback.is_some_and(|k| k.is_vertical()) {
+        return None;
+    }
+
+    let start_x = combined[4];
+    let baseline_y = combined[5];
+    if !start_x.is_finite() || !baseline_y.is_finite() {
+        return None;
+    }
+    let effective_size = ctx.font_size * x_scale;
+
+    // 行宽上限：页面右边界安全距离、同基线右侧其它单元起点、竖向表格框线。
+    let mut limit = (bounds.max_x - start_x) * WIDTH_SAFETY;
+    for (op_idx, o) in ctx.obstacles.iter() {
+        if own_op_indices.contains(op_idx) {
+            continue;
+        }
+        if o.y_bottom >= baseline_y - effective_size * 0.4 - 0.5
+            && o.y_bottom <= baseline_y + 0.5
+            && o.y_top >= baseline_y + effective_size * 0.4
+        {
+            // 排除位于自身原文跨度内的其它操作（例如本单元后续碎片的起点），防止自我限宽。
+            if o.x0 <= start_x + own_span_advance + 1.0 {
+                continue;
+            }
+            if o.x0 >= start_x + effective_size * 0.5 {
+                let neighbor_limit = o.x0 - start_x - (effective_size * 0.5).max(2.0);
+                if neighbor_limit > 0.0 {
+                    limit = limit.min(neighbor_limit);
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+    for &(vx, vy0, vy1) in &ctx.rules.v_lines {
+        if vx > start_x + 1.0 && vy0 <= baseline_y + 1.0 && vy1 >= baseline_y + effective_size * 0.6
+        {
+            let v_limit = vx - start_x - (effective_size * 0.4).max(2.0);
+            if v_limit > 0.0 {
+                limit = limit.min(v_limit);
+            } else {
+                return None;
+            }
+        }
+    }
+    if !limit.is_finite() || limit < effective_size * 2.5 {
+        return None;
+    }
+
+    let min_row_gap = effective_size * MIN_WRAP_LEADING_EM;
+    // 查找当前基线下方、与本栏水平范围重叠的最近原文本基线间距：
+    // 用来确认下方确实是段落末尾的大空白，而不是紧邻的下一行正文。
+    let mut nearest_below_pitch: Option<f64> = None;
+    for (op_idx, o) in ctx.obstacles.iter() {
+        if own_op_indices.contains(op_idx) {
+            continue;
+        }
+        let horiz_overlap = o.x1 > start_x + 1.0 && o.x0 < start_x + effective_size * 3.0;
+        if horiz_overlap {
+            let lower_baseline = o.y_bottom + effective_size * 0.25;
+            let dist = baseline_y - lower_baseline;
+            if dist > effective_size * 0.5 {
+                if let Some(best) = nearest_below_pitch {
+                    if dist < best {
+                        nearest_below_pitch = Some(dist);
+                    }
+                } else {
+                    nearest_below_pitch = Some(dist);
+                }
+            }
+        }
+    }
+
+    let mut step_candidates: Vec<f64> = Vec::new();
+    if ctx.leading.is_finite() {
+        let user_leading = ctx.leading.abs() * x_scale;
+        if user_leading >= min_row_gap && user_leading <= effective_size * 2.2 {
+            step_candidates.push(user_leading);
+        }
+    }
+    step_candidates.push(effective_size * 1.4);
+    let mut valid_steps: Vec<f64> = Vec::new();
+    for step in step_candidates {
+        if !valid_steps.iter().any(|s| (*s - step).abs() < 0.5) {
+            valid_steps.push(step);
+        }
+    }
+
+    let mut foreign_obstacles: Vec<TextObstacle> = Vec::with_capacity(ctx.obstacles.len());
+    for (op_idx, o) in ctx.obstacles.iter() {
+        if !own_op_indices.contains(op_idx) {
+            foreign_obstacles.push(TextObstacle {
+                x0: o.x0,
+                x1: o.x1,
+                y_top: o.y_top,
+                y_bottom: o.y_bottom,
+            });
+        }
+    }
+
+    for line_step in valid_steps {
+        let Some(plan) = plan_conservative_wrap(
+            text,
+            ctx.font_size,
+            combined,
+            Some(bounds),
+            fallback,
+            metrics,
+            ctx.spacing,
+            limit,
+            line_step,
+            &foreign_obstacles,
+            &ctx.rules.h_lines,
+            nearest_below_pitch,
+            min_row_gap,
+        ) else {
+            continue;
+        };
+
+        // 恢复原操作 op0 刚执行完时的 (Tlm, Tm)：Tlm 为 tlm_at_op，Tm 为 tlm_at_op 加上 op0 原文本的前进量。
+        // 后续属于同一单元的原显示操作（seg>0）在原内容流位置继续执行其原有的 Td/Tm/T* 相对位移，
+        // 且其文本替换为「只推进 Tm、不改变 Tlm」的纯数字 TJ（数值等于该操作原文的前进量），
+        // 因此整组操作执行完毕后 Tm 与 Tlm 与原文 100% 一致，后续未翻译文本位置零漂移。
+        let op0_text = ctx.op0_source_text;
+        let is_type0 = text_is_type0(fallback, metrics);
+        let (em_sum, fixed) =
+            text_advance_parts(op0_text, fallback, metrics, ctx.spacing, is_type0);
+        let restore_advance_local = em_sum * ctx.font_size + fixed + kern_shift_em * ctx.font_size;
+        if !restore_advance_local.is_finite() || restore_advance_local <= 0.0 {
+            continue;
+        }
+
+        if let Some(ins) = build_wrap_insertion(
+            ctx.tlm_at_op,
+            combined,
+            ctx.font_size,
+            wrap_font_name,
+            ctx.original_font_name,
+            ctx.original_size_obj,
+            restore_advance_local,
+            &plan.lines,
+            plan.line_step,
+            plan.scale,
+            encode_line,
+            hexadecimal,
+            matches!(ctx.kind_at_op, ShowKind::Array),
+        ) {
+            return Some((ins, plan.scale));
+        }
+    }
+    None
 }
 
 fn object_number(doc: &Document, obj: &Object) -> Option<f64> {
@@ -2885,6 +3901,39 @@ fn page_box_bounds(doc: &Document, page_id: ObjectId) -> Option<PageBox> {
         current = parent_dict.clone();
     }
     None
+}
+
+/// 读取页面旋转角度（`/Rotate`，含 Parent 继承），归一化到 `[0, 360)`。
+fn page_rotation(doc: &Document, page_id: ObjectId) -> i64 {
+    let Ok(mut current) = doc.get_dictionary(page_id).cloned() else {
+        return 0;
+    };
+    let mut seen = HashSet::new();
+    for _ in 0..64 {
+        if let Ok(obj) = current.get(b"Rotate") {
+            if let Some(value) = object_number(doc, obj) {
+                if value.is_finite() {
+                    let deg = (value.round() as i64).rem_euclid(360);
+                    return deg;
+                }
+            }
+        }
+        let Some(parent) = current
+            .get(b"Parent")
+            .ok()
+            .and_then(|o| o.as_reference().ok())
+        else {
+            break;
+        };
+        if !seen.insert(parent) {
+            break;
+        }
+        let Ok(parent_dict) = doc.get_dictionary(parent) else {
+            break;
+        };
+        current = parent_dict.clone();
+    }
+    0
 }
 
 fn set_show_text(
@@ -3191,6 +4240,9 @@ struct TextOpPosition {
     vertical: bool,
     font: Option<Vec<u8>>,
     font_size: f64,
+    spacing: TextSpacing,
+    /// 该显示操作在用户空间前进方向上的估算长度（pt）。
+    advance: f64,
 }
 
 /// 只跟踪文本矩阵、字体与字号状态，记录每个文本显示操作最终的
@@ -3199,6 +4251,7 @@ struct TextOpPosition {
 /// 矩阵状态迁移必须与 `extract_page_ops` 保持一致。
 fn collect_text_op_positions(
     content: &Content<Vec<Operation>>,
+    fonts: &BTreeMap<Vec<u8>, FontCodec>,
     metrics: &BTreeMap<Vec<u8>, FontMetrics>,
 ) -> HashMap<usize, TextOpPosition> {
     let mut positions = HashMap::new();
@@ -3206,7 +4259,8 @@ fn collect_text_op_positions(
     let mut ctm_stack: Vec<[f64; 6]> = Vec::new();
     let mut font: Option<Vec<u8>> = None;
     let mut font_size = 12.0f64;
-    let mut font_stack: Vec<(Option<Vec<u8>>, f64)> = Vec::new();
+    let mut text_spacing = TextSpacing::default();
+    let mut font_stack: Vec<(Option<Vec<u8>>, f64, TextSpacing)> = Vec::new();
     let mut tm = IDENTITY;
     let mut tlm = IDENTITY;
     let mut leading = 0.0f64;
@@ -3215,14 +4269,17 @@ fn collect_text_op_positions(
         match op.operator.as_str() {
             "q" => {
                 ctm_stack.push(ctm);
-                font_stack.push((font.clone(), font_size));
+                font_stack.push((font.clone(), font_size, text_spacing));
                 continue;
             }
             "Q" => {
                 ctm = ctm_stack.pop().unwrap_or(IDENTITY);
-                let (restored_font, restored_size) = font_stack.pop().unwrap_or((None, 12.0));
+                let (restored_font, restored_size, restored_spacing) = font_stack
+                    .pop()
+                    .unwrap_or((None, 12.0, TextSpacing::default()));
                 font = restored_font;
                 font_size = restored_size;
+                text_spacing = restored_spacing;
                 continue;
             }
             "cm" => {
@@ -3266,6 +4323,36 @@ fn collect_text_op_positions(
                 }
                 continue;
             }
+            "Tc" => {
+                if let Some(value) = op.operands.first().and_then(operand_number) {
+                    text_spacing = TextSpacing::sanitized(
+                        value,
+                        text_spacing.word_spacing,
+                        text_spacing.horizontal_scaling * 100.0,
+                    );
+                }
+                continue;
+            }
+            "Tw" => {
+                if let Some(value) = op.operands.first().and_then(operand_number) {
+                    text_spacing = TextSpacing::sanitized(
+                        text_spacing.char_spacing,
+                        value,
+                        text_spacing.horizontal_scaling * 100.0,
+                    );
+                }
+                continue;
+            }
+            "Tz" => {
+                if let Some(value) = op.operands.first().and_then(operand_number) {
+                    text_spacing = TextSpacing::sanitized(
+                        text_spacing.char_spacing,
+                        text_spacing.word_spacing,
+                        value,
+                    );
+                }
+                continue;
+            }
             "TL" => {
                 if let Some(value) = op.operands.first().and_then(operand_number) {
                     leading = value;
@@ -3282,11 +4369,29 @@ fn collect_text_op_positions(
             "Tj" | "TJ" => {}
             _ => continue,
         }
-        if show_kind(&op.operator).is_some() {
-            let vertical = font
-                .as_ref()
-                .and_then(|name| metrics.get(name))
-                .is_some_and(|m| m.vertical);
+        if let Some(kind) = show_kind(&op.operator) {
+            let font_metrics = font.as_ref().and_then(|name| metrics.get(name));
+            let vertical = font_metrics.is_some_and(|m| m.vertical);
+            let advance = op_text_bytes(op, &kind)
+                .and_then(|bytes| {
+                    font.as_ref()
+                        .and_then(|name| fonts.get(name))
+                        .and_then(|codec| codec.decode(&bytes))
+                })
+                .map(|decoded| {
+                    let matrix = matrix_mul(tm, ctm);
+                    let (_, _, direction_scale) =
+                        advance_direction(matrix, vertical).unwrap_or((1.0, 0.0, 1.0));
+                    estimate_text_width(
+                        &decoded,
+                        font_size,
+                        direction_scale,
+                        None,
+                        font_metrics,
+                        text_spacing,
+                    )
+                })
+                .unwrap_or(0.0);
             positions.insert(
                 op_index,
                 TextOpPosition {
@@ -3294,6 +4399,12 @@ fn collect_text_op_positions(
                     vertical,
                     font: font.clone(),
                     font_size,
+                    spacing: text_spacing,
+                    advance: if advance.is_finite() {
+                        advance.max(0.0)
+                    } else {
+                        0.0
+                    },
                 },
             );
         }
@@ -3317,7 +4428,8 @@ fn extract_page_ops(
     let mut unmapped = 0usize;
     let mut current_font: Option<Vec<u8>> = None;
     let mut current_size = 12.0f64;
-    let mut font_stack: Vec<(Option<Vec<u8>>, f64)> = Vec::new();
+    let mut text_spacing = TextSpacing::default();
+    let mut font_stack: Vec<(Option<Vec<u8>>, f64, TextSpacing)> = Vec::new();
     let mut ctm = IDENTITY;
     let mut ctm_stack: Vec<[f64; 6]> = Vec::new();
     let mut tm = IDENTITY;
@@ -3327,14 +4439,18 @@ fn extract_page_ops(
     for (op_index, op) in content.operations.iter().enumerate() {
         match op.operator.as_str() {
             "q" => {
-                font_stack.push((current_font.clone(), current_size));
+                font_stack.push((current_font.clone(), current_size, text_spacing));
                 ctm_stack.push(ctm);
                 continue;
             }
             "Q" => {
-                let (font, size) = font_stack.pop().unwrap_or((None, 12.0));
+                let (font, size, restored_text_spacing) =
+                    font_stack
+                        .pop()
+                        .unwrap_or((None, 12.0, TextSpacing::default()));
                 current_font = font;
                 current_size = size;
+                text_spacing = restored_text_spacing;
                 ctm = ctm_stack.pop().unwrap_or(IDENTITY);
                 continue;
             }
@@ -3385,6 +4501,36 @@ fn extract_page_ops(
                 }
                 continue;
             }
+            "Tc" => {
+                if let Some(value) = op.operands.first().and_then(operand_number) {
+                    text_spacing = TextSpacing::sanitized(
+                        value,
+                        text_spacing.word_spacing,
+                        text_spacing.horizontal_scaling * 100.0,
+                    );
+                }
+                continue;
+            }
+            "Tw" => {
+                if let Some(value) = op.operands.first().and_then(operand_number) {
+                    text_spacing = TextSpacing::sanitized(
+                        text_spacing.char_spacing,
+                        value,
+                        text_spacing.horizontal_scaling * 100.0,
+                    );
+                }
+                continue;
+            }
+            "Tz" => {
+                if let Some(value) = op.operands.first().and_then(operand_number) {
+                    text_spacing = TextSpacing::sanitized(
+                        text_spacing.char_spacing,
+                        text_spacing.word_spacing,
+                        value,
+                    );
+                }
+                continue;
+            }
             "T*" | "'" | "\"" => {
                 if op.operator != "T*" {
                     // "'" 和 """ 先执行 T* 再显示文本。
@@ -3427,6 +4573,7 @@ fn extract_page_ops(
         let combined = matrix_mul(tm, ctm);
         let baseline_y = combined[5];
         let start_x = combined[4];
+        let current_metrics = current_font.as_ref().and_then(|name| metrics.get(name));
         let horizontal = !vertical_font
             && combined[0].is_finite()
             && combined[0].abs() > 0.01
@@ -3437,7 +4584,14 @@ fn extract_page_ops(
             0.0
         };
         let width = if horizontal {
-            estimate_text_width(&decoded, effective_size, None, None)
+            estimate_text_width(
+                &decoded,
+                current_size,
+                combined[0].abs(),
+                None,
+                current_metrics,
+                text_spacing,
+            )
         } else {
             0.0
         };
@@ -3800,7 +4954,7 @@ impl DocumentAdapter for PdfAdapter {
         }
         warnings.push(DocumentWarning::new(
             "pdf_layout_partial",
-            "PDF 页面版式保留（文本型文件，译文保持原位置与行结构，水平/旋转/竖排文本过长时会沿文本方向按页面边界自动缩小字号至原字号的 60% 下限，不自动换行；最小字号下仍可能超出页面）；原字体无法表示译文时改用 PDF 标准替代字体，不保证像素级一致",
+            "PDF 页面版式保留（文本型文件，译文保持原位置；非 Tagged PDF 的水平文本极长且最小缩放字号仍放不下、下方又有足够空白区域时会自动换行（最多 4 行、避开相邻文字与表格线），其余情况自动缩小字号至原字号的 60% 下限，仍可能超出页面或邻近文字）；原字体无法表示译文时改用 PDF 标准替代字体，不保证像素级一致",
         ));
         let parts = vec![PackagePartSummary {
             path: String::new(),
@@ -3855,6 +5009,12 @@ impl DocumentAdapter for PdfAdapter {
             return Err(AdapterError::EncryptedDocument);
         }
         let pages = doc.get_pages();
+        // Tagged PDF 内容流含 BDC/EMC 与 StructTree /ActualText 映射，折行会把标记内容与绘制文本对应关系拆乱，
+        // 因此保守折行只对非 Tagged 文本型 PDF 启用（Tagged PDF 维持原缩放策略）。
+        let tagged_pdf = doc
+            .catalog()
+            .ok()
+            .is_some_and(|catalog| pdf_is_tagged(&doc, catalog));
         let mut by_page: HashMap<usize, Vec<(&TextUnit, &String)>> = HashMap::new();
         let mut units_by_page: HashMap<usize, Vec<&TextUnit>> = HashMap::new();
         for (unit, translation) in units.iter().zip(translations.iter()) {
@@ -3877,6 +5037,8 @@ impl DocumentAdapter for PdfAdapter {
         let mut overflow_units = 0usize;
         let mut unscaled_long_units = 0usize;
         let mut collision_units = 0usize;
+        let mut wrapped_units = 0usize;
+        let mut wrapped_unit_ids: HashSet<&str> = HashSet::new();
         let mut min_scale = 1.0f64;
         let mut page_updates: Vec<PageUpdate> = Vec::new();
 
@@ -3887,7 +5049,7 @@ impl DocumentAdapter for PdfAdapter {
             let mut content = page_content(&doc, *page_id)?;
             let (fonts, _) = page_font_codecs(&doc, *page_id);
             let metrics = page_font_metrics(&doc, *page_id, &fonts);
-            let positions = collect_text_op_positions(&content, &metrics);
+            let positions = collect_text_op_positions(&content, &fonts, &metrics);
             let mut collision_groups: HashMap<(i64, i64), Vec<CollisionLine<'_>>> = HashMap::new();
             if let Some(page_units) = units_by_page.get(&(*page_num as usize)) {
                 for unit in page_units {
@@ -3969,15 +5131,17 @@ impl DocumentAdapter for PdfAdapter {
             // 页面边界与文本前进方向共同决定可用宽度；旋转页面和竖排/斜排文本
             // 一律在用户空间中沿基线方向求交，不依赖视觉旋转后的坐标轴。
             let page_box = page_box_bounds(&doc, *page_id);
+            let page_rotation = page_rotation(&doc, *page_id);
+            let page_rules = collect_page_rules(&content, page_box);
             let mut used_names: std::collections::BTreeSet<Vec<u8>> =
                 fonts.keys().cloned().collect();
             let mut next_fallback_name = 1usize;
             let mut fallbacks: Vec<(FallbackKind, Vec<u8>)> = Vec::new();
-            let mut insertions: HashMap<usize, (Option<Operation>, Option<Operation>)> =
-                HashMap::new();
+            let mut insertions: HashMap<usize, OpInsertion> = HashMap::new();
             let mut current_font: Option<Vec<u8>> = None;
             let mut current_size: Option<Object> = None;
-            let mut font_stack: Vec<(Option<Vec<u8>>, Option<Object>)> = Vec::new();
+            let mut text_spacing = TextSpacing::default();
+            let mut font_stack: Vec<(Option<Vec<u8>>, Option<Object>, TextSpacing)> = Vec::new();
             let mut ctm = IDENTITY;
             let mut ctm_stack: Vec<[f64; 6]> = Vec::new();
             let mut tm = IDENTITY;
@@ -4008,17 +5172,75 @@ impl DocumentAdapter for PdfAdapter {
                 }
             }
 
+            // 页面用户空间障碍物矩形：包含页面上所有文本显示操作（含未翻译/未映射字体文本），
+            // 用于验证折行后的每一行都不与任何相邻文字重叠。
+            let mut all_obstacles: Vec<(usize, TextObstacle)> = Vec::new();
+            if page_box.is_some() {
+                for (op_idx, pos) in &positions {
+                    if pos.matrix.iter().all(|v| v.is_finite())
+                        && pos.font_size.is_finite()
+                        && pos.font_size > 0.0
+                        && pos.advance.is_finite()
+                    {
+                        let m = pos.matrix;
+                        let eff_h = (m[0] * m[0] + m[1] * m[1]).sqrt() * pos.font_size;
+                        let (left, right, top, bottom) = if pos.vertical {
+                            let ascent = metrics
+                                .get(pos.font.as_deref().unwrap_or(&[]))
+                                .map(|m| m.ascent_em())
+                                .unwrap_or(0.88);
+                            (
+                                m[4] - 0.2 * eff_h,
+                                m[4] + (1.0 - ascent + 0.2) * eff_h,
+                                m[5] + 0.3 * eff_h,
+                                m[5] - pos.advance - 0.2 * eff_h,
+                            )
+                        } else {
+                            let size_h = eff_h.max(1.0);
+                            let w = pos.advance.max(size_h * 0.5);
+                            (
+                                m[4] - 0.1 * size_h,
+                                m[4] + w + 0.1 * size_h,
+                                m[5] + 0.95 * size_h,
+                                m[5] - 0.25 * size_h,
+                            )
+                        };
+                        if left.is_finite()
+                            && right.is_finite()
+                            && top.is_finite()
+                            && bottom.is_finite()
+                            && right > left
+                            && top > bottom
+                        {
+                            all_obstacles.push((
+                                *op_idx,
+                                TextObstacle {
+                                    x0: left,
+                                    x1: right,
+                                    y_top: top,
+                                    y_bottom: bottom,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+
             for (op_index, op) in content.operations.iter_mut().enumerate() {
                 match op.operator.as_str() {
                     "q" => {
-                        font_stack.push((current_font.clone(), current_size.clone()));
+                        font_stack.push((current_font.clone(), current_size.clone(), text_spacing));
                         ctm_stack.push(ctm);
                         continue;
                     }
                     "Q" => {
-                        let (font, size) = font_stack.pop().unwrap_or((None, None));
+                        let (font, size, restored_text_spacing) =
+                            font_stack
+                                .pop()
+                                .unwrap_or((None, None, TextSpacing::default()));
                         current_font = font;
                         current_size = size;
+                        text_spacing = restored_text_spacing;
                         ctm = ctm_stack.pop().unwrap_or(IDENTITY);
                         continue;
                     }
@@ -4064,6 +5286,36 @@ impl DocumentAdapter for PdfAdapter {
                     "TL" => {
                         if let Some(value) = op.operands.first().and_then(operand_number) {
                             leading = value;
+                        }
+                        continue;
+                    }
+                    "Tc" => {
+                        if let Some(value) = op.operands.first().and_then(operand_number) {
+                            text_spacing = TextSpacing::sanitized(
+                                value,
+                                text_spacing.word_spacing,
+                                text_spacing.horizontal_scaling * 100.0,
+                            );
+                        }
+                        continue;
+                    }
+                    "Tw" => {
+                        if let Some(value) = op.operands.first().and_then(operand_number) {
+                            text_spacing = TextSpacing::sanitized(
+                                text_spacing.char_spacing,
+                                value,
+                                text_spacing.horizontal_scaling * 100.0,
+                            );
+                        }
+                        continue;
+                    }
+                    "Tz" => {
+                        if let Some(value) = op.operands.first().and_then(operand_number) {
+                            text_spacing = TextSpacing::sanitized(
+                                text_spacing.char_spacing,
+                                text_spacing.word_spacing,
+                                value,
+                            );
                         }
                         continue;
                     }
@@ -4120,8 +5372,31 @@ impl DocumentAdapter for PdfAdapter {
                     )));
                 }
                 if *segment_index > 0 {
-                    // 同一行后续文本操作只清空，避免原文/碎片与译文重叠。
-                    if set_show_text(op, &kind, Vec::new(), true) {
+                    // 若本单元已在前首个操作处折行写回，则把当前碎片替换为「保留原推进量的纯数字 TJ」，
+                    // 既不绘制碎片文字，又精确保持原 Tm/Tlm 轨迹，使后续文本位置零漂移。
+                    if wrapped_unit_ids.contains(unit.id.as_str())
+                        && matches!(op.operator.as_str(), "Tj" | "TJ")
+                    {
+                        let pos_info = positions.get(&op_index);
+                        let f_size = pos_info.map(|p| p.font_size).unwrap_or(12.0);
+                        let sp = pos_info.map(|p| p.spacing).unwrap_or(text_spacing);
+                        let kern = op_tj_kerning_shift(op, &kind);
+                        let adv_op = advance_preserving_show_op(
+                            &decoded,
+                            f_size,
+                            sp,
+                            codec.is_type0(),
+                            kern,
+                            current_font.as_ref().and_then(|n| metrics.get(n)),
+                            None,
+                        );
+                        if let Some(new_op) = adv_op {
+                            *op = new_op;
+                            applied_here = true;
+                        } else if set_show_text(op, &kind, Vec::new(), true) {
+                            applied_here = true;
+                        }
+                    } else if set_show_text(op, &kind, Vec::new(), true) {
                         applied_here = true;
                     }
                     continue;
@@ -4141,7 +5416,7 @@ impl DocumentAdapter for PdfAdapter {
                     .map(|(_, _, scale)| scale)
                     .unwrap_or(0.0);
                 let collision_limit = collision_limits.get(unit.id.as_str()).copied();
-                let collision_size = current_size_num.unwrap_or(12.0) * direction_scale;
+                let collision_size = current_size_num.unwrap_or(12.0);
                 let collision_risk = |width: f64| {
                     collision_limit.is_some_and(|limit| {
                         direction_scale.is_finite()
@@ -4164,26 +5439,149 @@ impl DocumentAdapter for PdfAdapter {
                         page_box,
                         fallback,
                         metrics,
+                        text_spacing,
                     )
                 };
                 if fit_for(None, current_metrics).is_none() {
                     if let Some(size_val) = current_size_num {
-                        let effective_size = size_val * direction_scale;
-                        if effective_size.is_finite() && effective_size > 0.01 {
+                        if direction_scale.is_finite() && direction_scale > 0.01 {
                             let source_width = estimate_text_extent(
                                 &unit.source_text,
-                                effective_size,
+                                size_val,
+                                direction_scale,
                                 None,
                                 current_metrics,
+                                text_spacing,
                             );
                             let translated_width = estimate_text_extent(
                                 &replacement_text,
-                                effective_size,
+                                size_val,
+                                direction_scale,
                                 None,
                                 current_metrics,
+                                text_spacing,
                             );
                             if translated_width > source_width * 1.05 + 0.01 {
                                 unscaled_long_units += 1;
+                            }
+                        }
+                    }
+                }
+                // 对超宽文本单元先尝试保守自动换行；不满足安全条件再走原缩放策略。
+                let needs_wrap_check =
+                    fit_for(None, current_metrics).is_some_and(|fit| fit.overflow);
+                if needs_wrap_check && !tagged_pdf {
+                    if let Some(size_val) = current_size_num {
+                        let own_indices: Vec<usize> =
+                            anchor_ops.iter().map(|a| a.object_index).collect();
+                        // 估算本单元原文跨度宽度，避免同单元后续碎片被误判为外部邻居限宽。
+                        let own_span_advance = estimate_text_extent(
+                            &unit.source_text,
+                            size_val,
+                            direction_scale.max(1.0),
+                            None,
+                            current_metrics,
+                            text_spacing,
+                        )
+                        .max(0.0);
+                        let kern_shift_em = op_tj_kerning_shift(op, &kind);
+                        let ctx = WrapContext {
+                            page_box,
+                            matrix_at_op: combined,
+                            tlm_at_op: tlm,
+                            kind_at_op: match kind {
+                                ShowKind::Array => ShowKind::Array,
+                                ShowKind::Single => ShowKind::Single,
+                            },
+                            rules: &page_rules,
+                            page_rotation,
+                            obstacles: &all_obstacles,
+                            font_size: size_val,
+                            spacing: text_spacing,
+                            leading,
+                            original_font_name: current_font.as_ref(),
+                            original_size_obj: current_size.as_ref(),
+                            op0_source_text: &anchor_op.decoded_full,
+                        };
+                        let orig_encodable = codec.encode(&replacement_text).is_some();
+                        if orig_encodable {
+                            let enc_closure =
+                                |line: &str| -> Option<Vec<u8>> { codec.encode(line) };
+                            let cur_font_slice = current_font.as_deref().unwrap_or(&[]);
+                            if let Some((ins, scale_used)) = try_wrap_at_op(
+                                op,
+                                &replacement_text,
+                                &own_indices,
+                                own_span_advance,
+                                &ctx,
+                                &enc_closure,
+                                false,
+                                None,
+                                current_metrics,
+                                cur_font_slice,
+                                kern_shift_em,
+                            ) {
+                                insertions.insert(op_index, ins);
+                                wrapped_unit_ids.insert(unit.id.as_str());
+                                applied_here = true;
+                                patched_units += 1;
+                                wrapped_units += 1;
+                                if scale_used < 0.999 {
+                                    scaled_units += 1;
+                                    min_scale = min_scale.min(scale_used);
+                                }
+                                continue;
+                            }
+                        } else {
+                            let base = current_font
+                                .as_ref()
+                                .and_then(|name| base_fonts.get(name))
+                                .map(|v| v.as_slice());
+                            let (fallback_kind, _) =
+                                fallback_encoding(&replacement_text, base, current_vertical);
+                            let fallback_name = if let Some((_, existing)) =
+                                fallbacks.iter().find(|(k, _)| *k == fallback_kind)
+                            {
+                                existing.clone()
+                            } else {
+                                let name = loop {
+                                    let candidate =
+                                        format!("QTF{}", next_fallback_name).into_bytes();
+                                    next_fallback_name += 1;
+                                    if used_names.insert(candidate.clone()) {
+                                        break candidate;
+                                    }
+                                };
+                                fallbacks.push((fallback_kind, name.clone()));
+                                name
+                            };
+                            let enc_closure = |line: &str| -> Option<Vec<u8>> {
+                                Some(fallback_kind.encode(line))
+                            };
+                            if let Some((ins, scale_used)) = try_wrap_at_op(
+                                op,
+                                &replacement_text,
+                                &own_indices,
+                                own_span_advance,
+                                &ctx,
+                                &enc_closure,
+                                true,
+                                Some(fallback_kind),
+                                None,
+                                &fallback_name,
+                                kern_shift_em,
+                            ) {
+                                insertions.insert(op_index, ins);
+                                wrapped_unit_ids.insert(unit.id.as_str());
+                                applied_here = true;
+                                patched_units += 1;
+                                fallback_units += 1;
+                                wrapped_units += 1;
+                                if scale_used < 0.999 {
+                                    scaled_units += 1;
+                                    min_scale = min_scale.min(scale_used);
+                                }
+                                continue;
                             }
                         }
                     }
@@ -4201,14 +5599,14 @@ impl DocumentAdapter for PdfAdapter {
                         applied_here = true;
                         patched_units += 1;
                         let final_scale = fit.map(|(_, result)| result.scale).unwrap_or(1.0);
-                        if collision_risk(
-                            estimate_text_extent(
-                                &replacement_text,
-                                collision_size,
-                                None,
-                                current_metrics,
-                            ) * final_scale,
-                        ) {
+                        if collision_risk(estimate_text_extent(
+                            &replacement_text,
+                            collision_size * final_scale,
+                            direction_scale,
+                            None,
+                            current_metrics,
+                            text_spacing,
+                        )) {
                             collision_units += 1;
                         }
                         if let (Some(font_name), Some((size_val, result))) =
@@ -4222,7 +5620,8 @@ impl DocumentAdapter for PdfAdapter {
                             let suffix = current_size.clone().map(|orig| {
                                 Operation::new("Tf", vec![Object::Name(font_name), orig])
                             });
-                            insertions.insert(op_index, (Some(prefix), suffix));
+                            insertions
+                                .insert(op_index, OpInsertion::from_pair(Some(prefix), suffix));
                             scaled_units += 1;
                             min_scale = min_scale.min(result.scale);
                             if result.overflow {
@@ -4261,14 +5660,14 @@ impl DocumentAdapter for PdfAdapter {
                 };
                 if set_show_text(op, &kind, encoded, true) {
                     let final_scale = fit.map(|result| result.scale).unwrap_or(1.0);
-                    if collision_risk(
-                        estimate_text_extent(
-                            &replacement_text,
-                            collision_size,
-                            Some(fallback_kind),
-                            None,
-                        ) * final_scale,
-                    ) {
+                    if collision_risk(estimate_text_extent(
+                        &replacement_text,
+                        collision_size * final_scale,
+                        direction_scale,
+                        Some(fallback_kind),
+                        None,
+                        text_spacing,
+                    )) {
                         collision_units += 1;
                     }
                     let (size, scaled) = match fit {
@@ -4289,7 +5688,7 @@ impl DocumentAdapter for PdfAdapter {
                         )),
                         _ => None,
                     };
-                    insertions.insert(op_index, (Some(prefix), suffix));
+                    insertions.insert(op_index, OpInsertion::from_pair(Some(prefix), suffix));
                     applied_here = true;
                     patched_units += 1;
                     fallback_units += 1;
@@ -4304,17 +5703,21 @@ impl DocumentAdapter for PdfAdapter {
             }
 
             if !insertions.is_empty() {
+                let extra_ops: usize = insertions
+                    .values()
+                    .map(|ins| ins.prefix.len() + ins.suffix.len())
+                    .sum();
                 let old_ops = std::mem::take(&mut content.operations);
-                let mut rebuilt_ops = Vec::with_capacity(old_ops.len() + insertions.len() * 2);
+                let mut rebuilt_ops = Vec::with_capacity(old_ops.len() + extra_ops);
                 for (idx, op) in old_ops.into_iter().enumerate() {
-                    if let Some((prefix, suffix)) = insertions.remove(&idx) {
-                        if let Some(prefix) = prefix {
-                            rebuilt_ops.push(prefix);
+                    if let Some(ins) = insertions.remove(&idx) {
+                        rebuilt_ops.extend(ins.prefix);
+                        if let Some(replacement) = ins.replacement {
+                            rebuilt_ops.push(replacement);
+                        } else {
+                            rebuilt_ops.push(op);
                         }
-                        rebuilt_ops.push(op);
-                        if let Some(suffix) = suffix {
-                            rebuilt_ops.push(suffix);
-                        }
+                        rebuilt_ops.extend(ins.suffix);
                     } else {
                         rebuilt_ops.push(op);
                     }
@@ -4385,9 +5788,19 @@ impl DocumentAdapter for PdfAdapter {
             warnings.push(DocumentWarning::new(
                 "pdf_text_scaled",
                 format!(
-                    "有 {} 个文本单元因译文较长已自动缩小字号（最小至原字号的 {}%），未自动换行",
+                    "有 {} 个文本单元因译文较长已自动缩小字号（最小至原字号的 {}%）",
                     scaled_units,
                     (min_scale * 100.0).round() as u32
+                ),
+            ));
+        }
+        if wrapped_units > 0 {
+            warnings.push(DocumentWarning::new(
+                "pdf_text_wrapped",
+                format!(
+                    "有 {} 个文本单元因译文较长已在下方空白区域自动换行（每处最多 {} 行，不改动原图形与其它文字位置），如折行超出所在文本框边界请导出后检查版式",
+                    wrapped_units,
+                    MAX_WRAP_LINES
                 ),
             ));
         }
@@ -5925,18 +7338,39 @@ mod tests {
 
     #[test]
     fn pdf_overflowing_source_line_reports_overflow_risk() {
+        // 下方密集排满文本行：不满足保守自动换行的净空条件，只能按 60% 下限缩放并报告溢出风险。
         let pdf = pdf_with_media_box(
-            "BT /F1 12 Tf 10 100 Td (This source line is already wider than the narrow page) Tj ET",
+            concat!(
+                "BT /F1 12 Tf 10 100 Td (This source line is already wider than the narrow page) Tj ET ",
+                "1 0 0 1 10 88 Tm (Row below one) Tj 1 0 0 1 10 76 Tm (Row below two) Tj ",
+                "1 0 0 1 10 64 Tm (Row below three) Tj 1 0 0 1 10 52 Tm (Row below four) Tj ET"
+            ),
             [0, 0, 100, 200],
         );
         let doc = StructuredDocument::analyze(&pdf, "narrow.pdf").unwrap();
+        assert_eq!(doc.units.len(), 5);
         let translated = "Translated words repeated to fit the page width nicely now and more";
-        let results = vec![UnitResult::done(&doc.units[0], translated)];
+        let results: Vec<UnitResult> = doc
+            .units
+            .iter()
+            .enumerate()
+            .map(|(i, u)| {
+                if i == 0 {
+                    UnitResult::done(u, translated)
+                } else {
+                    UnitResult::done(u, u.source_text.clone())
+                }
+            })
+            .collect();
         let artifact = doc.rebuild(&results).unwrap();
         assert!(artifact
             .warnings
             .iter()
             .any(|w| w.code == "pdf_text_overflow_risk"));
+        assert!(!artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_wrapped"));
     }
 
     #[test]
@@ -6207,6 +7641,234 @@ mod tests {
     }
 
     #[test]
+    fn pdf_font_metrics_reads_font_descriptor_ascent() {
+        use lopdf::{Dictionary, Object};
+
+        // 简单字体：/FontDescriptor /Ascent
+        let base = build_pdf("BT /F1 12 Tf 10 100 Td (Hi) Tj ET");
+        let mut doc = lopdf::Document::load_mem(&base).unwrap();
+        let mut descriptor = Dictionary::new();
+        descriptor.set("Ascent", Object::Integer(760));
+        let desc_id = doc.add_object(Object::Dictionary(descriptor));
+        doc.get_object_mut((4, 0))
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("FontDescriptor", Object::Reference(desc_id));
+        let font_dict = doc.get_dictionary((4, 0)).unwrap();
+        let metrics = super::font_metrics(&doc, font_dict, &super::FontCodec::Ascii);
+        assert_eq!(metrics.ascent_em, Some(0.76));
+
+        // /Ascent 缺失时回退 /FontBBox 顶边 ymax
+        doc.get_object_mut(desc_id)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .remove(b"Ascent");
+        doc.get_object_mut(desc_id)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set(
+                "FontBBox",
+                Object::Array(
+                    [0, -200, 1000, 910]
+                        .into_iter()
+                        .map(Object::Integer)
+                        .collect(),
+                ),
+            );
+        let font_dict = doc.get_dictionary((4, 0)).unwrap();
+        let metrics = super::font_metrics(&doc, font_dict, &super::FontCodec::Ascii);
+        assert_eq!(metrics.ascent_em, Some(0.91));
+
+        // 越界值忽略，回退默认 0.88
+        doc.get_object_mut(desc_id)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set(
+                "FontBBox",
+                Object::Array(
+                    [0, -200, 1000, 9999]
+                        .into_iter()
+                        .map(Object::Integer)
+                        .collect(),
+                ),
+            );
+        let font_dict = doc.get_dictionary((4, 0)).unwrap();
+        let metrics = super::font_metrics(&doc, font_dict, &super::FontCodec::Ascii);
+        assert_eq!(metrics.ascent_em, None);
+        assert!((metrics.ascent_em() - 0.88).abs() < 1e-9);
+
+        // Type0：/FontDescriptor 位于 DescendantFonts[0] 的 CIDFont 上
+        let pdf = pdf_with_vertical_type0_font(
+            "BT /F1 12 Tf 1 0 0 1 10 190 Tm <0041> Tj ET",
+            [0, 0, 300, 200],
+            [880, -1000],
+            Vec::new(),
+        );
+        let mut doc = lopdf::Document::load_mem(&pdf).unwrap();
+        let descendants = doc
+            .get_dictionary((4, 0))
+            .unwrap()
+            .get(b"DescendantFonts")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .clone();
+        let cid_id = descendants[0].as_reference().unwrap();
+        let mut descriptor = Dictionary::new();
+        descriptor.set("Ascent", Object::Integer(840));
+        let desc_id = doc.add_object(Object::Dictionary(descriptor));
+        doc.get_object_mut(cid_id)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("FontDescriptor", Object::Reference(desc_id));
+        let font_dict = doc.get_dictionary((4, 0)).unwrap();
+        let metrics = super::font_metrics(&doc, font_dict, &super::FontCodec::Utf16Be);
+        assert_eq!(metrics.ascent_em, Some(0.84));
+
+        // 竖排字形盒起点使用真实 ascent：ascent 0.84、v_y 0.88 → 上移 -0.04em（-0.48pt）
+        let (x, y) = super::vertical_box_start(
+            [1.0, 0.0, 0.0, 1.0, 100.0, 100.0],
+            12.0,
+            true,
+            Some(&metrics),
+            Some('A'),
+        );
+        assert!((x - (100.0 - metrics.vertical_glyph_metric('A').v_x_em * 12.0)).abs() < 1e-6);
+        assert!((y - 99.52).abs() < 1e-6, "应按 /Ascent 计算字形盒顶边：{y}");
+    }
+
+    #[test]
+    fn pdf_char_word_spacing_and_horizontal_scaling_affect_fit() {
+        // 字号 12pt、页面宽 140pt、起点 x=10 → 可用宽度 (130)*0.98 ≈ 127.4pt。
+        // "iiiiiiiiiiii" 默认宽约 8*12*0.222 = 21.3pt；加 Tc=10 后每字符多 10pt → 超过可用宽度触发缩放。
+        let plain_pdf = pdf_with_media_box("BT /F1 12 Tf 10 100 Td (Hi) Tj ET", [0, 0, 140, 200]);
+        let doc = StructuredDocument::analyze(&plain_pdf, "sp0.pdf").unwrap();
+        let translated = "iiiiiiiiiiii";
+        let results = vec![UnitResult::done(&doc.units[0], translated)];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(!artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_scaled"));
+
+        let spaced_pdf =
+            pdf_with_media_box("BT /F1 12 Tf 10 Tc 10 100 Td (Hi) Tj ET", [0, 0, 140, 200]);
+        let doc = StructuredDocument::analyze(&spaced_pdf, "sp1.pdf").unwrap();
+        let results = vec![UnitResult::done(&doc.units[0], translated)];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(
+            artifact
+                .warnings
+                .iter()
+                .any(|w| w.code == "pdf_text_scaled"),
+            "Tc=10 的字距应计入宽度估算并触发缩放"
+        );
+
+        // Tw=30 对空格生效；下方放相邻文本行阻止自动换行，验证超宽时缩小字号。
+        let word_spaced = pdf_with_media_box(
+            concat!(
+                "BT /F1 12 Tf 30 Tw 10 100 Td (Hi) Tj ET ",
+                "1 0 0 1 10 86 Tm (Row two text) Tj 1 0 0 1 10 72 Tm (Row three text) Tj ET"
+            ),
+            [0, 0, 150, 200],
+        );
+        let doc = StructuredDocument::analyze(&word_spaced, "sp2.pdf").unwrap();
+        let translated_words = "i i i i i i";
+        let results = vec![
+            UnitResult::done(&doc.units[0], translated_words),
+            UnitResult::done(&doc.units[1], "Row two text"),
+            UnitResult::done(&doc.units[2], "Row three text"),
+        ];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(
+            artifact
+                .warnings
+                .iter()
+                .any(|w| w.code == "pdf_text_scaled"),
+            "Tw=30 词距应计入空格宽度并触发缩放"
+        );
+        assert!(!artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_wrapped"));
+
+        let condensed = pdf_with_media_box(
+            "BT /F1 12 Tf 10 Tc 60 Tz 10 100 Td (Hi) Tj ET",
+            [0, 0, 140, 200],
+        );
+        let doc = StructuredDocument::analyze(&condensed, "sp3.pdf").unwrap();
+        let results = vec![UnitResult::done(&doc.units[0], translated)];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(
+            !artifact
+                .warnings
+                .iter()
+                .any(|w| w.code == "pdf_text_scaled"),
+            "Tz=60 应缩短估算宽度从而避免不必要的缩小字号"
+        );
+
+        // q/Q 保存并恢复 Tc：Q 之后的文本不继承 q 块内的 Tc，不触发缩放。
+        let scoped = pdf_with_media_box(
+            "BT /F1 12 Tf q 10 Tc 1 0 0 1 10 100 Tm (Hi) Tj Q 1 0 0 1 10 50 Tm (Ho) Tj ET",
+            [0, 0, 140, 200],
+        );
+        let doc = StructuredDocument::analyze(&scoped, "sp4.pdf").unwrap();
+        assert_eq!(doc.units.len(), 2);
+        let results = vec![
+            UnitResult::done(&doc.units[0], translated),
+            UnitResult::done(&doc.units[1], translated),
+        ];
+        let artifact = doc.rebuild(&results).unwrap();
+        let sizes = tf_sizes(&artifact.bytes);
+        assert_eq!(
+            sizes.iter().filter(|s| **s < 11.9).count(),
+            1,
+            "只有 q 块内带 Tc 的单元应缩小字号，Q 后的单元保持原字号：{sizes:?}"
+        );
+    }
+
+    #[test]
+    fn pdf_char_spacing_is_not_scaled_down_with_font_size() {
+        // Tc=6 的字距不随 Tf 字号缩小：按真实公式 width(r) = 66.72*r + 60，
+        // 可用宽度 limit = 110*0.98 = 107.8pt 时，精确比例 r = (107.8-60)/66.72 ≈ 0.7164。
+        // 若错误地把 Tc 也一起按比例缩小，会解出 r ≈ 0.85，实际仍超宽。
+        let spacing = super::TextSpacing {
+            char_spacing: 6.0,
+            word_spacing: 0.0,
+            horizontal_scaling: 1.0,
+        };
+        let text = "aaaaaaaaaa";
+        let fit = super::fit_text_scale(
+            text,
+            12.0,
+            [1.0, 0.0, 0.0, 1.0, 10.0, 100.0],
+            Some(super::PageBox {
+                min_x: 0.0,
+                min_y: 0.0,
+                max_x: 120.0,
+                max_y: 200.0,
+            }),
+            None,
+            None,
+            spacing,
+        )
+        .unwrap();
+        assert!(!fit.overflow, "Tc=6 在 60% 以上应能放下，实际 {fit:?}");
+        let final_width =
+            super::estimate_text_width(text, 12.0 * fit.scale, 1.0, None, None, spacing);
+        assert!(
+            (final_width - 107.8).abs() < 0.2,
+            "缩放后真实宽度（含未缩放 Tc）应贴合页面可用宽度 107.8pt，实际 {final_width}（scale={}）",
+            fit.scale
+        );
+    }
+
+    #[test]
     fn pdf_font_metrics_reads_cid_vertical_metrics() {
         use lopdf::{Dictionary, Object, Stream};
 
@@ -6317,6 +7979,611 @@ mod tests {
         let metrics = super::font_metrics(&doc, font_dict, &super::FontCodec::Utf16Be);
         assert!(metrics.vertical);
         assert_eq!(metrics.width_em('X'), Some(1.0));
+    }
+
+    /// 导出 PDF 后统计每个原始文本单元的起笔用户空间矩阵（按内容流顺序），
+    /// 用于验证折行后相邻未翻译文本的位置分毫不动。
+    fn positions_by_text(pdf: &[u8], expected_texts: &[&str]) -> Vec<[f64; 6]> {
+        let doc = lopdf::Document::load_mem(pdf).unwrap();
+        let page_id = doc.get_pages()[&1];
+        let content = super::page_content(&doc, page_id).unwrap();
+        let (fonts, _) = super::page_font_codecs(&doc, page_id);
+        let metrics = super::page_font_metrics(&doc, page_id, &fonts);
+        let positions = super::collect_text_op_positions(&content, &fonts, &metrics);
+        let mut found = Vec::new();
+        let mut cur_font: Option<Vec<u8>> = None;
+        for (idx, op) in content.operations.iter().enumerate() {
+            if op.operator == "Tf" {
+                if let Some(lopdf::Object::Name(n)) = op.operands.first() {
+                    cur_font = Some(n.clone());
+                }
+            }
+            let Some(kind) = super::show_kind(&op.operator) else {
+                continue;
+            };
+            if let Some(pos) = positions.get(&idx) {
+                if let Some(name) = &cur_font {
+                    if let Some(codec) = fonts.get(name) {
+                        if let Some(bytes) = super::op_text_bytes(op, &kind) {
+                            if let Some(text) = codec.decode(&bytes) {
+                                if expected_texts.contains(&text.as_str()) && !text.is_empty() {
+                                    found.push((text, pos.matrix));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        expected_texts
+            .iter()
+            .filter_map(|target| found.iter().find(|(t, _)| t == *target).map(|(_, m)| *m))
+            .collect()
+    }
+
+    fn rebuild_translations_for_first(
+        pdf: &[u8],
+        translated: &str,
+    ) -> super::super::ExportArtifact {
+        let doc = StructuredDocument::analyze(pdf, "wrap-test.pdf").unwrap();
+        let results: Vec<UnitResult> = doc
+            .units
+            .iter()
+            .enumerate()
+            .map(|(i, u)| {
+                if i == 0 {
+                    UnitResult::done(u, translated)
+                } else {
+                    UnitResult::done(u, u.source_text.clone())
+                }
+            })
+            .collect();
+        doc.rebuild(&results).unwrap()
+    }
+
+    #[test]
+    fn pdf_long_horizontal_line_wraps_into_blank_space_below() {
+        // 窄栏（宽 120pt），第一行在 y=180，下方 y=10..70 留有充足空白（仅在 y=60 和 y=40 放远处的其它文本或留空）。
+        // 译文很长：60% 最小字号下也远超 110pt 行宽，但下方 70pt 空白足够折 2 行。
+        let pdf = pdf_with_media_box("BT /F1 10 Tf 10 180 Td (Hi) Tj ET", [0, 0, 120, 220]);
+        let doc = StructuredDocument::analyze(&pdf, "wrap.pdf").unwrap();
+        assert_eq!(doc.units.len(), 1);
+        let translated = "Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu";
+        let results = vec![UnitResult::done(&doc.units[0], translated)];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(
+            artifact
+                .warnings
+                .iter()
+                .any(|w| w.code == "pdf_text_wrapped"),
+            "下方空白充足且 60% 缩放仍放不下时应自动换行，实际警告：{:?}",
+            artifact.warnings
+        );
+        assert!(!artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_overflow_risk"));
+        assert!(!artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_collision_risk"));
+
+        // 导出的 PDF 重新提取的文本（按空格拼接）应包含完整译文单词（不丢字、不重复）。
+        let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        let rejoined: String = out
+            .units
+            .iter()
+            .map(|u| u.source_text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let orig_words: Vec<&str> = translated.split_whitespace().collect();
+        let re_words: Vec<&str> = rejoined.split_whitespace().collect();
+        assert_eq!(
+            re_words, orig_words,
+            "折行后重新提取的词序与词集合必须完全一致：{re_words:?}"
+        );
+
+        // 每一折行均不超过页面右边界 120pt：通过重建时的障碍检测已经保证，这里再验证 PDF 可正常解析渲染字节非空。
+        assert!(artifact.bytes.starts_with(b"%PDF"));
+    }
+
+    #[test]
+    fn pdf_wrap_preserves_following_tstar_quote_and_td_positions() {
+        // 第一行在窄栏 x=10, y=180；后续未翻译文本用绝对 Tm 放在 x=85（右栏，不在折行区域内），
+        // 再在其下方用相对 Td / T* / ' 排布，验证折行后后续所有相对定位的 Tm 与 Tlm 都不漂移。
+        let content = concat!(
+            "BT /F1 10 Tf 14 TL 1 0 0 1 10 220 Tm (Hi) Tj ",
+            "1 0 0 1 10 90 Tm (RightA) Tj (RightB) ' 0 -14 Td (BelowTd) Tj T* (StarLine) Tj ET"
+        );
+        let pdf = pdf_with_media_box(content, [0, 0, 110, 340]);
+        let before_pos = positions_by_text(&pdf, &["RightA", "RightB", "BelowTd", "StarLine"]);
+        assert_eq!(before_pos.len(), 4, "应能定位到四个后续文本的位置");
+
+        let translated = "Alpha beta gamma delta epsilon zeta eta theta";
+        let doc = StructuredDocument::analyze(&pdf, "wrap-t.pdf").unwrap();
+        let results: Vec<UnitResult> = doc
+            .units
+            .iter()
+            .map(|u| {
+                if u.source_text == "Hi" {
+                    UnitResult::done(u, translated)
+                } else {
+                    UnitResult::done(u, u.source_text.clone())
+                }
+            })
+            .collect();
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(
+            artifact
+                .warnings
+                .iter()
+                .any(|w| w.code == "pdf_text_wrapped"),
+            "右侧栏不影响左栏下方空白换行：{:?}",
+            artifact.warnings
+        );
+        let after_pos = positions_by_text(
+            &artifact.bytes,
+            &["RightA", "RightB", "BelowTd", "StarLine"],
+        );
+        assert_eq!(after_pos.len(), 4);
+        for (i, (b, a)) in before_pos.iter().zip(after_pos.iter()).enumerate() {
+            for k in 0..6 {
+                assert!(
+                    (b[k] - a[k]).abs() < 0.05,
+                    "第 {} 个后续文本的矩阵分量 {} 不应漂移：原 {:?}，导出 {:?}",
+                    i,
+                    k,
+                    b,
+                    a
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pdf_wrap_does_not_overlap_text_below_or_right_neighbor() {
+        // 右邻栏（x=70 起有 RightCol1 / RightCol2 两行）紧贴当前行右侧：
+        // 折行后的行宽被限制在 x < 70，若右邻太远放不下则折行本身也不压到右邻。
+        let content = concat!(
+            "BT /F1 10 Tf 1 0 0 1 10 180 Tm (Hi) Tj ",
+            "1 0 0 1 110 180 Tm (Right one) Tj ",
+            "1 0 0 1 110 166 Tm (Right two) Tj ",
+            "1 0 0 1 110 152 Tm (Right three) Tj ET"
+        );
+        let pdf = pdf_with_media_box(content, [0, 0, 230, 220]);
+        let artifact = rebuild_translations_for_first(
+            &pdf,
+            "Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron",
+        );
+        assert!(
+            artifact
+                .warnings
+                .iter()
+                .any(|w| w.code == "pdf_text_wrapped"),
+            "左栏下方空白足够时应在不超过右栏边界的行宽内换行：{:?}",
+            artifact.warnings
+        );
+        assert!(
+            !artifact
+                .warnings
+                .iter()
+                .any(|w| w.code == "pdf_text_collision_risk"),
+            "折行不应产生碰撞风险警告：{:?}",
+            artifact.warnings
+        );
+
+        // 检查折行后所有文本行起笔 x 坐标：折行新增行必须在 x=10 处起笔（与左栏对齐），且宽度估算不超过右栏 x=70。
+        let doc = lopdf::Document::load_mem(&artifact.bytes).unwrap();
+        let page_id = doc.get_pages()[&1];
+        let content_out = super::page_content(&doc, page_id).unwrap();
+        let (fonts, _) = super::page_font_codecs(&doc, page_id);
+        let metrics = super::page_font_metrics(&doc, page_id, &fonts);
+        let positions = super::collect_text_op_positions(&content_out, &fonts, &metrics);
+        for (idx, pos) in &positions {
+            // 跳过内容流靠后的纯定位恢复 TJ（advance 为 0 或偏移）
+            if pos.matrix[4] < 108.0 && pos.matrix[5] < 179.0 && pos.matrix[5] > 100.0 {
+                // 找对应文本判断是否属于折行新行（属于译文的行，且 x 应 ≈ 10）
+                let is_restore = content_out.operations.get(*idx).is_some_and(|op| {
+                    if op.operator == "TJ" {
+                        if let Some(lopdf::Object::Array(items)) = op.operands.last() {
+                            return items.iter().all(|it| it.as_float().is_ok());
+                        }
+                    }
+                    false
+                });
+                if !is_restore {
+                    assert!(
+                        (pos.matrix[4] - 10.0).abs() < 1.5,
+                        "折行新增行应与原左栏左边界对齐（x≈10），实际 x={}",
+                        pos.matrix[4]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pdf_wrap_rejected_when_crowded_below_or_rotated_or_quote_operator() {
+        // 1) 下方紧贴多行文字：换行会压到下方文字，保持不换行。
+        let crowded = pdf_with_media_box(
+            concat!(
+                "BT /F1 10 Tf 10 180 Td (Hi) Tj ET ",
+                "BT /F1 10 Tf 10 169 Td (Next para line one) Tj ET ",
+                "BT /F1 10 Tf 10 158 Td (Next para line two) Tj ET"
+            ),
+            [0, 0, 120, 220],
+        );
+        let artifact = rebuild_translations_for_first(
+            &crowded,
+            "Alpha beta gamma delta epsilon zeta eta theta iota kappa",
+        );
+        assert!(!artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_wrapped"));
+
+        // 2) 页面 /Rotate = 90：视觉方向旋转，不参与自动折行。
+        let rotated = pdf_with_media_box("BT /F1 10 Tf 10 180 Td (Hi) Tj ET", [0, 0, 120, 220]);
+        let mut raw = lopdf::Document::load_mem(&rotated).unwrap();
+        let page_id = raw.get_pages()[&1];
+        raw.get_dictionary_mut(page_id)
+            .unwrap()
+            .set("Rotate", lopdf::Object::Integer(90));
+        let mut rotated_bytes = Vec::new();
+        raw.save_to(&mut rotated_bytes).unwrap();
+        let artifact = rebuild_translations_for_first(
+            &rotated_bytes,
+            "Alpha beta gamma delta epsilon zeta eta theta iota kappa",
+        );
+        assert!(!artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_wrapped"));
+
+        // 3) 使用 ' 引号操作符（自带换行语义）时不介入折行。
+        let quote_pdf = pdf_with_media_box(
+            "BT /F1 10 Tf 14 TL 10 180 Td (Prev) Tj (Hi) ' ET",
+            [0, 0, 120, 220],
+        );
+        let doc = StructuredDocument::analyze(&quote_pdf, "quote.pdf").unwrap();
+        let hi_unit = doc.units.iter().find(|u| u.source_text == "Hi").unwrap();
+        let results: Vec<UnitResult> = doc
+            .units
+            .iter()
+            .map(|u| {
+                if u.id == hi_unit.id {
+                    UnitResult::done(u, "Alpha beta gamma delta epsilon zeta eta theta iota")
+                } else {
+                    UnitResult::done(u, u.source_text.clone())
+                }
+            })
+            .collect();
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(!artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_wrapped"));
+    }
+
+    #[test]
+    fn pdf_wrap_respects_horizontal_table_rule_below() {
+        // 当前行下方 y=165 处有一条横向表格线（从 x=5 到 x=115，长 110pt 跨过本行）：
+        // 折行后的新行不得跨过该表格线，因此折行应被拒绝，退回缩放/溢出警告。
+        let pdf = pdf_with_media_box(
+            concat!(
+                "BT /F1 10 Tf 10 180 Td (Hi) Tj ET ",
+                "q 1 w 5 165 m 115 165 l S Q"
+            ),
+            [0, 0, 120, 220],
+        );
+        let artifact = rebuild_translations_for_first(
+            &pdf,
+            "Alpha beta gamma delta epsilon zeta eta theta iota kappa",
+        );
+        assert!(
+            !artifact
+                .warnings
+                .iter()
+                .any(|w| w.code == "pdf_text_wrapped"),
+            "下方存在横向表格线时不应折行跨越表格线：{:?}",
+            artifact.warnings
+        );
+    }
+
+    #[test]
+    fn pdf_wrap_cjk_fallback_font_into_blank_space() {
+        // 原 Helvetica 字体无法编码中文 → 走回退 CJK 字体，同时在窄栏下方空白处折行。
+        let pdf = pdf_with_media_box("BT /F1 10 Tf 10 180 Td (Hi) Tj ET", [0, 0, 150, 220]);
+        let doc = StructuredDocument::analyze(&pdf, "wrap-cjk.pdf").unwrap();
+        let translated = "这是一段足够长的中文译文内容用来验证窄栏下方空白区域自动换行功能是否正常写入回退字体与折行操作";
+        let results = vec![UnitResult::done(&doc.units[0], translated)];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_fallback_font_used"));
+        assert!(
+            artifact
+                .warnings
+                .iter()
+                .any(|w| w.code == "pdf_text_wrapped"),
+            "中文回退字体在下方空白充足时也应支持自动换行：{:?}",
+            artifact.warnings
+        );
+        let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        let all_text: String = out.units.iter().map(|u| u.source_text.as_str()).collect();
+        let compact: String = all_text.chars().filter(|c| !c.is_whitespace()).collect();
+        assert_eq!(
+            compact, translated,
+            "折行后重新拼接的 CJK 文本应与译文完全一致"
+        );
+    }
+
+    #[test]
+    fn pdf_wrap_with_tj_kerning_and_tc_restores_positions_exactly() {
+        // 原操作带 TJ 字距数字与 Tc=1，首行 op0 用 TJ 写入，后续同行片段由 Tj 写入，
+        // 折行后验证同基线右侧的其它未翻译文本位置分毫不差。
+        let pdf = pdf_with_media_box(
+            concat!(
+                "BT /F1 10 Tf 1 Tc 14 TL 1 0 0 1 10 180 Tm [(Hi) -200 ( there)] TJ ",
+                "1 0 0 1 10 60 Tm (FarRight) Tj ET"
+            ),
+            [0, 0, 120, 240],
+        );
+        let doc = StructuredDocument::analyze(&pdf, "tj-kern.pdf").unwrap();
+        let target = doc
+            .units
+            .iter()
+            .find(|u| u.source_text.contains("Hi"))
+            .unwrap();
+        let super::TextAnchor::Pdf { ops, .. } = &target.anchor else {
+            panic!("expected pdf anchor");
+        };
+        assert_eq!(ops.len(), 1);
+        let before = positions_by_text(&pdf, &["FarRight"]);
+        assert_eq!(before.len(), 1);
+
+        let translated =
+            "Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi";
+        let results: Vec<UnitResult> = doc
+            .units
+            .iter()
+            .map(|u| {
+                if u.id == target.id {
+                    UnitResult::done(u, translated)
+                } else {
+                    UnitResult::done(u, u.source_text.clone())
+                }
+            })
+            .collect();
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(
+            artifact
+                .warnings
+                .iter()
+                .any(|w| w.code == "pdf_text_wrapped"),
+            "TJ 与 Tc 文本超宽时应可折行：{:?}",
+            artifact.warnings
+        );
+        let after = positions_by_text(&artifact.bytes, &["FarRight"]);
+        assert_eq!(after.len(), 1);
+        for k in 0..6 {
+            assert!(
+                (before[0][k] - after[0][k]).abs() < 0.05,
+                "FarRight 位置不应漂移：before={:?}, after={:?}",
+                before[0],
+                after[0]
+            );
+        }
+        // 校验折行后完整译文没有丢词
+        let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        let joined: String = out
+            .units
+            .iter()
+            .map(|u| u.source_text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        for word in translated.split_whitespace() {
+            assert!(joined.contains(word), "折行后缺少单词 {}：{}", word, joined);
+        }
+    }
+
+    #[test]
+    fn pdf_wrap_multi_op_unit_preserves_subsequent_relative_positions() {
+        // 同一行两个相邻 Tj 操作聚合成一个单元："Hi" + " there"（第二个 op 起点紧接第一个 op）。
+        // 折行写回后，后续用 `10 0 Td` 和 `T*` 定位的未翻译文本起笔矩阵必须与原文完全一致。
+        let pdf = pdf_with_media_box(
+            concat!(
+                "BT /F1 10 Tf 14 TL 1 0 0 1 10 180 Tm (Hi) Tj ( there) Tj ",
+                "1 0 0 1 10 80 Tm (NextAfterTd) Tj T* (NextStar) Tj ET"
+            ),
+            [0, 0, 130, 260],
+        );
+        let doc = StructuredDocument::analyze(&pdf, "multi-op-wrap.pdf").unwrap();
+        assert_eq!(doc.units.len(), 3);
+        let first = &doc.units[0];
+        let super::TextAnchor::Pdf { ops, .. } = &first.anchor else {
+            panic!("expected pdf anchor");
+        };
+        assert_eq!(ops.len(), 2, "首个单元应包含 2 个显示操作");
+
+        let before = positions_by_text(&pdf, &["NextAfterTd", "NextStar"]);
+        assert_eq!(before.len(), 2);
+
+        let translated = "Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu";
+        let results: Vec<UnitResult> = doc
+            .units
+            .iter()
+            .map(|u| {
+                if u.id == first.id {
+                    UnitResult::done(u, translated)
+                } else {
+                    UnitResult::done(u, u.source_text.clone())
+                }
+            })
+            .collect();
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(
+            artifact
+                .warnings
+                .iter()
+                .any(|w| w.code == "pdf_text_wrapped"),
+            "多操作单元在下方空白充足时也应能折行：{:?}",
+            artifact.warnings
+        );
+        let after = positions_by_text(&artifact.bytes, &["NextAfterTd", "NextStar"]);
+        assert_eq!(after.len(), 2);
+        for (i, (b, a)) in before.iter().zip(after.iter()).enumerate() {
+            for k in 0..6 {
+                assert!(
+                    (b[k] - a[k]).abs() < 0.05,
+                    "后续文本 {} 矩阵分量 {} 漂移：before={:?}, after={:?}",
+                    i,
+                    k,
+                    b,
+                    a
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pdf_wrap_respects_table_cell_right_and_bottom_borders() {
+        // 表格单元格：左右竖线 x=192.6 / x=300.6（跨多行），上下横线 y=652.75 / y=639.35；
+        // 原文本在单元格左下角附近 (198.1, 642.05)，非常靠近底线（仅 2.7pt 间距）——没有任何新增行空间！
+        let mut ops = String::from("BT /F1 11 Tf 1 0 0 1 198.1 642.05 Tm (R5C1 R5C1) Tj ET\n");
+        for y in [652.75, 639.35, 626.0] {
+            ops.push_str(&format!(
+                "q 0.5 w {} {} m {} {} l S Q\n",
+                84.85, y, 516.35, y
+            ));
+        }
+        for x in [192.6, 300.6] {
+            ops.push_str(&format!("q 0.5 w {} 639.6 m {} 719.5 l S Q\n", x, x));
+        }
+        let pdf = pdf_with_media_box(&ops, [0, 0, 612, 792]);
+        let artifact = rebuild_translations_for_first(&pdf, "[T] R5C1 R5C1 [T] R5C1 R5C1 [T]");
+        assert!(
+            !artifact
+                .warnings
+                .iter()
+                .any(|w| w.code == "pdf_text_wrapped"),
+            "紧贴底框线的单元格内没有下方空间，不应折行出框：{:?}",
+            artifact.warnings
+        );
+    }
+
+    #[test]
+    fn pdf_tagged_document_keeps_single_line_scaling_without_wrap() {
+        let pdf = pdf_with_media_box("BT /F1 10 Tf 10 180 Td (Hi) Tj ET", [0, 0, 120, 220]);
+        let mut raw = lopdf::Document::load_mem(&pdf).unwrap();
+        {
+            let catalog = raw.catalog_mut().unwrap();
+            let mut mark = lopdf::Dictionary::new();
+            mark.set("Marked", lopdf::Object::Boolean(true));
+            catalog.set("MarkInfo", lopdf::Object::Dictionary(mark));
+        }
+        let mut tagged_bytes = Vec::new();
+        raw.save_to(&mut tagged_bytes).unwrap();
+
+        let doc = StructuredDocument::analyze(&tagged_bytes, "tagged.pdf").unwrap();
+        let translated =
+            "Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron";
+        let results = vec![UnitResult::done(&doc.units[0], translated)];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_tagged_structure_preserved"));
+        assert!(
+            !artifact
+                .warnings
+                .iter()
+                .any(|w| w.code == "pdf_text_wrapped"),
+            "Tagged PDF 应保持单行缩放策略、不做自动折行：{:?}",
+            artifact.warnings
+        );
+    }
+
+    #[test]
+    fn pdf_wrap_not_triggered_by_narrow_neighbor_when_page_has_room() {
+        // 左单元在 x=10，右邻在 x=95；左栏译文在页面边界内按原字号缩小（80%+）就能放下，
+        // 只是会越过右邻起点（触发碰撞告警或缩放），按保守策略绝不因此自动折行侵入下方版面。
+        let pdf = pdf_with_media_box(
+            concat!(
+                "BT /F1 10 Tf 1 0 0 1 10 180 Tm (Hi) Tj ",
+                "1 0 0 1 95 180 Tm (Neighbor right here) Tj ET"
+            ),
+            [0, 0, 600, 260],
+        );
+        let doc = StructuredDocument::analyze(&pdf, "neighbor-squeeze.pdf").unwrap();
+        let results = vec![
+            UnitResult::done(&doc.units[0], "Left cell translated with moderate length"),
+            UnitResult::done(&doc.units[1], "Neighbor right here"),
+        ];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(
+            !artifact
+                .warnings
+                .iter()
+                .any(|w| w.code == "pdf_text_wrapped"),
+            "仅因右邻较近、页面边界本身可容纳时不应自动换行：{:?}",
+            artifact.warnings
+        );
+    }
+
+    #[test]
+    fn pdf_wrap_tight_cell_bottom_rule_blocks_wrap_with_cjk_fallback() {
+        // 与真实回归导出几何一致：原行基线 y=642.05，表格底线 y=639.35（仅 2.7pt 间距），
+        // 单元格左右竖线 x=192.6 / x=300.6；CJK 回退译文超宽，但单元格底部紧贴框线，不允许折出格子。
+        let mut ops = String::from("BT /F1 11 Tf 1 0 0 1 198.1 642.05 Tm (R5C1) Tj ET\n");
+        for y in [652.75, 639.35] {
+            ops.push_str(&format!("q 0.5 w 84.85 {} m 516.35 {} l S Q\n", y, y));
+        }
+        for x in [192.6, 300.6] {
+            ops.push_str(&format!("q 0.5 w {} 639.6 m {} 719.5 l S Q\n", x, x));
+        }
+        let pdf = pdf_with_media_box(&ops, [0, 0, 612, 792]);
+        let doc = StructuredDocument::analyze(&pdf, "tight-cell.pdf").unwrap();
+        let results = vec![UnitResult::done(&doc.units[0], "[译] R5C1 R5C1 [译]")];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(
+            !artifact
+                .warnings
+                .iter()
+                .any(|w| w.code == "pdf_text_wrapped"),
+            "紧贴下框线（间距小于字高）的表格单元格禁止折行出框：{:?}",
+            artifact.warnings
+        );
+    }
+
+    #[test]
+    fn pdf_greedy_wrap_breaks_on_spaces_and_respects_punctuation() {
+        // 直接测试折行函数：窄宽度下拉丁单词不被拆开，中英文标点禁则生效。
+        let s = "alpha beta gamma delta";
+        let widths = vec![1.0; s.chars().count()];
+        let lines = super::greedy_wrap_lines(s, 7.0, &widths, 4).unwrap();
+        assert_eq!(lines, vec!["alpha", "beta", "gamma", "delta"]);
+
+        // 超长单词无空格断点时返回 None（不硬拆英文单词）。
+        let long_word = "supercalifragilisticexpialidocious";
+        let lw = vec![1.0; long_word.chars().count()];
+        assert!(super::greedy_wrap_lines(long_word, 10.0, &lw, 4).is_none());
+
+        // 中文收尾标点不出现在行首：两行断点应在“，”之前或把“，”留在上一行。
+        let zh = "你好世界，今天天气很好";
+        let zw = vec![1.0; zh.chars().count()];
+        // 宽度 4.5：第一行放“你好世界”（宽4），下一字是“，”超宽 -> 按禁则应把“，”并入第一行或回退；
+        // 检查所有行首都不是收尾标点。
+        if let Some(lines) = super::greedy_wrap_lines(zh, 4.5, &zw, 4) {
+            for line in &lines {
+                let first = line.chars().next().unwrap();
+                assert!(
+                    !super::is_closing_punctuation(first),
+                    "行首禁则违规：{lines:?}"
+                );
+            }
+        }
     }
 
     #[test]
