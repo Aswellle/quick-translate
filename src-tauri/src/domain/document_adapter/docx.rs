@@ -258,11 +258,9 @@ impl<'a> DocxExtractor<'a> {
             }
             Some("end") => {
                 if let Some(pos) = self.field_stack.iter().rposition(|f| !f.simple) {
-                    let was_suppressed = self.field_text_suppressed();
                     self.field_stack.truncate(pos);
-                    if was_suppressed || self.field_text_suppressed() {
-                        self.split_current_para();
-                    }
+                    // 域结束时同样切分，避免域后正文被写进域结果的 run（继承超链接等样式）。
+                    self.split_current_para();
                 }
             }
             _ => {}
@@ -585,11 +583,8 @@ impl<'a> DocxExtractor<'a> {
                 }
                 if local == "fldSimple" {
                     if let Some(pos) = self.field_stack.iter().rposition(|f| f.simple) {
-                        let was_suppressed = self.field_text_suppressed();
                         self.field_stack.truncate(pos);
-                        if was_suppressed {
-                            self.split_current_para();
-                        }
+                        self.split_current_para();
                     }
                     return Ok(());
                 }
@@ -1123,7 +1118,7 @@ mod tests {
 <w:p><w:r><w:t>Page </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>12</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t> of </w:t></w:r><w:r><w:fldSimple w:instr=" NUMPAGES "><w:r><w:t>48</w:t></w:r></w:fldSimple></w:r><w:r><w:t> total</w:t></w:r></w:p>
 <w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> TOC \o "1-3" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Chapter One</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>12</w:t></w:r><w:fldChar w:fldCharType="end"/><w:r><w:t>Trailing prose</w:t></w:r></w:p>
 <w:p><w:fldSimple w:instr=" PAGEREF _Toc1 \h "><w:r><w:t>99</w:t></w:r></w:fldSimple><w:r><w:t>Heading after ref</w:t></w:r></w:p>
-<w:p><w:fldSimple w:instr=" HYPERLINK &quot;https://example.com&quot; "><w:r><w:t>Visit site</w:t></w:r></w:fldSimple></w:p>
+<w:p><w:r><w:t xml:space="preserve">Go to </w:t></w:r><w:fldSimple w:instr=" HYPERLINK &quot;https://example.com&quot; "><w:r><w:t>Visit site</w:t></w:r></w:fldSimple><w:r><w:t xml:space="preserve"> today</w:t></w:r></w:p>
 <w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> REF _Ref1 \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>see section Alpha</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>
 </w:body></w:document>"#;
         let bytes = build_docx(&[("word/document.xml", document.as_bytes())]);
@@ -1145,6 +1140,15 @@ mod tests {
         assert!(texts.contains(&"Trailing prose"));
         assert!(texts.contains(&"Heading after ref"));
         assert!(texts.contains(&"Visit site"));
+        assert!(
+            texts.contains(&"Go to"),
+            "域前正文不与超链接域合并：{texts:?}"
+        );
+        assert!(
+            texts.contains(&"today"),
+            "域后正文不与超链接域合并：{texts:?}"
+        );
+        assert!(!texts.iter().any(|t| t.contains("Visit site today")));
         assert!(texts.contains(&"see section Alpha"));
         for forbidden in [
             "12",
