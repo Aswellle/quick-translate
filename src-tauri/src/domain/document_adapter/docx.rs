@@ -1,6 +1,6 @@
-// DOCX 适配器：只修改 word/document.xml 与页眉/页脚 XML 中的 <w:t> 文本。
+// DOCX 适配器：只修改 word/document.xml、页眉/页脚、脚注/尾注与批注 XML 中的 <w:t> 文本。
 // 段落内多个 run 的 <w:t> 合并为一个翻译单元，译文写入首个 <w:t>，
-// 其余 <w:t> 清空；未修改的 OOXML 部件、关系、样式、图片原样保留。
+// 其余 <w:t> 清空；未修改的 OOXML 部件、关系、样式、图片、批注扩展元数据原样保留。
 
 use std::collections::{HashMap, HashSet};
 
@@ -52,13 +52,27 @@ struct ParaBuilder {
     in_t: bool,
 }
 
+/// 各 XML 部件的正文容器范围：正文/页眉页脚取全部 <w:p>；
+/// 脚注尾注跳过 separator/continuationSeparator 等特殊类型条目；
+/// 批注只取 <w:comment> 内的段落（Word 的批注回复同样是 comments.xml 中独立的
+/// <w:comment> 元素，线程父子关系记录在 commentsExtended.xml，原样保留即可）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PartMode {
+    Body,
+    Notes,
+    Comments,
+}
+
 struct DocxExtractor<'a> {
     part: &'a str,
     header: bool,
     footer: bool,
+    mode: PartMode,
     units: Vec<TextUnit>,
     warnings: Vec<DocumentWarning>,
     skip_depth: usize,
+    note_skip_depth: usize,
+    comment_depth: usize,
     table_depth: usize,
     link_depth: usize,
     paras: Vec<ParaBuilder>,
@@ -68,14 +82,17 @@ struct DocxExtractor<'a> {
 }
 
 impl<'a> DocxExtractor<'a> {
-    fn new(part: &'a str, header: bool, footer: bool) -> Self {
+    fn new(part: &'a str, header: bool, footer: bool, mode: PartMode) -> Self {
         Self {
             part,
             header,
             footer,
+            mode,
             units: Vec::new(),
             warnings: Vec::new(),
             skip_depth: 0,
+            note_skip_depth: 0,
+            comment_depth: 0,
             table_depth: 0,
             link_depth: 0,
             paras: Vec::new(),
@@ -83,6 +100,10 @@ impl<'a> DocxExtractor<'a> {
             field_codes: 0,
             deleted: 0,
         }
+    }
+
+    fn paragraph_allowed(&self) -> bool {
+        self.mode != PartMode::Comments || self.comment_depth > 0
     }
 
     fn flush_para(
@@ -137,6 +158,21 @@ impl<'a> DocxExtractor<'a> {
     }
 
     fn on_event(&mut self, event: XmlEvent<'_>) -> Result<(), AdapterError> {
+        if self.note_skip_depth > 0 {
+            match &event {
+                XmlEvent::Start {
+                    self_closing: false,
+                    ..
+                } => {
+                    self.note_skip_depth += 1;
+                }
+                XmlEvent::End { .. } => {
+                    self.note_skip_depth -= 1;
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
         match event {
             XmlEvent::Start {
                 local,
@@ -144,6 +180,21 @@ impl<'a> DocxExtractor<'a> {
                 self_closing,
                 ..
             } => {
+                if self.mode == PartMode::Notes
+                    && (local == "footnote" || local == "endnote")
+                    && attr_value(&attrs, "type").is_some_and(|t| t != "normal")
+                {
+                    if !self_closing {
+                        self.note_skip_depth = 1;
+                    }
+                    return Ok(());
+                }
+                if self.mode == PartMode::Comments && local == "comment" {
+                    if !self_closing {
+                        self.comment_depth += 1;
+                    }
+                    return Ok(());
+                }
                 if SKIP_ELEMENTS.contains(&local.as_str()) {
                     if local == "instrText" {
                         self.field_codes += 1;
@@ -160,7 +211,7 @@ impl<'a> DocxExtractor<'a> {
                     return Ok(());
                 }
                 if local == "p" {
-                    if !self_closing {
+                    if !self_closing && self.paragraph_allowed() {
                         self.paras.push(ParaBuilder {
                             table: self.table_depth > 0,
                             ..Default::default()
@@ -238,6 +289,12 @@ impl<'a> DocxExtractor<'a> {
                 }
             }
             XmlEvent::End { local, .. } => {
+                if self.mode == PartMode::Comments && local == "comment" {
+                    if self.comment_depth > 0 {
+                        self.comment_depth -= 1;
+                    }
+                    return Ok(());
+                }
                 if SKIP_ELEMENTS.contains(&local.as_str()) {
                     if self.skip_depth > 0 {
                         self.skip_depth -= 1;
@@ -328,27 +385,17 @@ fn discover_parts(source: &[u8]) -> Result<(Vec<String>, Vec<PackagePartSummary>
     }
     footers.sort();
     text_parts.extend(footers);
-    let has_vba = names.iter().any(|n| n.ends_with("vbaProject.bin"));
-    let has_notes = names
-        .iter()
-        .any(|n| n == "word/footnotes.xml" || n == "word/endnotes.xml" || n == "word/comments.xml");
+    for note_part in ["word/footnotes.xml", "word/endnotes.xml", "word/comments.xml"] {
+        if names.iter().any(|n| n == note_part) {
+            text_parts.push(note_part.to_string());
+        }
+    }
     let mut parts = entries;
     for part in &mut parts {
         if text_parts.contains(&part.path) {
             part.role = "docx_xml_text".to_string();
         } else if part.role != "directory" {
             part.role = "preserved".to_string();
-        }
-    }
-    // 通过主部件角色旁路传递两个附加标记，避免为摘要再包一层结构。
-    if has_notes {
-        if let Some(p) = parts.iter_mut().find(|p| p.path == MAIN_PART) {
-            p.role = "docx_xml_text+notes".to_string();
-        }
-    }
-    if has_vba {
-        if let Some(p) = parts.iter_mut().find(|p| p.path == MAIN_PART) {
-            p.role.push_str("+vba");
         }
     }
     Ok((text_parts, parts))
@@ -359,8 +406,9 @@ fn extract_part(
     part: &str,
     header: bool,
     footer: bool,
+    mode: PartMode,
 ) -> Result<(Vec<TextUnit>, Vec<DocumentWarning>), AdapterError> {
-    let mut extractor = DocxExtractor::new(part, header, footer);
+    let mut extractor = DocxExtractor::new(part, header, footer, mode);
     scan_xml(xml, |event| extractor.on_event(event))?;
     let mut warnings = extractor.warnings;
     if extractor.dropped_text_boxes > 0 {
@@ -378,7 +426,7 @@ fn extract_part(
     if extractor.deleted > 0 {
         warnings.push(DocumentWarning::new(
             "docx_tracked_deletions_preserved",
-            "修订删除内容与批注保持原样，不参与翻译",
+            "修订删除的内容保持原样，不参与翻译",
         ));
     }
     Ok((extractor.units, warnings))
@@ -400,8 +448,13 @@ impl DocumentAdapter for DocxAdapter {
                 .ok_or_else(|| AdapterError::MalformedArchive(format!("缺少部件：{}", part)))?;
             let header = part.starts_with("word/header");
             let footer = part.starts_with("word/footer");
+            let mode = match part.as_str() {
+                "word/footnotes.xml" | "word/endnotes.xml" => PartMode::Notes,
+                "word/comments.xml" => PartMode::Comments,
+                _ => PartMode::Body,
+            };
             let _ = i;
-            let (part_units, part_warnings) = extract_part(xml, part, header, footer)?;
+            let (part_units, part_warnings) = extract_part(xml, part, header, footer, mode)?;
             units.extend(part_units);
             warnings.extend(part_warnings);
         }
@@ -420,24 +473,20 @@ impl DocumentAdapter for DocxAdapter {
             "列表".to_string(),
             "超链接文字".to_string(),
             "页眉页脚".to_string(),
+            "脚注与尾注".to_string(),
+            "批注与批注回复".to_string(),
         ];
         caps.skipped_parts = vec![
             "域代码".to_string(),
             "修订删除内容".to_string(),
-            "批注与脚注尾注".to_string(),
+            "内容控件占位提示".to_string(),
             "文本框/图形".to_string(),
             "样式与图片".to_string(),
         ];
-        if parts.iter().any(|p| p.role.contains("+vba")) {
+        if parts.iter().any(|p| p.path.ends_with("vbaProject.bin")) {
             warnings.push(DocumentWarning::new(
                 "docx_macros_preserved",
                 "文档中的宏代码保持原样，不会执行",
-            ));
-        }
-        if parts.iter().any(|p| p.role.contains("+notes")) {
-            warnings.push(DocumentWarning::new(
-                "docx_notes_preserved",
-                "脚注、尾注与批注保持原样，不参与翻译",
             ));
         }
         warnings.push(DocumentWarning::new(
@@ -638,6 +687,122 @@ mod tests {
         })
         .unwrap();
         assert_eq!(rels, "<Relationships/>");
+    }
+
+    #[test]
+    fn docx_translates_footnotes_endnotes_and_comments_but_preserves_metadata() {
+        let document = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+<w:p><w:r><w:t>Body with note</w:t></w:r><w:r><w:footnoteReference w:id="2"/></w:r><w:r><w:t> and endnote</w:t></w:r></w:p>
+</w:body></w:document>"#;
+        let footnotes = r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r><w:r><w:t>separator label</w:t></w:r></w:p></w:footnote>
+<w:footnote w:type="continuationSeparator" w:id="0"><w:p><w:r><w:t>continuation label</w:t></w:r></w:p></w:footnote>
+<w:footnote w:id="2"><w:p><w:r><w:t xml:space="preserve"> Footnote body </w:t></w:r></w:p><w:p><w:r><w:t>Second note paragraph</w:t></w:r></w:p></w:footnote>
+</w:footnotes>"#;
+        let endnotes = r#"<w:endnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:endnote w:type="separator" w:id="-1"><w:p><w:r><w:t>endnote sep</w:t></w:r></w:p></w:endnote>
+<w:endnote w:id="3"><w:p><w:r><w:t>Endnote body</w:t></w:r></w:p></w:endnote>
+</w:endnotes>"#;
+        let comments = r#"<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:comment w:id="10" w:author="Alice" w:date="2026-01-01T00:00:00Z"><w:p><w:r><w:t>First thread comment</w:t></w:r></w:p></w:comment>
+<w:comment w:id="11" w:author="Bob" w:date="2026-01-02T00:00:00Z"><w:p><w:r><w:t>Reply to first thread</w:t></w:r></w:p></w:comment>
+</w:comments>"#;
+        let comments_ext = br#"<w15:commentsEx xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml"><w15:commentEx w15:paraId="11111111"/><w15:commentEx w15:paraId="22222222" w15:paraIdParent="11111111"/></w15:commentsEx>"#;
+        let people = br#"<w15:people xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml"><w15:person w15:author="Alice"/></w15:people>"#;
+        let bytes = build_docx(&[
+            ("word/document.xml", document.as_bytes()),
+            ("word/footnotes.xml", footnotes.as_bytes()),
+            ("word/endnotes.xml", endnotes.as_bytes()),
+            ("word/comments.xml", comments.as_bytes()),
+            ("word/commentsExtended.xml", comments_ext),
+            ("word/people.xml", people),
+        ]);
+        let doc = StructuredDocument::analyze(&bytes, "notes.docx").unwrap();
+        let texts: Vec<&str> = doc.units.iter().map(|u| u.source_text.as_str()).collect();
+        assert!(texts.contains(&"Body with note and endnote"));
+        assert!(texts.contains(&"Footnote body"));
+        assert!(texts.contains(&"Second note paragraph"));
+        assert!(texts.contains(&"Endnote body"));
+        assert!(texts.contains(&"First thread comment"));
+        assert!(texts.contains(&"Reply to first thread"));
+        for absent in [
+            "separator label",
+            "continuation label",
+            "endnote sep",
+            "Alice",
+            "Bob",
+        ] {
+            assert!(!texts.contains(&absent), "不应提取：{}", absent);
+        }
+        assert!(!doc
+            .manifest
+            .warnings
+            .iter()
+            .any(|w| w.code == "docx_notes_preserved"));
+        for part_name in [
+            "word/footnotes.xml",
+            "word/endnotes.xml",
+            "word/comments.xml",
+        ] {
+            let part = doc
+                .manifest
+                .parts
+                .iter()
+                .find(|p| p.path == part_name)
+                .unwrap();
+            assert_eq!(part.role, "docx_xml_text");
+        }
+        for part_name in ["word/commentsExtended.xml", "word/people.xml"] {
+            let part = doc
+                .manifest
+                .parts
+                .iter()
+                .find(|p| p.path == part_name)
+                .unwrap();
+            assert_eq!(part.role, "preserved");
+        }
+
+        let results: Vec<_> = doc
+            .units
+            .iter()
+            .map(|u| UnitResult::done(u, format!("[T] {}", u.source_text)))
+            .collect();
+        let artifact = doc.rebuild(&results).unwrap();
+        let mut archive =
+            zip::ZipArchive::new(std::io::Cursor::new(artifact.bytes.as_slice())).unwrap();
+        for (name, expected) in [
+            ("word/commentsExtended.xml", comments_ext.as_slice()),
+            ("word/people.xml", people.as_slice()),
+        ] {
+            let mut data = Vec::new();
+            std::io::Read::read_to_end(&mut archive.by_name(name).unwrap(), &mut data).unwrap();
+            assert_eq!(data, expected, "{} 必须逐字节不变", name);
+        }
+        let mut comments_out = String::new();
+        std::io::Read::read_to_string(
+            &mut archive.by_name("word/comments.xml").unwrap(),
+            &mut comments_out,
+        )
+        .unwrap();
+        assert!(comments_out.contains(r#"w:author="Alice""#));
+        assert!(comments_out.contains("[T] First thread comment"));
+        assert!(comments_out.contains("[T] Reply to first thread"));
+        drop(archive);
+
+        let footnotes_out = {
+            let mut archive =
+                zip::ZipArchive::new(std::io::Cursor::new(artifact.bytes.as_slice())).unwrap();
+            let mut s = String::new();
+            std::io::Read::read_to_string(
+                &mut archive.by_name("word/footnotes.xml").unwrap(),
+                &mut s,
+            )
+            .unwrap();
+            s
+        };
+        assert!(footnotes_out.contains("separator label"));
+        assert!(footnotes_out.contains("[T] Footnote body"));
+        assert!(footnotes_out.contains("> [T] Footnote body </w:t>"));
     }
 
     #[test]
