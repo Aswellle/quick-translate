@@ -1,6 +1,7 @@
 // PPTX 适配器：按演示文稿关系顺序读取幻灯片 XML，仅写回 <a:t> 文本节点。
-// 除幻灯片外，还翻译演讲者备注正文与母版/版式非占位固定文字；主题、形状几何、
-// 动画、关系、媒体、批注与 SmartArt 等其余部件原样保留。
+// 除幻灯片外，还翻译演讲者备注正文、母版/版式非占位固定文字、传统/现代批注
+// 与批注回复；主题、形状几何、动画、关系、媒体、批注作者列表与 SmartArt 等
+// 其余部件原样保留。
 
 use std::collections::{HashMap, HashSet};
 
@@ -38,6 +39,7 @@ enum PptPartKind {
     Slide,
     Notes,
     MasterOrLayout,
+    Comment,
 }
 
 #[derive(Default)]
@@ -46,6 +48,16 @@ struct SpFrame {
     body_ph: bool,
     in_nv_sp_pr: bool,
     in_tx_body: bool,
+}
+
+// 批注正文提取状态：传统批注 <p:cm> 的正文在直接子元素 <p:text>（纯文本）；
+// 现代批注 <p188:cm> 与回复在 <txBody><a:p>…<a:t> 中（DrawingML 段落）；
+// 线程批注 <threadedComment> 若带 <text> 纯文本子元素同样处理。
+// 位置、作者、时间、状态属性以及回复列表以外的元数据都不触碰。
+struct CommentItem {
+    item_depth: usize,
+    plain_text_depth: Option<usize>,
+    tx_body_depth: usize,
 }
 
 struct SlideExtractor<'a> {
@@ -59,6 +71,7 @@ struct SlideExtractor<'a> {
     fields: usize,
     sp_stack: Vec<SpFrame>,
     xml_depth: usize,
+    comment_items: Vec<CommentItem>,
 }
 
 impl<'a> SlideExtractor<'a> {
@@ -74,6 +87,7 @@ impl<'a> SlideExtractor<'a> {
             fields: 0,
             sp_stack: Vec::new(),
             xml_depth: 0,
+            comment_items: Vec::new(),
         }
     }
 
@@ -88,6 +102,7 @@ impl<'a> SlideExtractor<'a> {
                 .sp_stack
                 .last()
                 .is_some_and(|sp| !sp.has_ph && sp.in_tx_body),
+            PptPartKind::Comment => false,
         }
     }
 
@@ -200,6 +215,7 @@ impl<'a> SlideExtractor<'a> {
                         }
                         self.handle_drawingml_common(local, self_closing);
                     }
+                    PptPartKind::Comment => self.on_comment_start(local, self_closing),
                 }
             }
             XmlEvent::End { local, .. } => {
@@ -236,6 +252,7 @@ impl<'a> SlideExtractor<'a> {
                         }
                         self.end_drawingml_common(local);
                     }
+                    PptPartKind::Comment => self.on_comment_end(local),
                 }
             }
             XmlEvent::Text { start, end, raw } => {
@@ -263,6 +280,101 @@ impl<'a> SlideExtractor<'a> {
             para.text.push_str(&decoded);
         }
         Ok(())
+    }
+
+    fn on_comment_start(&mut self, local: String, self_closing: bool) {
+        if local == "cm" || local == "threadedComment" {
+            if self.comment_items.is_empty() && !self_closing {
+                self.comment_items.push(CommentItem {
+                    item_depth: self.xml_depth,
+                    plain_text_depth: None,
+                    tx_body_depth: 0,
+                });
+            }
+            return;
+        }
+        // 现代批注回复在 replyLst/reply 下；reply 自身的 txBody 内 <a:p> 已由
+        // tx_body_depth 覆盖，无需另建 CommentItem。
+        if local == "reply" {
+            return;
+        }
+        let Some(item) = self.comment_items.last_mut() else {
+            return;
+        };
+        if item.plain_text_depth.is_some() {
+            return;
+        }
+        if local == "text" {
+            // 批注项内的直接 <text> 子元素（传统 p:text 或线程批注的纯文本正文）。
+            if self.xml_depth == item.item_depth + 1 && !self_closing {
+                item.plain_text_depth = Some(self.xml_depth);
+                self.paras.push(ParaBuilder {
+                    table: false,
+                    in_t: true,
+                    ..Default::default()
+                });
+            }
+            return;
+        }
+        if local == "txBody" {
+            if !self_closing {
+                item.tx_body_depth += 1;
+            }
+            return;
+        }
+        if item.tx_body_depth == 0 {
+            return;
+        }
+        if local == "p" {
+            if !self_closing {
+                self.paras.push(ParaBuilder {
+                    table: false,
+                    ..Default::default()
+                });
+            }
+            return;
+        }
+        self.handle_drawingml_common(local, self_closing);
+    }
+
+    fn on_comment_end(&mut self, local: String) {
+        if local == "cm" || local == "threadedComment" {
+            if self
+                .comment_items
+                .last()
+                .is_some_and(|item| item.item_depth == self.xml_depth + 1)
+            {
+                self.comment_items.pop();
+                self.paras.clear();
+            }
+            return;
+        }
+        let Some(item) = self.comment_items.last_mut() else {
+            return;
+        };
+        if let Some(d) = item.plain_text_depth {
+            if d == self.xml_depth + 1 {
+                item.plain_text_depth = None;
+                if let Some(mut para) = self.paras.pop() {
+                    self.flush_para(&mut para);
+                }
+            }
+            return;
+        }
+        if local == "txBody" {
+            item.tx_body_depth = item.tx_body_depth.saturating_sub(1);
+            return;
+        }
+        if item.tx_body_depth == 0 {
+            return;
+        }
+        if local == "p" {
+            if let Some(mut para) = self.paras.pop() {
+                self.flush_para(&mut para);
+            }
+            return;
+        }
+        self.end_drawingml_common(local);
     }
 
     fn handle_drawingml_common(&mut self, local: String, self_closing: bool) {
@@ -411,11 +523,31 @@ fn base_dir_of(part: &str) -> &str {
     part.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("")
 }
 
-fn is_notes_part(path: &str) -> bool {
+fn classify_related_part(path: &str) -> Option<PptPartKind> {
     let file = path.rsplit('/').next().unwrap_or(path);
-    !path.contains("_rels/")
+    if !path.contains("_rels/")
         && path.starts_with("ppt/notesSlides/notesSlide")
         && file.ends_with(".xml")
+    {
+        return Some(PptPartKind::Notes);
+    }
+    if path.starts_with("ppt/comments/") && file.ends_with(".xml") {
+        // 兼容传统 comment1.xml、comment2.xml 与新版 Office 写出的
+        // modernComment_100_xxxx.xml；作者列表 commentAuthors.xml 保持原样。
+        if (file.starts_with("comment") || file.starts_with("modernComment"))
+            && file != "commentAuthors.xml"
+        {
+            return Some(PptPartKind::Comment);
+        }
+    }
+    if path.starts_with("ppt/threadedComments/")
+        && file.starts_with("threadedComment")
+        && file.ends_with(".xml")
+        && !file.starts_with("threadedCommentEx")
+    {
+        return Some(PptPartKind::Comment);
+    }
+    None
 }
 
 fn sorted_part_names(names: Vec<String>) -> Vec<String> {
@@ -443,7 +575,7 @@ fn discover_pptx_parts(
         .collect();
     let mut seen: HashSet<String> = slides.iter().cloned().collect();
 
-    // 1) 从每张幻灯片的关系文件解析其演讲者备注部件（保持幻灯片顺序）。
+    // 1) 从每张幻灯片的关系文件解析其演讲者备注与批注部件（保持幻灯片顺序）。
     let rels_paths: Vec<String> = slides
         .iter()
         .map(|s| rels_path_for(s))
@@ -466,23 +598,33 @@ fn discover_pptx_parts(
             if !existing.contains(path.as_str()) || seen.contains(&path) {
                 continue;
             }
-            if is_notes_part(&path) {
+            if let Some(kind) = classify_related_part(&path) {
                 seen.insert(path.clone());
-                discovered.push((path, PptPartKind::Notes));
+                discovered.push((path, kind));
             }
         }
     }
 
-    // 2) 兜底：未写 slide rels 但存在备注部件时按编号补齐。
+    // 2) 兜底：某些非标准生成器未写 slide rels 但存在备注/批注部件时，按编号补齐。
     let mut extra_notes = Vec::new();
+    let mut extra_comments = Vec::new();
     for name in existing.iter() {
-        if !seen.contains(*name) && is_notes_part(name) {
-            extra_notes.push((*name).to_string());
+        if seen.contains(*name) {
+            continue;
+        }
+        match classify_related_part(name) {
+            Some(PptPartKind::Notes) => extra_notes.push((*name).to_string()),
+            Some(PptPartKind::Comment) => extra_comments.push((*name).to_string()),
+            _ => {}
         }
     }
-    for path in sorted_part_names(extra_notes) {
+    for path in sorted_part_names(extra_notes)
+        .into_iter()
+        .chain(sorted_part_names(extra_comments))
+    {
         if seen.insert(path.clone()) {
-            discovered.push((path, PptPartKind::Notes));
+            let kind = classify_related_part(&path).unwrap();
+            discovered.push((path, kind));
         }
     }
 
@@ -562,7 +704,7 @@ impl DocumentAdapter for PptxAdapter {
         }
         warnings.push(DocumentWarning::new(
             "pptx_layout_reflow",
-            "翻译幻灯片形状与表格文字、演讲者备注及母版与版式非占位固定文字；批注、SmartArt、主题、几何、动画、媒体与母版占位提示保持原样，译文过长可能溢出文本框或备注页",
+            "翻译幻灯片形状与表格文字、演讲者备注、母版与版式非占位固定文字及批注与回复；SmartArt、主题、几何、动画、媒体与母版占位提示保持原样，译文过长可能溢出文本框或备注页",
         ));
         let mut caps = base_capabilities(
             "pptx",
@@ -578,13 +720,14 @@ impl DocumentAdapter for PptxAdapter {
             "表格文本".to_string(),
             "演讲者备注".to_string(),
             "母版/版式非占位固定文字".to_string(),
+            "传统与现代批注及回复".to_string(),
         ];
         caps.skipped_parts = vec![
             "母版占位提示文字与主题".to_string(),
             "页码/日期等域文本".to_string(),
             "几何与动画".to_string(),
             "图片与媒体".to_string(),
-            "批注与 SmartArt 文字".to_string(),
+            "SmartArt 文字".to_string(),
             "图表文字".to_string(),
         ];
         Ok(AdapterAnalysis {
@@ -733,6 +876,60 @@ mod tests {
         assert_eq!(t, theme);
     }
 
+    #[test]
+    fn pptx_dedupes_shared_comment_parts_and_handles_strict_custom_prefixes() {
+        let p_ns = "http://purl.oclc.org/ooxml/presentationml/main";
+        let a_ns = "http://purl.oclc.org/ooxml/drawingml/main";
+        let slide1 = format!(
+            r#"<pres:sld xmlns:pres="{p_ns}" xmlns:draw="{a_ns}"><pres:cSld><pres:spTree><pres:sp><pres:txBody><draw:p><draw:r><draw:t>Strict slide</draw:t></draw:r></draw:p></pres:txBody></pres:sp></pres:spTree></pres:cSld></pres:sld>"#
+        );
+        let slide2 = slide1.replace("Strict slide", "Second slide");
+        let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="../comments/comment1.xml"/>
+<Relationship Id="rId8" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide2.xml"/>
+</Relationships>"#;
+        let comment = r#"<legacy:cmLst xmlns:legacy="http://purl.oclc.org/ooxml/presentationml/main"><legacy:cm idx="1" authorId="0"><legacy:text>Shared comment</legacy:text></legacy:cm></legacy:cmLst>"#;
+        let notes2 = r#"<pres:notes xmlns:pres="http://purl.oclc.org/ooxml/presentationml/main" xmlns:draw="http://purl.oclc.org/ooxml/drawingml/main"><pres:cSld><pres:spTree><pres:sp><pres:nvSpPr><pres:nvPr><pres:ph type="body"/></pres:nvPr></pres:nvSpPr><pres:txBody><draw:p><draw:r><draw:t>Strict note body</draw:t></draw:r></draw:p></pres:txBody></pres:sp></pres:spTree></pres:cSld></pres:notes>"#;
+        let bytes = build_pptx(
+            &[
+                ("ppt/slides/slide1.xml", &slide1),
+                ("ppt/slides/slide2.xml", &slide2),
+            ],
+            &[
+                ("ppt/slides/_rels/slide1.xml.rels", rels.as_bytes()),
+                ("ppt/slides/_rels/slide2.xml.rels", rels.as_bytes()),
+                ("ppt/comments/comment1.xml", comment.as_bytes()),
+                ("ppt/notesSlides/notesSlide2.xml", notes2.as_bytes()),
+            ],
+        );
+        let doc = StructuredDocument::analyze(&bytes, "multi-strict.pptx").unwrap();
+        let texts: Vec<&str> = doc.units.iter().map(|u| u.source_text.as_str()).collect();
+        assert_eq!(
+            texts.iter().filter(|t| **t == "Shared comment").count(),
+            1,
+            "同一批注部件被多张幻灯片引用时只翻译一次：{texts:?}"
+        );
+        assert!(texts.contains(&"Strict slide"));
+        assert!(texts.contains(&"Second slide"));
+        assert!(texts.contains(&"Strict note body"));
+        let results: Vec<_> = doc
+            .units
+            .iter()
+            .map(|u| UnitResult::done(u, format!("[译] {}", u.source_text)))
+            .collect();
+        let artifact = doc.rebuild(&results).unwrap();
+        let comment_out =
+            String::from_utf8(read_part(&artifact.bytes, "ppt/comments/comment1.xml")).unwrap();
+        assert!(comment_out.contains("[译] Shared comment"));
+        assert!(comment_out.contains("legacy:cm"));
+        let notes_out = String::from_utf8(read_part(
+            &artifact.bytes,
+            "ppt/notesSlides/notesSlide2.xml",
+        ))
+        .unwrap();
+        assert!(notes_out.contains("[译] Strict note body"));
+    }
+
     fn read_part(bytes: &[u8], name: &str) -> Vec<u8> {
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
         let mut data = Vec::new();
@@ -841,6 +1038,84 @@ mod tests {
         .unwrap();
         assert!(layout_out.contains("Master title style prompt"));
         assert!(layout_out.contains("[T] Fixed layout footer"));
+    }
+
+    #[test]
+    fn pptx_translates_legacy_modern_and_threaded_comments_preserving_authors() {
+        let slide = r#"<p:sld xmlns:p="p" xmlns:a="a"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>S</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+        let slide_rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId10" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="../comments/comment1.xml"/>
+<Relationship Id="rId11" Type="http://schemas.microsoft.com/office/2018/10/relationships/comments" Target="../comments/modernComment_100_ABC.xml"/>
+<Relationship Id="rId12" Type="http://schemas.microsoft.com/office/2018/10/relationships/threadedComment" Target="../threadedComments/threadedComment1.xml"/>
+</Relationships>"#;
+        let legacy = r#"<p:cmLst xmlns:p="p"><p:cm authorId="0" dt="2026-01-01T00:00:00" idx="1"><p:pos x="10" y="20"/><p:text>Legacy comment text</p:text></p:cm></p:cmLst>"#;
+        let modern = r#"<p188:cmLst xmlns:p188="http://schemas.microsoft.com/office/powerpoint/2018/8/main" xmlns:pc="http://schemas.microsoft.com/office/powerpoint/2013/main/command" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+<p188:cm id="{A}" authorId="{B}" created="2026-01-01T00:00:00Z" status="active">
+<pc:sldMkLst><pc:docMk/><pc:sldMk cId="123" sldId="256"/></pc:sldMkLst>
+<p188:pos x="100" y="200"/>
+<p188:replyLst><p188:reply id="{C}" authorId="{D}" created="2026-01-02T00:00:00Z"><p188:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Modern reply body</a:t></a:r></a:p></p188:txBody></p188:reply></p188:replyLst>
+<p188:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Modern main body</a:t></a:r></a:p><a:p><a:fld type="slidenum"><a:t>5</a:t></a:fld></a:p></p188:txBody>
+</p188:cm>
+</p188:cmLst>"#;
+        let threaded = r#"<threadedComments xmlns="http://schemas.microsoft.com/office/2017/10/threadedcomments"><threadedComment id="{TC}" personId="{P}" dT="2026-01-03T00:00:00Z" ref="A1"><text>Threaded body</text></threadedComment></threadedComments>"#;
+        let authors = br#"<p:cmAuthorLst xmlns:p="p"><p:cmAuthor id="0" name="Author Name" initials="AN" lastIdx="1"/></p:cmAuthorLst>"#;
+        let authors2 = br#"<p188:authorLst xmlns:p188="http://schemas.microsoft.com/office/powerpoint/2018/8/main"><p188:author id="{B}" name="Modern Author"/></p188:authorLst>"#;
+        let bytes = build_pptx(
+            &[("ppt/slides/slide1.xml", slide)],
+            &[
+                ("ppt/slides/_rels/slide1.xml.rels", slide_rels.as_bytes()),
+                ("ppt/comments/comment1.xml", legacy.as_bytes()),
+                ("ppt/comments/modernComment_100_ABC.xml", modern.as_bytes()),
+                (
+                    "ppt/threadedComments/threadedComment1.xml",
+                    threaded.as_bytes(),
+                ),
+                ("ppt/comments/commentAuthors.xml", authors),
+                ("ppt/authors.xml", authors2),
+            ],
+        );
+        let doc = StructuredDocument::analyze(&bytes, "comments.pptx").unwrap();
+        let texts: Vec<&str> = doc.units.iter().map(|u| u.source_text.as_str()).collect();
+        assert!(texts.contains(&"Legacy comment text"), "{texts:?}");
+        assert!(texts.contains(&"Modern main body"), "{texts:?}");
+        assert!(texts.contains(&"Modern reply body"), "{texts:?}");
+        assert!(texts.contains(&"Threaded body"), "{texts:?}");
+        assert!(!texts.contains(&"5"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("Author")), "{texts:?}");
+
+        for part in [
+            "ppt/comments/comment1.xml",
+            "ppt/comments/modernComment_100_ABC.xml",
+            "ppt/threadedComments/threadedComment1.xml",
+        ] {
+            let p = doc.manifest.parts.iter().find(|p| p.path == part).unwrap();
+            assert_eq!(p.role, "pptx_xml_text");
+        }
+
+        let results: Vec<_> = doc
+            .units
+            .iter()
+            .map(|u| UnitResult::done(u, format!("译:{}", u.source_text)))
+            .collect();
+        let artifact = doc.rebuild(&results).unwrap();
+        assert_eq!(
+            read_part(&artifact.bytes, "ppt/comments/commentAuthors.xml"),
+            authors
+        );
+        assert_eq!(read_part(&artifact.bytes, "ppt/authors.xml"), authors2);
+        let modern_out = String::from_utf8(read_part(
+            &artifact.bytes,
+            "ppt/comments/modernComment_100_ABC.xml",
+        ))
+        .unwrap();
+        assert!(modern_out.contains("译:Modern main body"));
+        assert!(modern_out.contains("译:Modern reply body"));
+        assert!(modern_out.contains("<a:t>5</a:t>"));
+        assert!(modern_out.contains(r#"status="active""#));
+        let legacy_out =
+            String::from_utf8(read_part(&artifact.bytes, "ppt/comments/comment1.xml")).unwrap();
+        assert!(legacy_out.contains("<p:text>译:Legacy comment text</p:text>"));
+        assert!(legacy_out.contains("<p:pos x=\"10\" y=\"20\"/>"));
     }
 
     #[test]
