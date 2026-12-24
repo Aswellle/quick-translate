@@ -244,6 +244,116 @@ fn pdf_has_signature(doc: &Document) -> bool {
     })
 }
 
+fn deref_object<'a>(doc: &'a Document, obj: &'a Object) -> &'a Object {
+    match obj {
+        Object::Reference(id) => doc.get_object(*id).unwrap_or(obj),
+        other => other,
+    }
+}
+
+fn deref_stream<'a>(doc: &'a Document, obj: &'a Object) -> Option<&'a Stream> {
+    match deref_object(doc, obj) {
+        Object::Stream(stream) => Some(stream),
+        _ => None,
+    }
+}
+
+fn xmp_pdfaid_value(xmp: &str, field: &str) -> Option<String> {
+    let needle = format!("pdfaid:{field}");
+    let mut search = 0usize;
+    while let Some(rel) = xmp[search..].find(&needle) {
+        let after_key = search + rel + needle.len();
+        let rest = xmp[after_key..].trim_start();
+        let value = if let Some(after_eq) = rest.strip_prefix('=') {
+            let after_eq = after_eq.trim_start();
+            match after_eq.chars().next() {
+                Some(q @ ('"' | '\'')) => after_eq[q.len_utf8()..].split(q).next(),
+                Some(_) => after_eq
+                    .split(|c: char| c.is_whitespace() || matches!(c, '/' | '>' | '<'))
+                    .next(),
+                None => None,
+            }
+        } else if let Some(after_gt) = rest.strip_prefix('>') {
+            after_gt.split('<').next()
+        } else {
+            None
+        };
+        if let Some(raw) = value {
+            let cleaned = raw.trim();
+            if !cleaned.is_empty()
+                && cleaned.len() <= 8
+                && cleaned.chars().all(|c| c.is_ascii_alphanumeric())
+            {
+                return Some(cleaned.to_string());
+            }
+        }
+        search = after_key;
+    }
+    None
+}
+
+/// 检测 PDF/A 归档声明：XMP `pdfaid:part`/`conformance` 或 Catalog
+/// `OutputIntents` 中的 `GTS_PDFA1` 输出意图。返回用于警告文案的描述片段。
+fn pdf_archive_descriptor(doc: &Document) -> Option<String> {
+    let catalog = doc.catalog().ok()?;
+    let mut part: Option<String> = None;
+    let mut conformance: Option<String> = None;
+    if let Ok(meta) = catalog.get(b"Metadata") {
+        if let Some(stream) = deref_stream(doc, meta) {
+            if let Some(xmp) = stream_text_lossy(stream) {
+                part = xmp_pdfaid_value(&xmp, "part")
+                    .filter(|value| matches!(value.as_str(), "1" | "2" | "3" | "4"));
+                conformance = xmp_pdfaid_value(&xmp, "conformance")
+                    .filter(|value| matches!(value.as_str(), "A" | "B" | "U"));
+            }
+        }
+    }
+    let has_output_intent = catalog
+        .get(b"OutputIntents")
+        .ok()
+        .map(|obj| deref_object(doc, obj))
+        .is_some_and(|obj| match obj {
+            Object::Array(items) => items.iter().any(|item| match deref_object(doc, item) {
+                Object::Dictionary(dict) => {
+                    matches!(
+                        dict.get(b"S").map(|s| deref_object(doc, s)),
+                        Ok(Object::Name(name)) if name.as_slice() == b"GTS_PDFA1"
+                    )
+                }
+                _ => false,
+            }),
+            _ => false,
+        });
+    if let Some(part) = part {
+        let mut descriptor = format!("PDF/A-{part}");
+        if let Some(conformance) = conformance {
+            descriptor.push_str(&conformance);
+        }
+        return Some(format!("{descriptor} 归档格式"));
+    }
+    if has_output_intent {
+        return Some("PDF/A 归档（GTS_PDFA1 输出意图）".to_string());
+    }
+    None
+}
+
+fn pdf_is_tagged(doc: &Document, catalog: &Dictionary) -> bool {
+    let has_struct_root = catalog
+        .get(b"StructTreeRoot")
+        .ok()
+        .is_some_and(|obj| !matches!(deref_object(doc, obj), Object::Null));
+    let marked = catalog
+        .get(b"MarkInfo")
+        .ok()
+        .map(|obj| deref_object(doc, obj))
+        .and_then(|obj| match obj {
+            Object::Dictionary(dict) => dict.get(b"Marked").ok(),
+            _ => None,
+        })
+        .is_some_and(|obj| matches!(deref_object(doc, obj), Object::Boolean(true)));
+    has_struct_root || marked
+}
+
 fn format_page_list(pages: &[usize]) -> String {
     const MAX_LISTED: usize = 12;
     if pages.len() <= MAX_LISTED {
@@ -3043,6 +3153,11 @@ impl DocumentAdapter for PdfAdapter {
         let mut text_only_pages = 0usize;
         let mut mixed_page_nums: Vec<usize> = Vec::new();
         let signed = pdf_has_signature(&doc);
+        let archive_descriptor = pdf_archive_descriptor(&doc);
+        let tagged = doc
+            .catalog()
+            .ok()
+            .is_some_and(|catalog| pdf_is_tagged(&doc, catalog));
         let mut image_scan = ImageScanState::default();
         for (page_num, page_id) in &pages {
             let content = page_content(&doc, *page_id)?;
@@ -3151,6 +3266,21 @@ impl DocumentAdapter for PdfAdapter {
                     mixed_page_nums.len(),
                     format_page_list(&mixed_page_nums)
                 ),
+            ));
+        }
+        if let Some(archive) = archive_descriptor {
+            warnings.push(DocumentWarning::new(
+                "pdf_archive_conformance_risk",
+                format!(
+                    "检测到 {}；导出会写回译文并可能替换字体，PDF/A 归档一致性可能失效，请保留原件并在导出后用 PDF/A 校验器复核",
+                    archive
+                ),
+            ));
+        }
+        if tagged {
+            warnings.push(DocumentWarning::new(
+                "pdf_tagged_structure_preserved",
+                "检测到 Tagged PDF 逻辑结构（StructTreeRoot/MarkInfo）；导出会保留原结构对象，但不会重建标记内容与 StructTree 映射，译文与原标记的对应关系、阅读顺序和无障碍语义可能变化",
             ));
         }
         if signed {
@@ -3864,6 +3994,7 @@ impl DocumentAdapter for PdfAdapter {
             b"StructTreeRoot",
             b"MarkInfo",
             b"Metadata",
+            b"OutputIntents",
             b"Lang",
         ] {
             let a = catalog_orig.get(key).ok();
@@ -4142,6 +4273,153 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.code == "pdf_signature_detected"));
+    }
+
+    #[test]
+    fn pdf_reports_pdfa_warning_from_xmp_and_output_intent_and_allows_export() {
+        use lopdf::{Dictionary, Object, Stream, StringFormat};
+
+        let pdf = build_pdf("BT /F1 12 Tf 72 720 Td (Archive Hello) Tj ET");
+        let mut doc = lopdf::Document::load_mem(&pdf).unwrap();
+        let xmp = br#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/">
+   <pdfaid:part>2</pdfaid:part>
+   <pdfaid:conformance>B</pdfaid:conformance>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"#;
+        let mut meta_dict = Dictionary::new();
+        meta_dict.set("Type", Object::Name(b"Metadata".to_vec()));
+        meta_dict.set("Subtype", Object::Name(b"XML".to_vec()));
+        let meta_id = doc.add_object(Object::Stream(Stream::new(meta_dict, xmp.to_vec())));
+        let mut intent = Dictionary::new();
+        intent.set("Type", Object::Name(b"OutputIntent".to_vec()));
+        intent.set("S", Object::Name(b"GTS_PDFA1".to_vec()));
+        intent.set(
+            "OutputConditionIdentifier",
+            Object::String(b"sRGB".to_vec(), StringFormat::Literal),
+        );
+        let intent_id = doc.add_object(Object::Dictionary(intent));
+        {
+            let catalog = doc.catalog_mut().unwrap();
+            catalog.set("Metadata", Object::Reference(meta_id));
+            catalog.set(
+                "OutputIntents",
+                Object::Array(vec![Object::Reference(intent_id)]),
+            );
+        }
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+
+        let analyzed = StructuredDocument::analyze(&bytes, "pdfa.pdf").unwrap();
+        let archive = analyzed
+            .manifest
+            .warnings
+            .iter()
+            .find(|w| w.code == "pdf_archive_conformance_risk")
+            .expect("应提示 PDF/A 归档一致性风险");
+        assert!(
+            archive.message.contains("PDF/A-2B"),
+            "实际提示：{}",
+            archive.message
+        );
+        assert!(!analyzed
+            .manifest
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_tagged_structure_preserved"));
+
+        let results = vec![UnitResult::done(&analyzed.units[0], "Bonjour")];
+        let artifact = analyzed.rebuild(&results).unwrap();
+        assert!(artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_archive_conformance_risk"));
+        let out = lopdf::Document::load_mem(&artifact.bytes).unwrap();
+        let catalog = out.catalog().unwrap();
+        assert!(catalog.get(b"OutputIntents").is_ok());
+        assert!(catalog.get(b"Metadata").is_ok());
+    }
+
+    #[test]
+    fn pdf_detects_pdfa_from_output_intent_without_xmp() {
+        use lopdf::{Dictionary, Object, StringFormat};
+
+        let pdf = build_pdf("BT /F1 12 Tf 72 720 Td (Archive Hello) Tj ET");
+        let mut doc = lopdf::Document::load_mem(&pdf).unwrap();
+        let mut intent = Dictionary::new();
+        intent.set("Type", Object::Name(b"OutputIntent".to_vec()));
+        intent.set("S", Object::Name(b"GTS_PDFA1".to_vec()));
+        intent.set(
+            "OutputConditionIdentifier",
+            Object::String(b"sRGB".to_vec(), StringFormat::Literal),
+        );
+        let intent_id = doc.add_object(Object::Dictionary(intent));
+        doc.catalog_mut().unwrap().set(
+            "OutputIntents",
+            Object::Array(vec![Object::Reference(intent_id)]),
+        );
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+
+        let analyzed = StructuredDocument::analyze(&bytes, "pdfa-intent.pdf").unwrap();
+        let archive = analyzed
+            .manifest
+            .warnings
+            .iter()
+            .find(|w| w.code == "pdf_archive_conformance_risk")
+            .expect("应提示 PDF/A 输出意图");
+        assert!(
+            archive.message.contains("GTS_PDFA1"),
+            "实际提示：{}",
+            archive.message
+        );
+    }
+
+    #[test]
+    fn pdf_reports_tagged_structure_warning_and_preserves_structure() {
+        use lopdf::{Dictionary, Object};
+
+        let pdf = build_pdf("BT /F1 12 Tf 72 720 Td (Tagged Hello) Tj ET");
+        let mut doc = lopdf::Document::load_mem(&pdf).unwrap();
+        let mut mark = Dictionary::new();
+        mark.set("Marked", Object::Boolean(true));
+        let mut struct_root = Dictionary::new();
+        struct_root.set("Type", Object::Name(b"StructTreeRoot".to_vec()));
+        struct_root.set("K", Object::Array(Vec::new()));
+        {
+            let catalog = doc.catalog_mut().unwrap();
+            catalog.set("MarkInfo", Object::Dictionary(mark));
+            catalog.set("StructTreeRoot", Object::Dictionary(struct_root));
+        }
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+
+        let analyzed = StructuredDocument::analyze(&bytes, "tagged.pdf").unwrap();
+        assert!(analyzed
+            .manifest
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_tagged_structure_preserved"));
+        assert!(!analyzed
+            .manifest
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_archive_conformance_risk"));
+
+        let results = vec![UnitResult::done(&analyzed.units[0], "Bonjour")];
+        let artifact = analyzed.rebuild(&results).unwrap();
+        assert!(artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_tagged_structure_preserved"));
+        let out = lopdf::Document::load_mem(&artifact.bytes).unwrap();
+        let catalog = out.catalog().unwrap();
+        assert!(catalog.get(b"StructTreeRoot").is_ok());
+        assert!(catalog.get(b"MarkInfo").is_ok());
     }
 
     #[test]
