@@ -177,12 +177,337 @@ fn pdf_is_encrypted(doc: &Document) -> bool {
     doc.is_encrypted() || doc.trailer.get(b"Encrypt").is_ok()
 }
 
+/// PDF 结构保留加载与分析的对象图内存安全预算。
+///
+/// 背景（2026-12-24 实测）：NIST SP 800-53r5 PDF 文件本身只有 6.07MB，ObjStm 解压后仅
+/// 4.84MB，但 lopdf 把它展开成 58,432 个小 Dictionary 和 60,997 条索引后工作集暴涨到
+/// ~165–173MB（BTreeMap/HashMap 小对象结构性放大约 35 倍）。当进程可用内存 / Job Object
+/// commit 限额低于该峰值时，Rust 全局分配器分配失败直接 abort（Windows `0xC0000409`），
+/// 来不及转成 `Result` 错误返回给前端。
+///
+/// 因此在调用 lopdf 之前：
+/// 1. 预估对象图展开内存峰值（trailer `/Size`、ObjStm `/N`），与本进程真实可用内存/commit
+///    余量对比；余量不足时直接返回明确 `ParseFailed`，绝不进入 lopdf 分配阶段。
+/// 2. 对所有普通流（页面内容/Form/CMap/嵌入字体/CIDToGIDMap）采用有界解压
+///    （`bounded_stream_bytes`），拦截小 PDF 夹带的 FlateDecode 解压炸弹。
+const MAX_ESTIMATED_OBJECT_HEAP_BYTES: u64 = 384 * 1024 * 1024;
+/// 预估峰值与剩余可用内存的安全比例：只允许占用当前增量可用余量的 70%
+/// （headroom 已按当前进程私有 commit 扣除运行中开销，剩余 30% 留给后续分段与分析峰值）。
+const MEMORY_BUDGET_SAFETY_NUM: u64 = 70;
+const MEMORY_BUDGET_SAFETY_DEN: u64 = 100;
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn parse_dict_int(dict: &[u8], key: &[u8]) -> Option<usize> {
+    let idx = find_subslice(dict, key)?;
+    let mut i = idx + key.len();
+    while i < dict.len() && dict[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let start = i;
+    while i < dict.len() && dict[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == start {
+        return None;
+    }
+    std::str::from_utf8(&dict[start..i]).ok()?.parse().ok()
+}
+
+/// 从 trailer `/Size`（交叉引用对象号空间上界）与 ObjStm `/N` 声明值预估间接对象规模。
+///
+/// 只线性扫描原始字节，不做完整 PDF 解析，几 MB 文件耗时 <2ms、额外分配可忽略。
+fn estimate_pdf_object_count(source: &[u8]) -> usize {
+    let mut trailer_size = 0usize;
+    let mut cursor = 0usize;
+    while cursor + 5 < source.len() {
+        let Some(rel) = find_subslice(&source[cursor..], b"/Size") else {
+            break;
+        };
+        let mut i = cursor + rel + 5;
+        while i < source.len() && source[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let start = i;
+        while i < source.len() && source[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i > start {
+            if let Ok(n) = std::str::from_utf8(&source[start..i])
+                .unwrap_or("")
+                .parse::<usize>()
+            {
+                trailer_size = trailer_size.max(n);
+            }
+        }
+        cursor = i.max(cursor + 5);
+    }
+
+    // ObjStm 累加 `/N`（应对非规范文件 trailer /Size 偏小的情况）
+    let mut objstm_declared = 0usize;
+    cursor = 0;
+    while cursor + 8 < source.len() {
+        let Some(rel) = find_subslice(&source[cursor..], b" obj") else {
+            break;
+        };
+        let after_obj = cursor + rel + 4;
+        let mut i = after_obj;
+        while i < source.len() && source[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 2 >= source.len() || &source[i..i + 2] != b"<<" {
+            cursor = after_obj;
+            continue;
+        }
+        let dict_end_limit = (i + 16 * 1024).min(source.len());
+        let mut depth = 0usize;
+        let mut j = i;
+        let mut dict_end = None;
+        while j + 1 < dict_end_limit {
+            if source[j] == b'<' && source[j + 1] == b'<' {
+                depth += 1;
+                j += 2;
+                continue;
+            }
+            if source[j] == b'>' && source[j + 1] == b'>' {
+                depth = depth.saturating_sub(1);
+                j += 2;
+                if depth == 0 {
+                    dict_end = Some(j);
+                    break;
+                }
+                continue;
+            }
+            j += 1;
+        }
+        let Some(de) = dict_end else {
+            cursor = after_obj;
+            continue;
+        };
+        let dict_slice = &source[i..de];
+        let mut k = de;
+        while k < source.len() && source[k].is_ascii_whitespace() {
+            k += 1;
+        }
+        if k + 6 <= source.len() && &source[k..k + 6] == b"stream" {
+            let length_val = parse_dict_int(dict_slice, b"/Length");
+            if find_subslice(dict_slice, b"/ObjStm").is_some() {
+                if let Some(n) = parse_dict_int(dict_slice, b"/N").filter(|v| *v > 0) {
+                    objstm_declared = objstm_declared.saturating_add(n);
+                }
+            }
+            if let Some(len) = length_val.filter(|v| *v > 0) {
+                cursor = k.saturating_add(6).saturating_add(len);
+                if cursor >= source.len() {
+                    break;
+                }
+                continue;
+            }
+        }
+        cursor = de;
+    }
+    trailer_size.max(objstm_declared)
+}
+
+/// 预估 lopdf 展开 PDF 对象图所需工作集（字节）：固定开销 + 对象数结构开销 + 源字节驻留。
+///
+/// 实测校准（Job Object PeakJobMemoryUsed 峰值私有 commit）：
+/// - NIST：60,997 对象，完整分析增量 commit ≈ 175MB（不含进程基础开销）；
+/// - local_pindou_appstore：2,123 对象，完整分析增量 commit ≈ 37MB。
+///
+/// 线性拟合公式：56MB 固定对象图/解码器骨架 + 对象数 × 1,900 字节。
+/// NIST 估 ≈ 166MB、2,123 对象估 ≈ 60MB（对中小文件略保守，对 NIST 略保守，不会误杀正常内存下的文档）。
+fn estimate_pdf_load_bytes(source: &[u8]) -> u64 {
+    const FIXED_LOAD_OVERHEAD: u64 = 56 * 1024 * 1024;
+    const BYTES_PER_OBJECT: u64 = 1_900;
+    FIXED_LOAD_OVERHEAD.saturating_add(estimate_pdf_object_count(source) as u64 * BYTES_PER_OBJECT)
+}
+
+/// 当前进程可用于 PDF 加载的剩余内存余量（字节）。
+///
+/// Windows：取系统可用 commit（`GlobalMemoryStatusEx` 的 `ullAvailPageFile`）与当前进程所在
+/// Job Object 的内存限额剩余（若受限，按当前私有 commit `PagefileUsage` 扣减）中的较小值。
+/// 非 Windows：返回 None，仅用绝对上限 MAX_ESTIMATED_OBJECT_HEAP_BYTES 兜底。
+#[cfg(windows)]
+fn available_pdf_memory_headroom() -> Option<u64> {
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct MemoryStatusEx {
+        dwLength: u32,
+        dwMemoryLoad: u32,
+        ullTotalPhys: u64,
+        ullAvailPhys: u64,
+        ullTotalPageFile: u64,
+        ullAvailPageFile: u64,
+        ullTotalVirtual: u64,
+        ullAvailVirtual: u64,
+        ullAvailExtendedVirtual: u64,
+    }
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct JobBasicLimit {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+    #[repr(C)]
+    struct IoCounters {
+        counters: [u64; 6],
+    }
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct JobExtendedLimit {
+        basic: JobBasicLimit,
+        io: IoCounters,
+        ProcessMemoryLimit: usize,
+        JobMemoryLimit: usize,
+        PeakProcessMemoryUsed: usize,
+        PeakJobMemoryUsed: usize,
+    }
+    #[repr(C)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool: usize,
+        quota_paged_pool: usize,
+        quota_peak_non_paged: usize,
+        quota_non_paged: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(buf: *mut MemoryStatusEx) -> i32;
+        fn QueryInformationJobObject(
+            hjob: *mut core::ffi::c_void,
+            info_class: i32,
+            info: *mut core::ffi::c_void,
+            info_len: u32,
+            return_len: *mut u32,
+        ) -> i32;
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut core::ffi::c_void,
+            counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+
+    let mut m = MemoryStatusEx {
+        dwLength: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dwMemoryLoad: 0,
+        ullTotalPhys: 0,
+        ullAvailPhys: 0,
+        ullTotalPageFile: 0,
+        ullAvailPageFile: 0,
+        ullTotalVirtual: 0,
+        ullAvailVirtual: 0,
+        ullAvailExtendedVirtual: 0,
+    };
+    let mut sys_avail_commit = None;
+    if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 && m.ullAvailPageFile > 0 {
+        sys_avail_commit = Some(m.ullAvailPageFile);
+    }
+
+    let mut job_headroom = None;
+    unsafe {
+        let mut j = std::mem::zeroed::<JobExtendedLimit>();
+        let size = std::mem::size_of::<JobExtendedLimit>() as u32;
+        if QueryInformationJobObject(
+            std::ptr::null_mut(),
+            9,
+            &mut j as *mut _ as *mut core::ffi::c_void,
+            size,
+            std::ptr::null_mut(),
+        ) != 0
+        {
+            const LIMIT_PROCESS_MEMORY: u32 = 0x0100;
+            const LIMIT_JOB_MEMORY: u32 = 0x0200;
+            let pmc_limit = (j.basic.limit_flags & LIMIT_PROCESS_MEMORY != 0)
+                .then_some(j.ProcessMemoryLimit as u64)
+                .filter(|v| *v > 0);
+            let job_limit = (j.basic.limit_flags & LIMIT_JOB_MEMORY != 0)
+                .then_some(j.JobMemoryLimit as u64)
+                .filter(|v| *v > 0);
+            let effective_limit = match (pmc_limit, job_limit) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
+            if let Some(limit) = effective_limit {
+                let mut pmc = std::mem::zeroed::<ProcessMemoryCounters>();
+                pmc.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+                let mut used = 0u64;
+                if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 {
+                    used = pmc.pagefile_usage as u64;
+                }
+                job_headroom = Some(limit.saturating_sub(used));
+            }
+        }
+    }
+
+    match (sys_avail_commit, job_headroom) {
+        (Some(sys), Some(job)) => Some(sys.min(job)),
+        (Some(sys), None) => Some(sys),
+        (None, job) => job,
+    }
+}
+
+#[cfg(not(windows))]
+fn available_pdf_memory_headroom() -> Option<u64> {
+    None
+}
+
+fn check_pdf_memory_budget(source: &[u8]) -> Result<(), AdapterError> {
+    check_pdf_memory_budget_with(source, available_pdf_memory_headroom(), None)
+}
+
+/// 可注入内存余量与预估峰值的纯函数核心，便于单元测试模拟任意低内存环境。
+fn check_pdf_memory_budget_with(
+    source: &[u8],
+    headroom: Option<u64>,
+    estimated_override: Option<u64>,
+) -> Result<(), AdapterError> {
+    let estimated = estimated_override.unwrap_or_else(|| estimate_pdf_load_bytes(source));
+    let allowed_by_cap = MAX_ESTIMATED_OBJECT_HEAP_BYTES;
+    let allowed_by_system =
+        headroom.map(|h| h * MEMORY_BUDGET_SAFETY_NUM / MEMORY_BUDGET_SAFETY_DEN);
+    let limit = match allowed_by_system {
+        Some(sys_limit) => allowed_by_cap.min(sys_limit),
+        None => allowed_by_cap,
+    };
+    if estimated > limit {
+        let est_mb = estimated.div_ceil(1024 * 1024);
+        let budget_mb = limit.div_ceil(1024 * 1024);
+        return Err(AdapterError::ParseFailed(format!(
+            "该 PDF 内部对象规模过大，解析预计需要约 {} MB 内存，超过当前安全可用预算（约 {} MB）；为避免内存耗尽导致程序崩溃已停止加载，请关闭其他占用内存的大型应用后重试，或将文档拆分后导入",
+            est_mb, budget_mb
+        )));
+    }
+    Ok(())
+}
+
 fn load_pdf(source: &[u8]) -> Result<Document, AdapterError> {
     if !source.starts_with(b"%PDF-") {
         return Err(AdapterError::MalformedArchive(
             "不是有效的 PDF 文件".to_string(),
         ));
     }
+    check_pdf_memory_budget(source)?;
     let loaded = catch_unwind(AssertUnwindSafe(|| Document::load_mem(source)));
     match loaded {
         Ok(Ok(doc)) => Ok(doc),
@@ -4187,6 +4512,61 @@ mod tests {
         let op = orig_doc.get_dictionary(orig_doc.get_pages()[&1]).unwrap();
         let np = new_doc.get_dictionary(new_doc.get_pages()[&1]).unwrap();
         assert_eq!(op.get(b"MediaBox").unwrap(), np.get(b"MediaBox").unwrap());
+    }
+
+    #[test]
+    fn pdf_memory_budget_rejects_when_headroom_is_too_small() {
+        // 构造 trailer /Size = 61000 的对象规模（与实测 NIST /Size=60998 同级）。
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        pdf.extend_from_slice(b"trailer\n<< /Root 1 0 R /Size 61000 >>\nstartxref\n9\n%%EOF\n");
+        let estimated = super::estimate_pdf_load_bytes(&pdf);
+        assert_eq!(super::estimate_pdf_object_count(&pdf), 61_000);
+        assert!(
+            estimated > 150 * 1024 * 1024,
+            "6.1 万对象预估内存应超过 150MB（模型估值约 {}MB）",
+            estimated / 1048576
+        );
+
+        // 正常可用内存充足（如 8GB commit 余量）：内存预算放行（交由后续 2 万单元等业务上限判断）。
+        assert!(
+            super::check_pdf_memory_budget_with(&pdf, Some(8 * 1024 * 1024 * 1024), None).is_ok()
+        );
+
+        // Job Object / 系统可用内存受限（例如 160MB 余量，安全预算 55% = 88MB）：在加载前拒绝，
+        // 绝不进入 lopdf 分配对象图，因此不会触发分配失败 abort。
+        let err =
+            super::check_pdf_memory_budget_with(&pdf, Some(160 * 1024 * 1024), None).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("解析预计需要约"), "实际错误：{}", msg);
+        assert!(
+            msg.contains("为避免内存耗尽导致程序崩溃已停止加载"),
+            "实际错误：{}",
+            msg
+        );
+        assert!(msg.contains("拆分后导入"), "实际错误：{}", msg);
+
+        // 非 Windows 无系统余量查询（None）：绝对对象图预算 384MB 仍生效。
+        let huge = super::check_pdf_memory_budget_with(&pdf, None, Some(500 * 1024 * 1024));
+        assert!(huge.is_err());
+        assert!(super::check_pdf_memory_budget_with(&pdf, None, Some(100 * 1024 * 1024)).is_ok());
+    }
+
+    #[test]
+    fn pdf_memory_budget_counts_objstm_declared_n() {
+        let pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /ObjStm /N 65000 /First 100 /Length 200 >>\nstream\nxxxxxxxxxx\nendstream\nendobj\n";
+        assert_eq!(super::estimate_pdf_object_count(pdf), 65_000);
+        // 小 N 不应误伤普通小 PDF
+        let small =
+            super::estimate_pdf_object_count(&build_pdf("BT /F1 12 Tf 72 720 Td (Hi) Tj ET"));
+        assert!(small < 100, "普通单页 PDF 对象规模应很小，实际 {}", small);
+    }
+
+    #[test]
+    fn pdf_analyze_still_succeeds_with_normal_memory_budget() {
+        // 确认预检不阻断正常小文件（默认系统余量路径 + load_pdf）。
+        let pdf = build_pdf("BT /F1 12 Tf 72 720 Td (Normal memory) Tj ET");
+        let doc = StructuredDocument::analyze(&pdf, "normal.pdf").unwrap();
+        assert_eq!(doc.units[0].source_text, "Normal memory");
     }
 
     #[test]
