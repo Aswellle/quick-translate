@@ -1,7 +1,7 @@
 // PPTX 适配器：按演示文稿关系顺序读取幻灯片 XML，仅写回 <a:t> 文本节点。
 // 除幻灯片外，还翻译演讲者备注正文、母版/版式非占位固定文字、传统/现代批注
-// 与批注回复；主题、形状几何、动画、关系、媒体、批注作者列表与 SmartArt 等
-// 其余部件原样保留。
+// 与 SmartArt 数据模型文字；主题、形状几何、动画、关系、媒体、批注作者列表
+// 与 SmartArt 绘制缓存等其余部件原样保留。
 
 use std::collections::{HashMap, HashSet};
 
@@ -40,6 +40,7 @@ enum PptPartKind {
     Notes,
     MasterOrLayout,
     Comment,
+    SmartArt,
 }
 
 #[derive(Default)]
@@ -70,6 +71,7 @@ struct SlideExtractor<'a> {
     paras: Vec<ParaBuilder>,
     fields: usize,
     sp_stack: Vec<SpFrame>,
+    dgm_t_depth: usize,
     xml_depth: usize,
     comment_items: Vec<CommentItem>,
 }
@@ -86,6 +88,7 @@ impl<'a> SlideExtractor<'a> {
             paras: Vec::new(),
             fields: 0,
             sp_stack: Vec::new(),
+            dgm_t_depth: 0,
             xml_depth: 0,
             comment_items: Vec::new(),
         }
@@ -102,7 +105,7 @@ impl<'a> SlideExtractor<'a> {
                 .sp_stack
                 .last()
                 .is_some_and(|sp| !sp.has_ph && sp.in_tx_body),
-            PptPartKind::Comment => false,
+            PptPartKind::Comment | PptPartKind::SmartArt => false,
         }
     }
 
@@ -216,6 +219,36 @@ impl<'a> SlideExtractor<'a> {
                         self.handle_drawingml_common(local, self_closing);
                     }
                     PptPartKind::Comment => self.on_comment_start(local, self_closing),
+                    PptPartKind::SmartArt => {
+                        if local == "t" {
+                            if self.dgm_t_depth == 0 {
+                                // <dgm:t> 是文本容器，本地名也是 t；真正的 <a:t> 位于 <a:p> 内。
+                                if !self_closing {
+                                    self.dgm_t_depth = 1;
+                                }
+                            } else {
+                                // 内层 <a:t>：计入深度以保持 </a:t> 与 </dgm:t> 严格配对。
+                                if !self_closing {
+                                    self.dgm_t_depth += 1;
+                                }
+                                self.handle_drawingml_common(local, self_closing);
+                            }
+                            return Ok(());
+                        }
+                        if self.dgm_t_depth == 0 {
+                            return Ok(());
+                        }
+                        if local == "p" {
+                            if !self_closing {
+                                self.paras.push(ParaBuilder {
+                                    table: self.table_depth > 0,
+                                    ..Default::default()
+                                });
+                            }
+                            return Ok(());
+                        }
+                        self.handle_drawingml_common(local, self_closing);
+                    }
                 }
             }
             XmlEvent::End { local, .. } => {
@@ -253,13 +286,36 @@ impl<'a> SlideExtractor<'a> {
                         self.end_drawingml_common(local);
                     }
                     PptPartKind::Comment => self.on_comment_end(local),
+                    PptPartKind::SmartArt => {
+                        if local == "p" {
+                            if self.dgm_t_depth > 0 {
+                                if let Some(mut para) = self.paras.pop() {
+                                    self.flush_para(&mut para);
+                                }
+                            }
+                            return Ok(());
+                        }
+                        if local == "t" {
+                            if self.dgm_t_depth > 0 {
+                                self.dgm_t_depth -= 1;
+                                self.end_drawingml_common(local);
+                            }
+                            return Ok(());
+                        }
+                        if self.dgm_t_depth > 0 {
+                            self.end_drawingml_common(local);
+                        }
+                    }
                 }
             }
             XmlEvent::Text { start, end, raw } => {
                 if self.skip_depth > 0 {
                     return Ok(());
                 }
-                self.collect_t_text(start, end, raw)?;
+                match self.kind {
+                    PptPartKind::SmartArt if self.dgm_t_depth == 0 => return Ok(()),
+                    _ => self.collect_t_text(start, end, raw)?,
+                }
             }
             XmlEvent::CData { .. } => {}
         }
@@ -650,6 +706,20 @@ fn discover_pptx_parts(
         }
     }
 
+    // 4) SmartArt 数据模型（ppt/diagrams/data*.xml）；drawing*.xml 绘制缓存保持原样。
+    let mut diagrams = Vec::new();
+    for name in existing.iter() {
+        let file = name.rsplit('/').next().unwrap_or(name);
+        if name.starts_with("ppt/diagrams/") && file.starts_with("data") && file.ends_with(".xml") {
+            diagrams.push((*name).to_string());
+        }
+    }
+    for path in sorted_part_names(diagrams) {
+        if seen.insert(path.clone()) {
+            discovered.push((path, PptPartKind::SmartArt));
+        }
+    }
+
     Ok(discovered)
 }
 
@@ -665,6 +735,7 @@ impl DocumentAdapter for PptxAdapter {
         let kinds: HashMap<&str, PptPartKind> =
             discovered.iter().map(|(p, k)| (p.as_str(), *k)).collect();
         let mut has_vba = false;
+        let mut has_smartart_drawing_cache = false;
         for p in &mut parts {
             if kinds.contains_key(p.path.as_str()) {
                 p.role = "pptx_xml_text".to_string();
@@ -673,6 +744,9 @@ impl DocumentAdapter for PptxAdapter {
             }
             if p.path.ends_with("vbaProject.bin") {
                 has_vba = true;
+            }
+            if p.path.starts_with("ppt/diagrams/drawing") && p.path.ends_with(".xml") {
+                has_smartart_drawing_cache = true;
             }
         }
         let part_names: Vec<String> = discovered.iter().map(|(p, _)| p.clone()).collect();
@@ -696,6 +770,12 @@ impl DocumentAdapter for PptxAdapter {
                 "页码/日期等域文本保持原样，不参与翻译",
             ));
         }
+        if has_smartart_drawing_cache {
+            warnings.push(DocumentWarning::new(
+                "pptx_smartart_cache_preserved",
+                "SmartArt 文字已按数据模型翻译；其 drawing 缓存绘制副本保持原样，PowerPoint 打开时会自动刷新，个别预览工具在刷新前可能仍显示缓存旧文字",
+            ));
+        }
         if has_vba {
             warnings.push(DocumentWarning::new(
                 "pptx_macros_preserved",
@@ -704,7 +784,7 @@ impl DocumentAdapter for PptxAdapter {
         }
         warnings.push(DocumentWarning::new(
             "pptx_layout_reflow",
-            "翻译幻灯片形状与表格文字、演讲者备注、母版与版式非占位固定文字及批注与回复；SmartArt、主题、几何、动画、媒体与母版占位提示保持原样，译文过长可能溢出文本框或备注页",
+            "翻译幻灯片形状与表格文字、演讲者备注、母版与版式非占位固定文字、批注及 SmartArt 文字；主题、几何、动画、媒体、母版占位提示与图表保持原样，译文过长可能溢出文本框或备注页",
         ));
         let mut caps = base_capabilities(
             "pptx",
@@ -721,13 +801,13 @@ impl DocumentAdapter for PptxAdapter {
             "演讲者备注".to_string(),
             "母版/版式非占位固定文字".to_string(),
             "传统与现代批注及回复".to_string(),
+            "SmartArt 文字".to_string(),
         ];
         caps.skipped_parts = vec![
             "母版占位提示文字与主题".to_string(),
             "页码/日期等域文本".to_string(),
             "几何与动画".to_string(),
             "图片与媒体".to_string(),
-            "SmartArt 文字".to_string(),
             "图表文字".to_string(),
         ];
         Ok(AdapterAnalysis {
@@ -1116,6 +1196,76 @@ mod tests {
             String::from_utf8(read_part(&artifact.bytes, "ppt/comments/comment1.xml")).unwrap();
         assert!(legacy_out.contains("<p:text>译:Legacy comment text</p:text>"));
         assert!(legacy_out.contains("<p:pos x=\"10\" y=\"20\"/>"));
+    }
+
+    #[test]
+    fn pptx_translates_smartart_data_text_and_preserves_drawing_cache_and_props() {
+        let slide = r#"<p:sld xmlns:p="p" xmlns:a="a" xmlns:dgm="d" xmlns:r="r"><p:cSld><p:spTree><p:graphicFrame><a:graphic><a:graphicData><dgm:relIds r:dm="rId4"/></a:graphicData></a:graphic></p:graphicFrame></p:spTree></p:cSld></p:sld>"#;
+        let slide_rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/diagramData" Target="../diagrams/data1.xml"/></Relationships>"#;
+        let data = r#"<dgm:dataModel xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+<dgm:ptLst>
+<dgm:pt modelId="{1}" type="doc"><dgm:prSet phldr="1"/><dgm:t><a:bodyPr/><a:lstStyle/><a:p><a:endParaRPr lang="en-US"/></a:p></dgm:t></dgm:pt>
+<dgm:pt modelId="{2}"><dgm:prSet phldrT="[文本]"/><dgm:t><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US"/><a:t>Node one</a:t></a:r><a:r><a:t xml:space="preserve"> alpha</a:t></a:r></a:p><a:p><a:r><a:t>Node one second para</a:t></a:r></a:p></dgm:t></dgm:pt>
+<dgm:pt modelId="{3}"><dgm:prSet phldrT="[文本]"/><dgm:t><a:p><a:r><a:t>Node two &amp; more</a:t></a:r></a:p></dgm:t></dgm:pt>
+</dgm:ptLst>
+<dgm:cxnLst><dgm:cxn modelId="{9}" srcId="{2}" destId="{3}" type="parTrans"/></dgm:cxnLst>
+</dgm:dataModel>"#;
+        let drawing = b"<dsp:drawing><a:t>Cached old node text</a:t></dsp:drawing>";
+        let bytes = build_pptx(
+            &[("ppt/slides/slide1.xml", slide)],
+            &[
+                ("ppt/slides/_rels/slide1.xml.rels", slide_rels.as_bytes()),
+                ("ppt/diagrams/data1.xml", data.as_bytes()),
+                ("ppt/diagrams/drawing1.xml", drawing),
+            ],
+        );
+        let doc = StructuredDocument::analyze(&bytes, "smartart.pptx").unwrap();
+        let texts: Vec<&str> = doc.units.iter().map(|u| u.source_text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["Node one alpha", "Node one second para", "Node two & more"],
+            "SmartArt 只提取内容节点文本：{texts:?}"
+        );
+        assert!(doc
+            .manifest
+            .warnings
+            .iter()
+            .any(|w| w.code == "pptx_smartart_cache_preserved"));
+
+        let results: Vec<_> = doc
+            .units
+            .iter()
+            .map(|u| UnitResult::done(u, format!("[中]{}", u.source_text)))
+            .collect();
+        let artifact = doc.rebuild(&results).unwrap();
+        assert_eq!(
+            read_part(&artifact.bytes, "ppt/diagrams/drawing1.xml"),
+            drawing,
+            "drawing 绘制缓存必须逐字节不变"
+        );
+        let data_out =
+            String::from_utf8(read_part(&artifact.bytes, "ppt/diagrams/data1.xml")).unwrap();
+        assert!(
+            data_out.contains(
+                r#"<a:t>[中]Node one alpha</a:t></a:r><a:r><a:t xml:space="preserve"></a:t></a:r>"#
+            ),
+            "首个 <a:t> 写译文、后续清空，标签保留：{data_out}"
+        );
+        assert!(data_out.contains(r#"phldrT="[文本]""#));
+        assert!(data_out
+            .contains(r#"<dgm:cxn modelId="{9}" srcId="{2}" destId="{3}" type="parTrans"/>"#));
+        assert!(data_out.contains("<a:t>[中]Node two &amp; more</a:t>"));
+
+        let re = StructuredDocument::analyze(&artifact.bytes, "smartart_out.pptx").unwrap();
+        let re_texts: Vec<&str> = re.units.iter().map(|u| u.source_text.as_str()).collect();
+        assert_eq!(
+            re_texts,
+            vec![
+                "[中]Node one alpha",
+                "[中]Node one second para",
+                "[中]Node two & more"
+            ]
+        );
     }
 
     #[test]
