@@ -2518,7 +2518,6 @@ fn fallback_encoding(
 const MIN_FONT_SCALE: f64 = 0.6;
 /// 宽度估算保留 2% 安全余量，避免不同阅读器字宽取整造成贴边裁切。
 const WIDTH_SAFETY: f64 = 0.98;
-
 /// Helvetica 标准字宽（ASCII 32..=126，单位 1/1000 em）。
 /// 仅用于版式估算，不改变 PDF 字体资源；其它字符使用保守近似。
 const HELVETICA_ASCII_WIDTHS: [u16; 95] = [
@@ -2798,67 +2797,73 @@ impl TextSpacing {
     }
 }
 
-/// 估算文本在文本空间中的水平前进量（未乘水平缩放 `Tz`，单位为 pt）：
-/// `Σ字宽 * 字号 + 字符数 * Tc + 单字节空格数 * Tw`。
-/// PDF 规范中 `Tw` 只作用于以单字节编码的 0x20 空格（简单字体），Type0 双字节编码不适用。
-fn text_advance_inner(
+/// 把文本宽度拆为「随字号缩放的字宽部分（em 之和）」与「绝对间距部分（文本空间 pt）」。
+/// `Tc`/`Tw` 是文本空间绝对值，不随 `Tf` 字号变化；`Tw` 只作用于单字节 0x20 空格。
+fn text_advance_parts(
     text: &str,
-    font_size: f64,
     fallback: Option<FallbackKind>,
     metrics: Option<&FontMetrics>,
     spacing: TextSpacing,
     is_type0: bool,
-) -> f64 {
-    let mut glyph_sum = 0.0;
+) -> (f64, f64) {
+    let mut em_sum = 0.0;
     let mut char_count = 0usize;
     let mut spaces = 0usize;
     for ch in text.chars() {
-        let width = metrics
+        em_sum += metrics
             .and_then(|m| m.width_em(ch))
             .unwrap_or_else(|| char_width_em(ch, fallback));
-        glyph_sum += width * font_size;
         char_count += 1;
         if ch == ' ' && !is_type0 {
             spaces += 1;
         }
     }
-    glyph_sum + spacing.char_spacing * char_count as f64 + spacing.word_spacing * spaces as f64
+    let fixed = spacing.char_spacing * char_count as f64 + spacing.word_spacing * spaces as f64;
+    (em_sum, fixed)
 }
 
+fn text_is_type0(fallback: Option<FallbackKind>, metrics: Option<&FontMetrics>) -> bool {
+    metrics.map_or(
+        matches!(
+            fallback,
+            Some(FallbackKind::CjkUcs2 | FallbackKind::CjkUtf16)
+        ),
+        |m| m.is_type0,
+    )
+}
+
+/// 估算文本在用户空间前进方向上的长度（pt）。
+/// `font_size` 为 Tf 字号，`direction_scale` 为 `Tm*CTM` 沿前进方向的缩放系数；
+/// 用户空间宽度 = `(Σ字宽em * font_size + 绝对间距) * Th * direction_scale`。
+/// 竖排字体沿文本空间 -y 推进，不使用 `Tz`，也不适用 `Tw`。
 fn estimate_text_width(
     text: &str,
     font_size: f64,
+    direction_scale: f64,
     fallback: Option<FallbackKind>,
     metrics: Option<&FontMetrics>,
     spacing: TextSpacing,
-    is_type0: bool,
 ) -> f64 {
-    let inner = text_advance_inner(text, font_size, fallback, metrics, spacing, is_type0);
-    let scale = if metrics.is_some_and(|m| m.vertical) {
-        1.0
+    let is_type0 = text_is_type0(fallback, metrics);
+    let (em_sum, fixed) = text_advance_parts(text, fallback, metrics, spacing, is_type0);
+    if metrics.is_some_and(|m| m.vertical) {
+        (em_sum * font_size + spacing.char_spacing * text.chars().count() as f64) * direction_scale
     } else {
-        spacing.horizontal_scaling
-    };
-    inner * scale
+        (em_sum * font_size + fixed) * spacing.horizontal_scaling * direction_scale
+    }
 }
 
 /// 估算文本包围范围：在前进宽度基础上计入竖排首尾字符位置向量修正。
 fn estimate_text_extent(
     text: &str,
     font_size: f64,
+    direction_scale: f64,
     fallback: Option<FallbackKind>,
     metrics: Option<&FontMetrics>,
     spacing: TextSpacing,
 ) -> f64 {
-    let is_type0 = metrics.map_or(
-        matches!(
-            fallback,
-            Some(FallbackKind::CjkUcs2 | FallbackKind::CjkUtf16)
-        ),
-        |m| m.is_type0,
-    );
-    estimate_text_width(text, font_size, fallback, metrics, spacing, is_type0)
-        + vertical_box_adjust_em(text, metrics) * font_size
+    estimate_text_width(text, font_size, direction_scale, fallback, metrics, spacing)
+        + vertical_box_adjust_em(text, metrics) * font_size * direction_scale
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2921,13 +2926,12 @@ fn fit_text_scale(
     if !distance.is_finite() || distance <= 1.0 {
         return None;
     }
-    let effective_size = font_size * direction_scale;
     // 预留页面边缘安全余量；即使原文本身已超出页面，也按页面可用宽度缩小译文。
     let limit = distance * WIDTH_SAFETY;
     if limit <= 1.0 {
         return None;
     }
-    let width = estimate_text_extent(text, effective_size, fallback, metrics, spacing);
+    let width = estimate_text_extent(text, font_size, direction_scale, fallback, metrics, spacing);
     if !width.is_finite() {
         return None;
     }
@@ -2937,7 +2941,28 @@ fn fit_text_scale(
             overflow: false,
         });
     }
-    let ratio = limit / width;
+    // Tc/Tw 是绝对间距，不随 Tf 字号缩放：width(r) = glyph_part * r + spacing_part，
+    // 用线性关系反解字号比例，避免按整体比例缩放后仍因 Tc 超宽。
+    let is_vertical = metrics.is_some_and(|m| m.vertical);
+    let is_type0 = text_is_type0(fallback, metrics);
+    let (em_sum, fixed) = text_advance_parts(text, fallback, metrics, spacing, is_type0);
+    let th = if is_vertical {
+        1.0
+    } else {
+        spacing.horizontal_scaling
+    };
+    let glyph_part =
+        (em_sum + vertical_box_adjust_em(text, metrics)) * font_size * th * direction_scale;
+    let spacing_part = if is_vertical {
+        spacing.char_spacing * text.chars().count() as f64 * direction_scale
+    } else {
+        fixed * th * direction_scale
+    };
+    let ratio = if glyph_part > 0.0 {
+        ((limit - spacing_part) / glyph_part).max(0.0)
+    } else {
+        0.0
+    };
     let overflow = ratio < MIN_FONT_SCALE;
     Some(TextFit {
         scale: ratio.clamp(MIN_FONT_SCALE, 1.0),
@@ -2945,6 +2970,8 @@ fn fit_text_scale(
     })
 }
 
+/// 保守自动换行方案：每一行在用户空间从原行起点沿局部 x 方向排布，
+/// 第 `k` 行基线相对原行基线沿文本局部 -y 下移 `k * line_step`。
 fn object_number(doc: &Document, obj: &Object) -> Option<f64> {
     match doc.dereference(obj) {
         Ok((_, value)) => operand_number(value),
@@ -3592,14 +3619,13 @@ fn extract_page_ops(
             0.0
         };
         let width = if horizontal {
-            let is_type0 = current_metrics.is_some_and(|m| m.is_type0);
             estimate_text_width(
                 &decoded,
-                effective_size,
+                current_size,
+                combined[0].abs(),
                 None,
                 current_metrics,
                 text_spacing,
-                is_type0,
             )
         } else {
             0.0
@@ -4339,7 +4365,7 @@ impl DocumentAdapter for PdfAdapter {
                     .map(|(_, _, scale)| scale)
                     .unwrap_or(0.0);
                 let collision_limit = collision_limits.get(unit.id.as_str()).copied();
-                let collision_size = current_size_num.unwrap_or(12.0) * direction_scale;
+                let collision_size = current_size_num.unwrap_or(12.0);
                 let collision_risk = |width: f64| {
                     collision_limit.is_some_and(|limit| {
                         direction_scale.is_finite()
@@ -4367,18 +4393,19 @@ impl DocumentAdapter for PdfAdapter {
                 };
                 if fit_for(None, current_metrics).is_none() {
                     if let Some(size_val) = current_size_num {
-                        let effective_size = size_val * direction_scale;
-                        if effective_size.is_finite() && effective_size > 0.01 {
+                        if direction_scale.is_finite() && direction_scale > 0.01 {
                             let source_width = estimate_text_extent(
                                 &unit.source_text,
-                                effective_size,
+                                size_val,
+                                direction_scale,
                                 None,
                                 current_metrics,
                                 text_spacing,
                             );
                             let translated_width = estimate_text_extent(
                                 &replacement_text,
-                                effective_size,
+                                size_val,
+                                direction_scale,
                                 None,
                                 current_metrics,
                                 text_spacing,
@@ -4402,15 +4429,14 @@ impl DocumentAdapter for PdfAdapter {
                         applied_here = true;
                         patched_units += 1;
                         let final_scale = fit.map(|(_, result)| result.scale).unwrap_or(1.0);
-                        if collision_risk(
-                            estimate_text_extent(
-                                &replacement_text,
-                                collision_size,
-                                None,
-                                current_metrics,
-                                text_spacing,
-                            ) * final_scale,
-                        ) {
+                        if collision_risk(estimate_text_extent(
+                            &replacement_text,
+                            collision_size * final_scale,
+                            direction_scale,
+                            None,
+                            current_metrics,
+                            text_spacing,
+                        )) {
                             collision_units += 1;
                         }
                         if let (Some(font_name), Some((size_val, result))) =
@@ -4463,15 +4489,14 @@ impl DocumentAdapter for PdfAdapter {
                 };
                 if set_show_text(op, &kind, encoded, true) {
                     let final_scale = fit.map(|result| result.scale).unwrap_or(1.0);
-                    if collision_risk(
-                        estimate_text_extent(
-                            &replacement_text,
-                            collision_size,
-                            Some(fallback_kind),
-                            None,
-                            text_spacing,
-                        ) * final_scale,
-                    ) {
+                    if collision_risk(estimate_text_extent(
+                        &replacement_text,
+                        collision_size * final_scale,
+                        direction_scale,
+                        Some(fallback_kind),
+                        None,
+                        text_spacing,
+                    )) {
                         collision_units += 1;
                     }
                     let (size, scaled) = match fit {
@@ -6585,6 +6610,42 @@ mod tests {
             sizes.iter().filter(|s| **s < 11.9).count(),
             1,
             "只有 q 块内带 Tc 的单元应缩小字号，Q 后的单元保持原字号：{sizes:?}"
+        );
+    }
+
+    #[test]
+    fn pdf_char_spacing_is_not_scaled_down_with_font_size() {
+        // Tc=6 的字距不随 Tf 字号缩小：按真实公式 width(r) = 66.72*r + 60，
+        // 可用宽度 limit = 110*0.98 = 107.8pt 时，精确比例 r = (107.8-60)/66.72 ≈ 0.7164。
+        // 若错误地把 Tc 也一起按比例缩小，会解出 r ≈ 0.85，实际仍超宽。
+        let spacing = super::TextSpacing {
+            char_spacing: 6.0,
+            word_spacing: 0.0,
+            horizontal_scaling: 1.0,
+        };
+        let text = "aaaaaaaaaa";
+        let fit = super::fit_text_scale(
+            text,
+            12.0,
+            [1.0, 0.0, 0.0, 1.0, 10.0, 100.0],
+            Some(super::PageBox {
+                min_x: 0.0,
+                min_y: 0.0,
+                max_x: 120.0,
+                max_y: 200.0,
+            }),
+            None,
+            None,
+            spacing,
+        )
+        .unwrap();
+        assert!(!fit.overflow, "Tc=6 在 60% 以上应能放下，实际 {fit:?}");
+        let final_width =
+            super::estimate_text_width(text, 12.0 * fit.scale, 1.0, None, None, spacing);
+        assert!(
+            (final_width - 107.8).abs() < 0.2,
+            "缩放后真实宽度（含未缩放 Tc）应贴合页面可用宽度 107.8pt，实际 {final_width}（scale={}）",
+            fit.scale
         );
     }
 
