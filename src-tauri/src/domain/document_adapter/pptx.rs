@@ -489,4 +489,52 @@ mod tests {
         .unwrap();
         assert_eq!(t, theme);
     }
+
+    #[test]
+    fn pptx_accepts_strict_ooxml_namespace() {
+        let p_ns = "http://purl.oclc.org/ooxml/presentationml/main";
+        let a_ns = "http://purl.oclc.org/ooxml/drawingml/main";
+        let r_ns = "http://purl.oclc.org/ooxml/officeDocument/relationships";
+        let presentation = format!(
+            r#"<p:presentation xmlns:p="{p_ns}" xmlns:r="{r_ns}"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>"#
+        );
+        let rels = format!(
+            r#"<Relationships xmlns="{r_ns}"><Relationship Id="rId1" Type="{r_ns}/slide" Target="slides/slide1.xml"/></Relationships>"#
+        );
+        let slide = format!(
+            r#"<p:sld xmlns:p="{p_ns}" xmlns:a="{a_ns}"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Strict slide</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+        );
+        let mut buf = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            for (name, content) in [
+                ("ppt/presentation.xml", presentation.as_str()),
+                ("ppt/_rels/presentation.xml.rels", rels.as_str()),
+                ("ppt/slides/slide1.xml", slide.as_str()),
+            ] {
+                zip.start_file(name, options).unwrap();
+                zip.write_all(content.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        let doc = StructuredDocument::analyze(&buf, "strict.pptx").unwrap();
+        assert_eq!(doc.units.len(), 1);
+        assert_eq!(doc.units[0].source_text, "Strict slide");
+        let results = vec![UnitResult::done(&doc.units[0], "严格幻灯片")];
+        let artifact = doc.rebuild(&results).unwrap();
+        let mut archive =
+            zip::ZipArchive::new(std::io::Cursor::new(artifact.bytes.as_slice())).unwrap();
+        let mut slide_out = String::new();
+        std::io::Read::read_to_string(
+            &mut archive.by_name("ppt/slides/slide1.xml").unwrap(),
+            &mut slide_out,
+        )
+        .unwrap();
+        assert!(slide_out.contains(p_ns));
+        assert!(slide_out.contains("严格幻灯片"));
+        let reanalyzed = StructuredDocument::analyze(&artifact.bytes, "out.pptx").unwrap();
+        assert_eq!(reanalyzed.units[0].source_text, "严格幻灯片");
+    }
 }

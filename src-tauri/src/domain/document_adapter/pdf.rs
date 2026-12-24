@@ -2,9 +2,11 @@
 //
 // 按同一基线分组数字原生 PDF 页面内容流中的文本显示操作（Tj / TJ / ' / "），
 // 保留页面尺寸、旋转、资源、图片、矢量图形、注释与书签等对象。文本优先按
-// 原字体的 ToUnicode / WinAnsi / MacRoman / ASCII 编码安全写回；原字体无法
-// 表示译文时改用 PDF 标准替代字体（Helvetica 或预定义 Unicode CMap 的中文
-// CID 字体），可能带来字体样式与文字宽度变化，并在导出警告中明确提示。
+// 原字体的 ToUnicode / 嵌入式 CMap 流 / 预定义 Unicode 或旧式 CJK CMap /
+// 嵌入 TrueType/OpenType 字体 cmap 反查 / WinAnsi / MacRoman / ASCII 编码安全
+// 写回；原字体无法表示译文时改用 PDF 标准替代字体（Helvetica，或非嵌入中文
+// CID 字体；竖排原字体使用对应 `-V` 竖排 CMap 与 `/DW2`、`/W2`），可能带来
+// 字体样式与文字宽度变化，并在导出警告中明确提示。
 // 扫描版 PDF 会在分析阶段被识别并拒绝，不伪造布局转换；OCR/图像清理不在
 // 默认流程内。
 
@@ -34,9 +36,12 @@ enum FontCodec {
         decode: HashMap<u32, String>,
         encode: HashMap<char, u32>,
     },
-    /// Type0 预定义 Unicode CMap（Uni*-UCS2-H / Uni*-UTF16-H）按 UTF-16BE
-    /// 直接映射 Unicode；用来读写标准替代字体的文本。
+    /// Type0 预定义 Unicode CMap（Uni*-UCS2-H / Uni*-UTF16-H 及对应的 -V
+    /// 竖排 CMap）按 UTF-16BE 直接映射 Unicode；用来读写标准替代字体的文本。
     Utf16Be,
+    /// 旧式 CJK 编码 CMap（GBK/GB18030/Big5/Shift_JIS/EUC-JP/EUC-KR 及其竖排
+    /// 变体）；用于解码/重编码内容流文本字节。
+    Legacy(&'static encoding_rs::Encoding),
     WinAnsi,
     MacRoman,
     Ascii,
@@ -73,6 +78,13 @@ impl FontCodec {
                     .map(|chunk| u16::from_be_bytes(*chunk))
                     .collect();
                 String::from_utf16(&units).ok()
+            }
+            Self::Legacy(encoding) => {
+                let (text, _, had_errors) = encoding.decode(bytes);
+                if had_errors {
+                    return None;
+                }
+                Some(text.into_owned())
             }
             Self::WinAnsi => {
                 let (text, _, had_errors) = encoding_rs::WINDOWS_1252.decode(bytes);
@@ -122,6 +134,14 @@ impl FontCodec {
                     out.extend_from_slice(&unit.to_be_bytes());
                 }
                 Some(out)
+            }
+            Self::Legacy(encoding) => {
+                let (bytes, _, had_unmappable) = encoding.encode(text);
+                if had_unmappable {
+                    None
+                } else {
+                    Some(bytes.into_owned())
+                }
             }
             Self::WinAnsi => {
                 let (bytes, _, had_unmappable) = encoding_rs::WINDOWS_1252.encode(text);
@@ -222,6 +242,116 @@ fn pdf_has_signature(doc: &Document) -> bool {
         Object::Dictionary(dict) => dict_is_signature(dict),
         _ => false,
     })
+}
+
+fn deref_object<'a>(doc: &'a Document, obj: &'a Object) -> &'a Object {
+    match obj {
+        Object::Reference(id) => doc.get_object(*id).unwrap_or(obj),
+        other => other,
+    }
+}
+
+fn deref_stream<'a>(doc: &'a Document, obj: &'a Object) -> Option<&'a Stream> {
+    match deref_object(doc, obj) {
+        Object::Stream(stream) => Some(stream),
+        _ => None,
+    }
+}
+
+fn xmp_pdfaid_value(xmp: &str, field: &str) -> Option<String> {
+    let needle = format!("pdfaid:{field}");
+    let mut search = 0usize;
+    while let Some(rel) = xmp[search..].find(&needle) {
+        let after_key = search + rel + needle.len();
+        let rest = xmp[after_key..].trim_start();
+        let value = if let Some(after_eq) = rest.strip_prefix('=') {
+            let after_eq = after_eq.trim_start();
+            match after_eq.chars().next() {
+                Some(q @ ('"' | '\'')) => after_eq[q.len_utf8()..].split(q).next(),
+                Some(_) => after_eq
+                    .split(|c: char| c.is_whitespace() || matches!(c, '/' | '>' | '<'))
+                    .next(),
+                None => None,
+            }
+        } else if let Some(after_gt) = rest.strip_prefix('>') {
+            after_gt.split('<').next()
+        } else {
+            None
+        };
+        if let Some(raw) = value {
+            let cleaned = raw.trim();
+            if !cleaned.is_empty()
+                && cleaned.len() <= 8
+                && cleaned.chars().all(|c| c.is_ascii_alphanumeric())
+            {
+                return Some(cleaned.to_string());
+            }
+        }
+        search = after_key;
+    }
+    None
+}
+
+/// 检测 PDF/A 归档声明：XMP `pdfaid:part`/`conformance` 或 Catalog
+/// `OutputIntents` 中的 `GTS_PDFA1` 输出意图。返回用于警告文案的描述片段。
+fn pdf_archive_descriptor(doc: &Document) -> Option<String> {
+    let catalog = doc.catalog().ok()?;
+    let mut part: Option<String> = None;
+    let mut conformance: Option<String> = None;
+    if let Ok(meta) = catalog.get(b"Metadata") {
+        if let Some(stream) = deref_stream(doc, meta) {
+            if let Some(xmp) = stream_text_lossy(stream) {
+                part = xmp_pdfaid_value(&xmp, "part")
+                    .filter(|value| matches!(value.as_str(), "1" | "2" | "3" | "4"));
+                conformance = xmp_pdfaid_value(&xmp, "conformance")
+                    .filter(|value| matches!(value.as_str(), "A" | "B" | "U"));
+            }
+        }
+    }
+    let has_output_intent = catalog
+        .get(b"OutputIntents")
+        .ok()
+        .map(|obj| deref_object(doc, obj))
+        .is_some_and(|obj| match obj {
+            Object::Array(items) => items.iter().any(|item| match deref_object(doc, item) {
+                Object::Dictionary(dict) => {
+                    matches!(
+                        dict.get(b"S").map(|s| deref_object(doc, s)),
+                        Ok(Object::Name(name)) if name.as_slice() == b"GTS_PDFA1"
+                    )
+                }
+                _ => false,
+            }),
+            _ => false,
+        });
+    if let Some(part) = part {
+        let mut descriptor = format!("PDF/A-{part}");
+        if let Some(conformance) = conformance {
+            descriptor.push_str(&conformance);
+        }
+        return Some(format!("{descriptor} 归档格式"));
+    }
+    if has_output_intent {
+        return Some("PDF/A 归档（GTS_PDFA1 输出意图）".to_string());
+    }
+    None
+}
+
+fn pdf_is_tagged(doc: &Document, catalog: &Dictionary) -> bool {
+    let has_struct_root = catalog
+        .get(b"StructTreeRoot")
+        .ok()
+        .is_some_and(|obj| !matches!(deref_object(doc, obj), Object::Null));
+    let marked = catalog
+        .get(b"MarkInfo")
+        .ok()
+        .map(|obj| deref_object(doc, obj))
+        .and_then(|obj| match obj {
+            Object::Dictionary(dict) => dict.get(b"Marked").ok(),
+            _ => None,
+        })
+        .is_some_and(|obj| matches!(deref_object(doc, obj), Object::Boolean(true)));
+    has_struct_root || marked
 }
 
 fn format_page_list(pages: &[usize]) -> String {
@@ -508,6 +638,831 @@ fn increment_bytes(bytes: &mut [u8]) -> bool {
     false
 }
 
+fn stream_text_lossy(stream: &Stream) -> Option<String> {
+    let data = stream
+        .decompressed_content()
+        .unwrap_or_else(|_| stream.content.clone());
+    if data.is_empty() {
+        None
+    } else {
+        Some(String::from_utf8_lossy(&data).into_owned())
+    }
+}
+
+/// 预定义 CMap 名称 → 编解码器：Unicode CMap 按 UTF-16BE，旧式 CJK CMap
+/// 交给 encoding_rs。`Identity-H/V` 等不携带 Unicode 映射的名称返回 None。
+fn predefined_cmap_codec(name: &[u8]) -> Option<FontCodec> {
+    let lower = String::from_utf8_lossy(name).to_ascii_lowercase();
+    if lower.contains("ucs2") || lower.contains("utf16") {
+        return Some(FontCodec::Utf16Be);
+    }
+    if lower.contains("gbk2k") || lower.contains("gb18030") {
+        return Some(FontCodec::Legacy(encoding_rs::GB18030));
+    }
+    if lower.contains("gbk")
+        || lower.contains("gb-euc")
+        || lower.contains("gbpc-euc")
+        || lower.contains("gb2312")
+    {
+        return Some(FontCodec::Legacy(encoding_rs::GBK));
+    }
+    if lower.contains("etens")
+        || lower.contains("eteb")
+        || lower.contains("big5")
+        || lower.contains("hkbig")
+        || lower.contains("hk-euc")
+    {
+        return Some(FontCodec::Legacy(encoding_rs::BIG5));
+    }
+    if lower.contains("rksj")
+        || lower.contains("sjis")
+        || lower.contains("shift_jis")
+        || lower.contains("shift-jis")
+        || lower.contains("90ms")
+        || lower.contains("90pv")
+        || lower.contains("83pv")
+    {
+        return Some(FontCodec::Legacy(encoding_rs::SHIFT_JIS));
+    }
+    if lower.contains("euc-jp") || lower.contains("eucjp") || lower == "euc-h" || lower == "euc-v" {
+        return Some(FontCodec::Legacy(encoding_rs::EUC_JP));
+    }
+    if lower.contains("ksc") || lower.contains("uhc") || lower.contains("korean") {
+        return Some(FontCodec::Legacy(encoding_rs::EUC_KR));
+    }
+    None
+}
+
+fn cmap_key_name(doc: &Document, dict: &Dictionary, key: &[u8]) -> Option<Vec<u8>> {
+    let obj = dict.get(key).ok()?;
+    let resolved = deref_or(doc, obj);
+    resolved.as_name().ok().map(|name| name.to_vec())
+}
+
+/// 从 CMap 流文本中读取 `/<key> /Name`（如 `/CMapName /UniGB-UCS2-V`）。
+fn parse_cmap_key_name(text: &str, key: &str) -> Option<String> {
+    let mut search = 0usize;
+    while let Some(rel) = text[search..].find(key) {
+        let idx = search + rel;
+        let after = &text[idx + key.len()..];
+        let trimmed = after.trim_start();
+        if let Some(rest) = trimmed.strip_prefix('/') {
+            let end = rest
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(c, '/' | '<' | '>' | '[' | ']' | '(' | ')' | '{' | '}')
+                })
+                .unwrap_or(rest.len());
+            if end > 0 {
+                return Some(rest[..end].to_string());
+            }
+        }
+        search = idx + key.len();
+    }
+    None
+}
+
+/// 读取 CMap 文本里的 `/Base usecmap` 基 CMap 名称（可能跨行）。
+fn parse_cmap_usecmap_names(text: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut search = 0usize;
+    while let Some(rel) = text[search..].find("usecmap") {
+        let idx = search + rel;
+        let before = text[..idx].trim_end();
+        if let Some(slash) = before.rfind('/') {
+            let name = &before[slash + 1..];
+            if !name.is_empty()
+                && !name.contains(char::is_whitespace)
+                && !name.contains(['/', '<', '>', '[', ']', '(', ')', '{', '}'])
+            {
+                names.push(name.to_string());
+            }
+        }
+        search = idx + "usecmap".len();
+    }
+    names
+}
+
+/// 解析嵌入式 CMap（Encoding 流或其字典）为编解码器：
+/// 先尝试流内的 Unicode 映射（bfchar/bfrange），再依次追 `UseCMap`/`usecmap`
+/// 与 `CMapName` 指向的预定义 Unicode/旧式 CJK CMap。
+fn embedded_cmap_codec(doc: &Document, stream: &Stream, depth: usize) -> Option<FontCodec> {
+    if depth > 4 {
+        return None;
+    }
+    let text = stream_text_lossy(stream);
+    if let Some(text) = text.as_deref() {
+        if text.contains("beginbfchar") || text.contains("beginbfrange") {
+            if let Some(codec) = parse_tounicode_cmap(text, 2) {
+                return Some(codec);
+            }
+        }
+    }
+    if let Some(codec) = cmap_use_cmap_codec(doc, &stream.dict, text.as_deref(), depth) {
+        return Some(codec);
+    }
+    let names = [
+        cmap_key_name(doc, &stream.dict, b"CMapName"),
+        text.as_deref()
+            .and_then(|text| parse_cmap_key_name(text, "/CMapName"))
+            .map(String::into_bytes),
+    ];
+    for name in names.into_iter().flatten() {
+        if let Some(codec) = predefined_cmap_codec(&name) {
+            return Some(codec);
+        }
+    }
+    None
+}
+
+fn cmap_use_cmap_codec(
+    doc: &Document,
+    dict: &Dictionary,
+    text: Option<&str>,
+    depth: usize,
+) -> Option<FontCodec> {
+    if let Ok(use_obj) = dict.get(b"UseCMap") {
+        let resolved = deref_or(doc, use_obj);
+        match resolved {
+            Object::Name(name) => {
+                if let Some(codec) = predefined_cmap_codec(name) {
+                    return Some(codec);
+                }
+            }
+            Object::Stream(stream) => {
+                if let Some(codec) = embedded_cmap_codec(doc, stream, depth + 1) {
+                    return Some(codec);
+                }
+            }
+            Object::Dictionary(dict) => {
+                if let Some(codec) = cmap_dict_codec(doc, dict, depth + 1) {
+                    return Some(codec);
+                }
+            }
+            _ => {}
+        }
+    }
+    let text_names = text
+        .map(parse_cmap_usecmap_names)
+        .unwrap_or_default()
+        .into_iter()
+        .chain(text.and_then(|text| parse_cmap_key_name(text, "/UseCMap")));
+    for name in text_names {
+        if let Some(codec) = predefined_cmap_codec(name.as_bytes()) {
+            return Some(codec);
+        }
+    }
+    None
+}
+
+fn cmap_dict_codec(doc: &Document, dict: &Dictionary, depth: usize) -> Option<FontCodec> {
+    if depth > 4 {
+        return None;
+    }
+    if let Some(codec) = cmap_use_cmap_codec(doc, dict, None, depth) {
+        return Some(codec);
+    }
+    cmap_key_name(doc, dict, b"CMapName").and_then(|name| predefined_cmap_codec(&name))
+}
+
+fn type0_encoding_codec(doc: &Document, font: &Dictionary) -> Option<FontCodec> {
+    let encoding = font.get(b"Encoding").ok()?;
+    match deref_or(doc, encoding) {
+        Object::Name(name) => predefined_cmap_codec(name),
+        Object::Stream(stream) => embedded_cmap_codec(doc, stream, 0),
+        Object::Dictionary(dict) => cmap_dict_codec(doc, dict, 0),
+        _ => None,
+    }
+}
+
+#[derive(Debug)]
+enum CidToken {
+    Hex(Vec<u8>),
+    Int(i64),
+}
+
+fn tokenize_cid_block(block: &str) -> Vec<CidToken> {
+    let bytes = block.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'<' if i + 1 < bytes.len() && bytes[i + 1] != b'<' => {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end] != b'>' {
+                    end += 1;
+                }
+                if end >= bytes.len() {
+                    break;
+                }
+                if let Some(hex) = std::str::from_utf8(&bytes[start..end])
+                    .ok()
+                    .and_then(parse_hex_bytes)
+                {
+                    tokens.push(CidToken::Hex(hex));
+                }
+                i = end + 1;
+            }
+            b'<' => i += 2,
+            b'>' => {
+                i += if i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+                    2
+                } else {
+                    1
+                };
+            }
+            b if b.is_ascii_digit()
+                || ((b == b'-' || b == b'+')
+                    && i + 1 < bytes.len()
+                    && bytes[i + 1].is_ascii_digit()) =>
+            {
+                let start = i;
+                if b == b'-' || b == b'+' {
+                    i += 1;
+                }
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if let Ok(value) = std::str::from_utf8(&bytes[start..i])
+                    .unwrap_or("")
+                    .parse::<i64>()
+                {
+                    tokens.push(CidToken::Int(value));
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    tokens
+}
+
+fn cmap_blocks<'a>(text: &'a str, tag: &str, end_tag: &str) -> Vec<&'a str> {
+    let mut blocks = Vec::new();
+    let mut search = 0usize;
+    while let Some(rel) = text[search..].find(tag) {
+        let start = search + rel + tag.len();
+        let Some(end_rel) = text[start..].find(end_tag) else {
+            break;
+        };
+        blocks.push(&text[start..start + end_rel]);
+        search = start + end_rel + end_tag.len();
+    }
+    blocks
+}
+
+fn hex_code(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() || bytes.len() > 4 {
+        return None;
+    }
+    let mut code = 0u32;
+    for byte in bytes {
+        code = (code << 8) | u32::from(*byte);
+    }
+    Some(code)
+}
+
+fn cid_token_u16(token: &CidToken) -> Option<u16> {
+    match token {
+        CidToken::Int(value) => u16::try_from(*value).ok(),
+        CidToken::Hex(bytes) if bytes.len() == 2 => Some(u16::from_be_bytes([bytes[0], bytes[1]])),
+        CidToken::Hex(bytes) if bytes.len() == 1 => Some(u16::from(bytes[0])),
+        _ => None,
+    }
+}
+
+fn parse_cid_code_map(text: &str) -> (Option<usize>, Vec<(u32, usize, u16)>) {
+    const MAX_CID_MAP_ENTRIES: usize = 131_072;
+    let mut codespace_len: Option<usize> = None;
+    for block in cmap_blocks(text, "begincodespacerange", "endcodespacerange") {
+        let tokens = tokenize_cid_block(block);
+        let mut j = 0usize;
+        while j + 1 < tokens.len() {
+            if let (CidToken::Hex(lo), CidToken::Hex(hi)) = (&tokens[j], &tokens[j + 1]) {
+                if lo.len() == hi.len() && !lo.is_empty() && lo.len() <= 4 {
+                    codespace_len = Some(codespace_len.map_or(lo.len(), |cur| cur.min(lo.len())));
+                }
+            }
+            j += 2;
+        }
+    }
+    let mut entries: Vec<(u32, usize, u16)> = Vec::new();
+    for block in cmap_blocks(text, "begincidchar", "endcidchar") {
+        let tokens = tokenize_cid_block(block);
+        let mut j = 0usize;
+        while j + 1 < tokens.len() && entries.len() < MAX_CID_MAP_ENTRIES {
+            if let (CidToken::Hex(src), Some(cid)) = (&tokens[j], cid_token_u16(&tokens[j + 1])) {
+                if let Some(code) = hex_code(src) {
+                    entries.push((code, src.len(), cid));
+                }
+            }
+            j += 2;
+        }
+    }
+    for block in cmap_blocks(text, "begincidrange", "endcidrange") {
+        if entries.len() >= MAX_CID_MAP_ENTRIES {
+            break;
+        }
+        let tokens = tokenize_cid_block(block);
+        let mut j = 0usize;
+        while j + 2 < tokens.len() && entries.len() < MAX_CID_MAP_ENTRIES {
+            let (CidToken::Hex(lo), CidToken::Hex(hi), Some(start_cid)) =
+                (&tokens[j], &tokens[j + 1], cid_token_u16(&tokens[j + 2]))
+            else {
+                j += 1;
+                continue;
+            };
+            let (Some(lo_code), Some(hi_code)) = (hex_code(lo), hex_code(hi)) else {
+                j += 3;
+                continue;
+            };
+            if lo.len() != hi.len() || lo.is_empty() || hi_code < lo_code {
+                j += 3;
+                continue;
+            }
+            if hi_code - lo_code > 0xFFFF {
+                j += 3;
+                continue;
+            }
+            for offset in 0..=(hi_code - lo_code) {
+                if entries.len() >= MAX_CID_MAP_ENTRIES {
+                    break;
+                }
+                let Some(cid) = u32::from(start_cid)
+                    .checked_add(offset)
+                    .and_then(|value| u16::try_from(value).ok())
+                else {
+                    break;
+                };
+                entries.push((lo_code + offset, lo.len(), cid));
+            }
+            j += 3;
+        }
+    }
+    (codespace_len, entries)
+}
+
+#[derive(Debug)]
+enum CidToGid {
+    Identity,
+    Table(Vec<u16>),
+}
+
+impl CidToGid {
+    fn gid_for(&self, cid: u16) -> Option<u16> {
+        match self {
+            Self::Identity => Some(cid),
+            Self::Table(table) => table.get(usize::from(cid)).copied(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct CidMapping {
+    code_len: usize,
+    identity: bool,
+    inherited: Option<Box<CidMapping>>,
+    map: HashMap<u32, u16>,
+}
+
+fn cid_mapping_from_name(name: &[u8]) -> Option<CidMapping> {
+    let lower = String::from_utf8_lossy(name).to_ascii_lowercase();
+    if lower == "identity-h" || lower == "identity-v" {
+        Some(CidMapping {
+            code_len: 2,
+            identity: true,
+            inherited: None,
+            map: HashMap::new(),
+        })
+    } else {
+        None
+    }
+}
+
+fn cid_mapping_base(
+    doc: &Document,
+    dict: &Dictionary,
+    text: Option<&str>,
+    depth: usize,
+) -> Option<CidMapping> {
+    if depth > 4 {
+        return None;
+    }
+    if let Ok(use_obj) = dict.get(b"UseCMap") {
+        let found = match deref_or(doc, use_obj) {
+            Object::Name(name) => cid_mapping_from_name(name),
+            Object::Stream(stream) => cid_mapping_stream(doc, stream, depth + 1),
+            Object::Dictionary(sub) => cid_mapping_dict(doc, sub, depth + 1),
+            _ => None,
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+    if let Some(text) = text {
+        for name in parse_cmap_usecmap_names(text)
+            .into_iter()
+            .chain(parse_cmap_key_name(text, "/UseCMap"))
+        {
+            if let Some(base) = cid_mapping_from_name(name.as_bytes()) {
+                return Some(base);
+            }
+        }
+    }
+    let cmap_name = cmap_key_name(doc, dict, b"CMapName").or_else(|| {
+        text.and_then(|text| parse_cmap_key_name(text, "/CMapName"))
+            .map(String::into_bytes)
+    });
+    cmap_name.and_then(|name| cid_mapping_from_name(&name))
+}
+
+fn cid_mapping_dict(doc: &Document, dict: &Dictionary, depth: usize) -> Option<CidMapping> {
+    if depth > 4 {
+        return None;
+    }
+    cid_mapping_base(doc, dict, None, depth)
+}
+
+fn cid_mapping_stream(doc: &Document, stream: &Stream, depth: usize) -> Option<CidMapping> {
+    if depth > 4 {
+        return None;
+    }
+    let text = stream_text_lossy(stream)?;
+    cid_mapping_from_text(doc, &stream.dict, &text, depth)
+}
+
+fn cid_mapping_from_text(
+    doc: &Document,
+    dict: &Dictionary,
+    text: &str,
+    depth: usize,
+) -> Option<CidMapping> {
+    let inherited = cid_mapping_base(doc, dict, Some(text), depth);
+    let (codespace_len, entries) = parse_cid_code_map(text);
+    if entries.is_empty() && inherited.is_none() {
+        return None;
+    }
+    let mut length_counts: HashMap<usize, usize> = HashMap::new();
+    for (_, len, _) in &entries {
+        *length_counts.entry(*len).or_insert(0) += 1;
+    }
+    let entry_len = length_counts
+        .into_iter()
+        .max_by_key(|(len, count)| (*count, *len))
+        .map(|(len, _)| len);
+    let code_len = entry_len
+        .or(codespace_len)
+        .or_else(|| {
+            inherited
+                .as_ref()
+                .map(|base| base.code_len)
+                .filter(|len| *len > 0)
+        })
+        .unwrap_or(2);
+    let mut map = HashMap::new();
+    for (code, len, cid) in entries {
+        if len == code_len {
+            map.insert(code, cid);
+        }
+    }
+    if map.is_empty() && inherited.is_none() {
+        return None;
+    }
+    Some(CidMapping {
+        code_len,
+        identity: false,
+        inherited: inherited.map(Box::new),
+        map,
+    })
+}
+
+fn cid_mapping_for_encoding(doc: &Document, encoding: &Object, depth: usize) -> Option<CidMapping> {
+    if depth > 4 {
+        return None;
+    }
+    match deref_or(doc, encoding) {
+        Object::Name(name) => cid_mapping_from_name(name),
+        Object::Stream(stream) => cid_mapping_stream(doc, stream, depth),
+        Object::Dictionary(dict) => cid_mapping_dict(doc, dict, depth),
+        _ => None,
+    }
+}
+
+fn parse_cid_to_gid(doc: &Document, cid: &Dictionary) -> Option<CidToGid> {
+    let Ok(map_obj) = cid.get(b"CIDToGIDMap") else {
+        // CIDFontType2 未声明时按规范等价于 /Identity。
+        return Some(CidToGid::Identity);
+    };
+    match deref_or(doc, map_obj) {
+        Object::Name(name) if name.eq_ignore_ascii_case(b"Identity") => Some(CidToGid::Identity),
+        Object::Stream(stream) => {
+            let data = stream
+                .decompressed_content()
+                .unwrap_or_else(|_| stream.content.clone());
+            if data.is_empty() || !data.len().is_multiple_of(2) {
+                return None;
+            }
+            let table = data
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .take(usize::from(u16::MAX) + 1)
+                .map(|chunk| u16::from_be_bytes(*chunk))
+                .collect();
+            Some(CidToGid::Table(table))
+        }
+        _ => None,
+    }
+}
+
+fn embedded_font_program(doc: &Document, cid: &Dictionary) -> Option<Vec<u8>> {
+    let descriptor_obj = cid.get(b"FontDescriptor").ok()?;
+    let descriptor = deref_or(doc, descriptor_obj).as_dict().ok()?;
+    for key in [b"FontFile2".as_slice(), b"FontFile3".as_slice()] {
+        if let Ok(file_obj) = descriptor.get(key) {
+            if let Ok(stream) = deref_or(doc, file_obj).as_stream() {
+                let data = stream
+                    .decompressed_content()
+                    .unwrap_or_else(|_| stream.content.clone());
+                if !data.is_empty() {
+                    return Some(data);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn be_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+    let slice = bytes.get(offset..offset.checked_add(2)?)?;
+    Some(u16::from_be_bytes([slice[0], slice[1]]))
+}
+
+fn be_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset.checked_add(4)?)?;
+    Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn cmap_code_to_char(code: u32) -> Option<char> {
+    if code < 0x20 || (0xD800..=0xDFFF).contains(&code) || code == 0xFFFD || code > 0x10FFFF {
+        return None;
+    }
+    char::from_u32(code)
+}
+
+fn embedded_font_cmap_table(font: &[u8]) -> Option<&[u8]> {
+    let num_tables = usize::from(be_u16(font, 4)?);
+    for index in 0..num_tables.min(256) {
+        let record = 12 + index * 16;
+        if font.get(record..record + 4) != Some(b"cmap") {
+            continue;
+        }
+        let offset = be_u32(font, record + 8)? as usize;
+        let length = be_u32(font, record + 12)? as usize;
+        return font.get(offset..offset.checked_add(length)?);
+    }
+    None
+}
+
+fn parse_cmap_format12(cmap: &[u8], offset: usize) -> HashMap<u16, char> {
+    let mut out = HashMap::new();
+    let groups = be_u32(cmap, offset + 12).unwrap_or(0) as usize;
+    let mut budget = 200_000usize;
+    for index in 0..groups.min(65_536) {
+        if budget == 0 {
+            break;
+        }
+        let base = offset + 16 + index * 12;
+        let (Some(start), Some(end), Some(start_gid)) = (
+            be_u32(cmap, base),
+            be_u32(cmap, base + 4),
+            be_u32(cmap, base + 8),
+        ) else {
+            break;
+        };
+        if end < start {
+            continue;
+        }
+        let mut code = start;
+        let mut gid = start_gid;
+        while code <= end && budget > 0 {
+            budget -= 1;
+            if (1..=0xFFFF).contains(&gid) {
+                if let Some(ch) = cmap_code_to_char(code) {
+                    out.entry(gid as u16).or_insert(ch);
+                }
+            }
+            if code == u32::MAX {
+                break;
+            }
+            code += 1;
+            gid = gid.saturating_add(1);
+        }
+    }
+    out
+}
+
+fn parse_cmap_format4(cmap: &[u8], offset: usize) -> HashMap<u16, char> {
+    let mut out = HashMap::new();
+    let seg_count = usize::from(be_u16(cmap, offset + 6).unwrap_or(0)) / 2;
+    if seg_count == 0 {
+        return out;
+    }
+    let end_codes = offset + 14;
+    let start_codes = end_codes + seg_count * 2 + 2;
+    let id_deltas = start_codes + seg_count * 2;
+    let id_range_offsets = id_deltas + seg_count * 2;
+    let mut budget = 200_000usize;
+    for index in 0..seg_count {
+        if budget == 0 {
+            break;
+        }
+        let Some(end) = be_u16(cmap, end_codes + index * 2) else {
+            break;
+        };
+        let Some(start) = be_u16(cmap, start_codes + index * 2) else {
+            break;
+        };
+        let delta = be_u16(cmap, id_deltas + index * 2).unwrap_or(0);
+        let range_offset = usize::from(be_u16(cmap, id_range_offsets + index * 2).unwrap_or(0));
+        if start > end {
+            continue;
+        }
+        for code in start..=end {
+            if budget == 0 {
+                break;
+            }
+            budget -= 1;
+            if code == 0xFFFF {
+                continue;
+            }
+            let gid = if range_offset == 0 {
+                code.wrapping_add(delta)
+            } else {
+                let glyph_pos =
+                    id_range_offsets + index * 2 + range_offset + 2 * usize::from(code - start);
+                match be_u16(cmap, glyph_pos) {
+                    Some(0) | None => continue,
+                    Some(raw) => raw.wrapping_add(delta),
+                }
+            };
+            if gid == 0 {
+                continue;
+            }
+            if let Some(ch) = cmap_code_to_char(u32::from(code)) {
+                out.entry(gid).or_insert(ch);
+            }
+        }
+        if start == 0xFFFF {
+            break;
+        }
+    }
+    out
+}
+
+fn embedded_font_gid_to_unicode(font: &[u8]) -> HashMap<u16, char> {
+    let Some(cmap) = embedded_font_cmap_table(font) else {
+        return HashMap::new();
+    };
+    let num_records = usize::from(be_u16(cmap, 2).unwrap_or(0));
+    let mut candidates: Vec<(u8, usize)> = Vec::new();
+    for index in 0..num_records.min(256) {
+        let record = 4 + index * 8;
+        let platform = be_u16(cmap, record).unwrap_or(0);
+        let encoding = be_u16(cmap, record + 2).unwrap_or(0);
+        let offset = be_u32(cmap, record + 4).unwrap_or(u32::MAX) as usize;
+        if platform == 3 && encoding == 0 {
+            continue;
+        }
+        let format = be_u16(cmap, offset).unwrap_or(0);
+        let rank = match (platform, encoding, format) {
+            (3, 10, 12) => 0,
+            (0, _, 12) => 1,
+            (_, _, 12) => 2,
+            (3, 1, 4) => 3,
+            (0, _, 4) => 4,
+            (_, _, 4) => 5,
+            _ => continue,
+        };
+        candidates.push((rank, offset));
+    }
+    candidates.sort_by_key(|(rank, _)| *rank);
+    for (_, offset) in candidates {
+        let format = be_u16(cmap, offset).unwrap_or(0);
+        let map = match format {
+            12 => parse_cmap_format12(cmap, offset),
+            4 => parse_cmap_format4(cmap, offset),
+            _ => continue,
+        };
+        if !map.is_empty() {
+            return map;
+        }
+    }
+    HashMap::new()
+}
+
+fn apply_cid_mapping(
+    mapping: &CidMapping,
+    gid_to_chars: &HashMap<u16, char>,
+    cid_to_gid: &CidToGid,
+    decode: &mut HashMap<u32, String>,
+) {
+    if let Some(base) = &mapping.inherited {
+        apply_cid_mapping(base, gid_to_chars, cid_to_gid, decode);
+    }
+    if mapping.identity {
+        match cid_to_gid {
+            CidToGid::Identity => {
+                for (&gid, &ch) in gid_to_chars {
+                    decode.insert(u32::from(gid), ch.to_string());
+                }
+            }
+            CidToGid::Table(table) => {
+                for (index, &gid) in table.iter().enumerate() {
+                    let Ok(cid) = u16::try_from(index) else {
+                        break;
+                    };
+                    if gid == 0 {
+                        continue;
+                    }
+                    if let Some(&ch) = gid_to_chars.get(&gid) {
+                        decode
+                            .entry(u32::from(cid))
+                            .or_insert_with(|| ch.to_string());
+                    }
+                }
+            }
+        }
+    }
+    for (&code, &cid) in &mapping.map {
+        decode.remove(&code);
+        let Some(gid) = cid_to_gid.gid_for(cid) else {
+            continue;
+        };
+        if gid == 0 {
+            continue;
+        }
+        if let Some(&ch) = gid_to_chars.get(&gid) {
+            decode.insert(code, ch.to_string());
+        }
+    }
+}
+
+/// 对没有 ToUnicode 且 Encoding 为 Identity-H/V 或自定义 CID CMap 的 Type0
+/// CIDFontType2，从嵌入 TrueType/OpenType 字体的 cmap 表反查 GID → Unicode，
+/// 再经 CMap 的 code → CID 与 `/CIDToGIDMap` 还原内容流码 → 字符映射。
+fn embedded_font_codec(doc: &Document, font: &Dictionary) -> Option<FontCodec> {
+    let descendants_obj = font.get(b"DescendantFonts").ok()?;
+    let descendants = deref_or(doc, descendants_obj).as_array().ok()?;
+    let cid = deref_or(doc, descendants.first()?).as_dict().ok()?;
+    let subtype = cid.get(b"Subtype").ok()?.as_name().ok()?;
+    if !subtype.eq_ignore_ascii_case(b"CIDFontType2") {
+        return None;
+    }
+    let font_program = embedded_font_program(doc, cid)?;
+    let gid_to_chars = embedded_font_gid_to_unicode(&font_program);
+    if gid_to_chars.is_empty() {
+        return None;
+    }
+    let cid_to_gid = parse_cid_to_gid(doc, cid)?;
+    let encoding = font.get(b"Encoding").ok()?;
+    let mapping = cid_mapping_for_encoding(doc, encoding, 0)?;
+    let code_len = if (1..=4).contains(&mapping.code_len) {
+        mapping.code_len
+    } else {
+        2
+    };
+    let mut decode = HashMap::new();
+    apply_cid_mapping(&mapping, &gid_to_chars, &cid_to_gid, &mut decode);
+    if code_len < 4 {
+        let max_code = 1u32 << (code_len * 8);
+        decode.retain(|code, _| *code < max_code);
+    }
+    if decode.is_empty() {
+        return None;
+    }
+    let mut encode = HashMap::new();
+    for (&code, unicode) in &decode {
+        let mut chars = unicode.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            let entry = encode.entry(ch).or_insert(code);
+            if code < *entry {
+                *entry = code;
+            }
+        }
+    }
+    Some(FontCodec::ToUnicode {
+        code_len,
+        decode,
+        encode,
+    })
+}
+
 fn font_codec(doc: &Document, font: &Dictionary) -> FontCodec {
     let subtype = font
         .get(b"Subtype")
@@ -534,11 +1489,11 @@ fn font_codec(doc: &Document, font: &Dictionary) -> FontCodec {
         }
     }
     if subtype.as_deref() == Some(&b"type0"[..]) {
-        if let Ok(Object::Name(name)) = font.get(b"Encoding") {
-            let lower = String::from_utf8_lossy(name).to_ascii_lowercase();
-            if lower.contains("ucs2-h") || lower.contains("utf16-h") {
-                return FontCodec::Utf16Be;
-            }
+        if let Some(codec) = type0_encoding_codec(doc, font) {
+            return codec;
+        }
+        if let Some(codec) = embedded_font_codec(doc, font) {
+            return codec;
         }
         return FontCodec::Unsupported;
     }
@@ -637,8 +1592,193 @@ fn parse_cid_widths(
     }
 }
 
+/// PDF 规范 `/DW2` 默认值 `[880 -1000]`：`v_y` 与垂直位移 `w1_y`。
+const DEFAULT_DW2_V_Y: f64 = 880.0;
+const DEFAULT_DW2_W1_Y: f64 = -1000.0;
+/// 竖排字形相对水平基线的近似上伸高度（1 em 的 0.88），
+/// 与 `/DW2` 默认 `v_y` 一致，用于由位置向量推导字形起点偏移。
+const DEFAULT_VERTICAL_ASCENT_EM: f64 = 0.88;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct VerticalGlyphMetric {
+    advance_em: f64,
+    v_x_em: f64,
+    v_y_em: f64,
+}
+
+fn cmap_name_is_vertical(name: &[u8]) -> bool {
+    String::from_utf8_lossy(name)
+        .to_ascii_lowercase()
+        .ends_with("-v")
+}
+
+fn cmap_dict_is_vertical(doc: &Document, dict: &Dictionary, depth: usize) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    if wmode_is_vertical(doc, dict) {
+        return true;
+    }
+    if cmap_key_name(doc, dict, b"CMapName").is_some_and(|name| cmap_name_is_vertical(&name)) {
+        return true;
+    }
+    if let Ok(use_obj) = dict.get(b"UseCMap") {
+        match deref_or(doc, use_obj) {
+            Object::Name(name) => return cmap_name_is_vertical(name),
+            Object::Stream(stream) => return cmap_stream_is_vertical(doc, stream, depth + 1),
+            Object::Dictionary(dict) => return cmap_dict_is_vertical(doc, dict, depth + 1),
+            _ => {}
+        }
+    }
+    false
+}
+
+fn cmap_stream_is_vertical(doc: &Document, stream: &Stream, depth: usize) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    if cmap_dict_is_vertical(doc, &stream.dict, depth) {
+        return true;
+    }
+    let Some(text) = stream_text_lossy(stream) else {
+        return false;
+    };
+    if cmap_text_wmode_vertical(&text) {
+        return true;
+    }
+    if parse_cmap_key_name(&text, "/CMapName")
+        .is_some_and(|name| cmap_name_is_vertical(name.as_bytes()))
+    {
+        return true;
+    }
+    parse_cmap_usecmap_names(&text)
+        .iter()
+        .any(|name| cmap_name_is_vertical(name.as_bytes()))
+}
+
+fn font_is_vertical(doc: &Document, font: &Dictionary) -> bool {
+    let Ok(encoding) = font.get(b"Encoding") else {
+        return false;
+    };
+    match deref_or(doc, encoding) {
+        Object::Name(name) => cmap_name_is_vertical(name),
+        Object::Stream(stream) => cmap_stream_is_vertical(doc, stream, 0),
+        Object::Dictionary(dict) => cmap_dict_is_vertical(doc, dict, 0),
+        _ => false,
+    }
+}
+
+fn cmap_text_wmode_vertical(text: &str) -> bool {
+    let mut search = 0usize;
+    while let Some(rel) = text[search..].find("/WMode") {
+        let idx = search + rel;
+        let after = text[idx + "/WMode".len()..].trim_start();
+        let num: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.'))
+            .collect();
+        if num
+            .parse::<f64>()
+            .is_ok_and(|mode| mode.is_finite() && mode.round() == 1.0)
+        {
+            return true;
+        }
+        search = idx + "/WMode".len();
+    }
+    false
+}
+
+fn wmode_is_vertical(doc: &Document, dict: &Dictionary) -> bool {
+    dict.get(b"WMode")
+        .ok()
+        .and_then(|obj| object_number(doc, obj))
+        .is_some_and(|mode| mode.is_finite() && mode.round() == 1.0)
+}
+
+fn add_cid_vertical_metric(
+    codec: &FontCodec,
+    cid: i64,
+    w1_y: f64,
+    v_x: f64,
+    v_y: f64,
+    out: &mut HashMap<char, VerticalGlyphMetric>,
+) {
+    let advance_em = w1_y.abs() / 1000.0;
+    if !advance_em.is_finite() || advance_em <= 0.0 || !(0..=0xFFFF).contains(&cid) {
+        return;
+    }
+    let v_x_em = if v_x.is_finite() { v_x / 1000.0 } else { 0.5 };
+    let v_y_em = if v_y.is_finite() {
+        v_y / 1000.0
+    } else {
+        DEFAULT_DW2_V_Y / 1000.0
+    };
+    if let Some(text) = codec.decode(&(cid as u16).to_be_bytes()) {
+        for ch in text.chars() {
+            out.entry(ch).or_insert(VerticalGlyphMetric {
+                advance_em,
+                v_x_em,
+                v_y_em,
+            });
+        }
+    }
+}
+
+/// 解析 `/W2` 竖排度量（`c [w1_y v_x v_y ...]` 或
+/// `c_first c_last w1_y v_x v_y`），完整保留垂直位移与位置向量 `(v_x, v_y)`；
+/// `v_x`/`v_y` 用于估算竖排字形相对文本位置的起点偏移。
+fn parse_cid_vertical_metrics(
+    doc: &Document,
+    array: &[Object],
+    codec: &FontCodec,
+    out: &mut HashMap<char, VerticalGlyphMetric>,
+) {
+    let mut i = 0usize;
+    while i < array.len() {
+        let Some(first) = object_number(doc, &array[i]).map(|v| v.round() as i64) else {
+            i += 1;
+            continue;
+        };
+        if i + 1 >= array.len() {
+            break;
+        }
+        let next = deref_or(doc, &array[i + 1]);
+        if let Ok(list) = next.as_array() {
+            let mut cid = first;
+            let mut j = 0usize;
+            while j + 2 < list.len() {
+                if let Some(w1_y) = object_number(doc, &list[j]) {
+                    let v_x = object_number(doc, &list[j + 1]).unwrap_or(f64::NAN);
+                    let v_y = object_number(doc, &list[j + 2]).unwrap_or(f64::NAN);
+                    add_cid_vertical_metric(codec, cid, w1_y, v_x, v_y, out);
+                }
+                cid += 1;
+                j += 3;
+            }
+            i += 2;
+        } else if i + 4 < array.len() {
+            let Some(last) = object_number(doc, &array[i + 1]).map(|v| v.round() as i64) else {
+                i += 1;
+                continue;
+            };
+            if let Some(w1_y) = object_number(doc, &array[i + 2]) {
+                let v_x = object_number(doc, &array[i + 3]).unwrap_or(f64::NAN);
+                let v_y = object_number(doc, &array[i + 4]).unwrap_or(f64::NAN);
+                if last >= first && last.saturating_sub(first) <= 0xFFFF {
+                    for cid in first..=last {
+                        add_cid_vertical_metric(codec, cid, w1_y, v_x, v_y, out);
+                    }
+                }
+            }
+            i += 5;
+        } else {
+            break;
+        }
+    }
+}
+
 /// 读取 PDF 字体自带的字宽表（简单字体 `/Widths`、Type0 `/W`/`/DW`），
-/// 缺失时返回空表，由 Helvetica/CJK 近似估算兜底。
+/// 竖排字体同时读取 `/W2`/`/DW2`；缺失时返回空表，由 Helvetica/CJK 近似估算兜底。
 fn font_metrics(doc: &Document, font: &Dictionary, codec: &FontCodec) -> FontMetrics {
     let subtype = font
         .get(b"Subtype")
@@ -653,6 +1793,7 @@ fn font_metrics(doc: &Document, font: &Dictionary, codec: &FontCodec) -> FontMet
         .unwrap_or_default();
     let mut metrics = FontMetrics::default();
     if subtype.as_deref() == Some(&b"type0"[..]) {
+        metrics.vertical = font_is_vertical(doc, font);
         if let Ok(descendants) = font.get(b"DescendantFonts") {
             if let Ok(array) = deref_or(doc, descendants).as_array() {
                 if let Some(first) = array.first() {
@@ -669,6 +1810,43 @@ fn font_metrics(doc: &Document, font: &Dictionary, codec: &FontCodec) -> FontMet
                         if let Ok(w_obj) = cid.get(b"W") {
                             if let Ok(w_array) = deref_or(doc, w_obj).as_array() {
                                 parse_cid_widths(doc, w_array, codec, &mut metrics.widths);
+                            }
+                        }
+                        if metrics.vertical {
+                            let dw2 = cid
+                                .get(b"DW2")
+                                .ok()
+                                .and_then(|o| deref_or(doc, o).as_array().ok());
+                            let default_v_y = dw2
+                                .and_then(|arr| arr.first())
+                                .and_then(|o| object_number(doc, o))
+                                .filter(|value| value.is_finite())
+                                .unwrap_or(DEFAULT_DW2_V_Y);
+                            let default_w1_y = dw2
+                                .and_then(|arr| arr.get(1))
+                                .and_then(|o| object_number(doc, o))
+                                .filter(|value| value.is_finite())
+                                .unwrap_or(DEFAULT_DW2_W1_Y);
+                            let default_width = default_w1_y.abs() / 1000.0;
+                            metrics.default_vertical_width = Some(if default_width.is_finite() {
+                                default_width
+                            } else {
+                                1.0
+                            });
+                            metrics.default_vertical_v_y = Some(if default_v_y.is_finite() {
+                                default_v_y / 1000.0
+                            } else {
+                                DEFAULT_DW2_V_Y / 1000.0
+                            });
+                            if let Ok(w2_obj) = cid.get(b"W2") {
+                                if let Ok(w2_array) = deref_or(doc, w2_obj).as_array() {
+                                    parse_cid_vertical_metrics(
+                                        doc,
+                                        w2_array,
+                                        codec,
+                                        &mut metrics.vertical_metrics,
+                                    );
+                                }
                             }
                         }
                     }
@@ -744,21 +1922,27 @@ enum ShowKind {
     Array,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum FallbackKind {
     Helvetica(&'static str),
     CjkUcs2,
     CjkUtf16,
+    CjkUcs2Vertical,
+    CjkUtf16Vertical,
 }
 
 impl FallbackKind {
+    fn is_vertical(&self) -> bool {
+        matches!(self, Self::CjkUcs2Vertical | Self::CjkUtf16Vertical)
+    }
+
     fn encode(&self, text: &str) -> Vec<u8> {
         match self {
             Self::Helvetica(_) => {
                 let (bytes, _, _) = encoding_rs::WINDOWS_1252.encode(text);
                 bytes.into_owned()
             }
-            Self::CjkUcs2 => {
+            Self::CjkUcs2 | Self::CjkUcs2Vertical => {
                 let mut out = Vec::with_capacity(text.len() * 2);
                 for ch in text.chars() {
                     let code = if (ch as u32) <= 0xFFFF {
@@ -770,7 +1954,7 @@ impl FallbackKind {
                 }
                 out
             }
-            Self::CjkUtf16 => {
+            Self::CjkUtf16 | Self::CjkUtf16Vertical => {
                 let mut out = Vec::with_capacity(text.len() * 2);
                 for unit in text.encode_utf16() {
                     out.extend_from_slice(&unit.to_be_bytes());
@@ -795,17 +1979,38 @@ fn helvetica_variant(base_font: Option<&[u8]>) -> &'static str {
     }
 }
 
-fn fallback_encoding(text: &str, base_font: Option<&[u8]>) -> (FallbackKind, Vec<u8>) {
+fn cjk_fallback_kind(text: &str, vertical: bool) -> FallbackKind {
+    if text.chars().all(|ch| u32::from(ch) <= 0xFFFF) {
+        if vertical {
+            FallbackKind::CjkUcs2Vertical
+        } else {
+            FallbackKind::CjkUcs2
+        }
+    } else if vertical {
+        FallbackKind::CjkUtf16Vertical
+    } else {
+        FallbackKind::CjkUtf16
+    }
+}
+
+fn fallback_encoding(
+    text: &str,
+    base_font: Option<&[u8]>,
+    vertical: bool,
+) -> (FallbackKind, Vec<u8>) {
+    // 竖排原字体的译文必须继续沿文本空间 -y 排布；Helvetica 无法竖排，
+    // 因此即使译文可编码为 WinAnsi 也使用带 -V CMap 的垂直中文 CID 字体。
+    if vertical {
+        let kind = cjk_fallback_kind(text, true);
+        return (kind, kind.encode(text));
+    }
     let (bytes, _, had_unmappable) = encoding_rs::WINDOWS_1252.encode(text);
     if !had_unmappable {
         let kind = FallbackKind::Helvetica(helvetica_variant(base_font));
         return (kind, bytes.into_owned());
     }
-    if text.chars().all(|ch| u32::from(ch) <= 0xFFFF) {
-        (FallbackKind::CjkUcs2, FallbackKind::CjkUcs2.encode(text))
-    } else {
-        (FallbackKind::CjkUtf16, FallbackKind::CjkUtf16.encode(text))
-    }
+    let kind = cjk_fallback_kind(text, false);
+    (kind, kind.encode(text))
 }
 
 /// 字号缩放下限：低于原字号 60% 时不再继续缩小，改为保留最小字号并给出
@@ -862,6 +2067,9 @@ fn char_width_em(ch: char, fallback: Option<FallbackKind>) -> f64 {
                 1.0
             }
         }
+        // 竖排标准 CJK 替代字体按全角 1em 前进，ASCII 保持直立并与
+        // 其它字符同列等距，避免半角前进导致字形在列内上下重叠。
+        Some(FallbackKind::CjkUcs2Vertical) | Some(FallbackKind::CjkUtf16Vertical) => 1.0,
         None => {
             let code = ch as u32;
             if (32..=126).contains(&code) {
@@ -879,11 +2087,15 @@ fn char_width_em(ch: char, fallback: Option<FallbackKind>) -> f64 {
 struct FontMetrics {
     widths: HashMap<char, f64>,
     default_width: Option<f64>,
+    vertical_metrics: HashMap<char, VerticalGlyphMetric>,
+    default_vertical_width: Option<f64>,
+    default_vertical_v_y: Option<f64>,
+    vertical: bool,
     monospace: bool,
 }
 
 impl FontMetrics {
-    fn width_em(&self, ch: char) -> Option<f64> {
+    fn horizontal_width_em(&self, ch: char) -> Option<f64> {
         if let Some(width) = self.widths.get(&ch) {
             return Some(*width);
         }
@@ -892,6 +2104,112 @@ impl FontMetrics {
         }
         self.default_width
     }
+
+    /// 竖排字符的完整度量：优先 `/W2`，缺失时按 `/DW2` 与水平字宽推导
+    /// （默认 `v_x` 为水平前进宽度的一半，符合 ISO 32000 9.7.4.3）。
+    fn vertical_glyph_metric(&self, ch: char) -> VerticalGlyphMetric {
+        if let Some(metric) = self.vertical_metrics.get(&ch) {
+            return *metric;
+        }
+        let advance_em = self.default_vertical_width.unwrap_or(1.0);
+        let horizontal_width = self.horizontal_width_em(ch).unwrap_or(1.0);
+        VerticalGlyphMetric {
+            advance_em,
+            v_x_em: horizontal_width * 0.5,
+            v_y_em: self
+                .default_vertical_v_y
+                .unwrap_or(DEFAULT_DW2_V_Y / 1000.0),
+        }
+    }
+
+    fn width_em(&self, ch: char) -> Option<f64> {
+        if self.vertical {
+            return Some(self.vertical_glyph_metric(ch).advance_em);
+        }
+        self.horizontal_width_em(ch)
+    }
+}
+
+/// 竖排字形盒相对文本位置（竖排原点，origin 1）的起点偏移。
+/// 位置向量 `v = (v_x, v_y)` 从水平原点指向竖排原点；水平基线原点位于
+/// 文本位置左侧 `v_x`、下方 `v_y`，字形盒顶边位于 `ascent - v_y`。
+/// 返回字形盒左上角在用户空间中的坐标；水平文本原样返回文本位置。
+fn vertical_box_start(
+    matrix: [f64; 6],
+    font_size: f64,
+    vertical: bool,
+    metrics: Option<&FontMetrics>,
+    first_char: Option<char>,
+) -> (f64, f64) {
+    if !vertical || !font_size.is_finite() || !matrix.iter().all(|value| value.is_finite()) {
+        return (matrix[4], matrix[5]);
+    }
+    let Some(ch) = first_char else {
+        return (matrix[4], matrix[5]);
+    };
+    let default_metric = VerticalGlyphMetric {
+        advance_em: 1.0,
+        v_x_em: 0.5,
+        v_y_em: DEFAULT_DW2_V_Y / 1000.0,
+    };
+    let metric = metrics
+        .map(|m| m.vertical_glyph_metric(ch))
+        .unwrap_or(default_metric);
+    let off_x_em = -metric.v_x_em;
+    let off_y_em = DEFAULT_VERTICAL_ASCENT_EM - metric.v_y_em;
+    let dx = font_size * (matrix[0] * off_x_em + matrix[2] * off_y_em);
+    let dy = font_size * (matrix[1] * off_x_em + matrix[3] * off_y_em);
+    if dx.is_finite() && dy.is_finite() {
+        (matrix[4] + dx, matrix[5] + dy)
+    } else {
+        (matrix[4], matrix[5])
+    }
+}
+
+/// 竖排文本首尾字符位置向量不同导致的总长度修正（em）：
+/// 首字符起点按 `v_y_first` 平移后，尾字符的底边相应按 `v_y_last - v_y_first`
+/// 伸缩，保持整体字形盒包围范围。
+fn vertical_box_adjust_em(text: &str, metrics: Option<&FontMetrics>) -> f64 {
+    let Some(metrics) = metrics.filter(|m| m.vertical) else {
+        return 0.0;
+    };
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else {
+        return 0.0;
+    };
+    let last = chars.next_back().unwrap_or(first);
+    let first_v_y = metrics.vertical_glyph_metric(first).v_y_em;
+    let last_v_y = metrics.vertical_glyph_metric(last).v_y_em;
+    let adjust = last_v_y - first_v_y;
+    if adjust.is_finite() {
+        adjust
+    } else {
+        0.0
+    }
+}
+
+/// 计算文本前进方向（用户空间单位向量）与方向缩放。
+/// 水平字体沿文本空间 +x（`matrix[0..2]`）；竖排字体沿文本空间 -y
+/// （默认 `w1_y = -1000`，在用户空间中随 `matrix[2..4]` 反向推进）。
+fn advance_direction(matrix: [f64; 6], vertical: bool) -> Option<(f64, f64, f64)> {
+    if !matrix.iter().all(|value| value.is_finite()) {
+        return None;
+    }
+    let (raw_x, raw_y) = if vertical {
+        (-matrix[2], -matrix[3])
+    } else {
+        (matrix[0], matrix[1])
+    };
+    let scale = (raw_x * raw_x + raw_y * raw_y).sqrt();
+    if !scale.is_finite() || scale <= 0.01 {
+        return None;
+    }
+    let dx = raw_x / scale;
+    let dy = raw_y / scale;
+    if !dx.is_finite() || !dy.is_finite() {
+        return None;
+    }
+    Some((dx, dy, scale))
 }
 
 fn deref_or<'a>(doc: &'a Document, obj: &'a Object) -> &'a Object {
@@ -917,41 +2235,86 @@ fn estimate_text_width(
         * font_size
 }
 
+/// 估算文本包围范围：在前进宽度基础上计入竖排首尾字符位置向量修正。
+fn estimate_text_extent(
+    text: &str,
+    font_size: f64,
+    fallback: Option<FallbackKind>,
+    metrics: Option<&FontMetrics>,
+) -> f64 {
+    estimate_text_width(text, font_size, fallback, metrics)
+        + vertical_box_adjust_em(text, metrics) * font_size
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct TextFit {
     scale: f64,
     overflow: bool,
 }
 
-/// 按页面右边界估算当前行可用宽度，返回字号缩放比例。
-/// 只处理水平正向文本矩阵；旋转/斜排或缺少页面边界时返回 None（保持原样）。
+/// 页面用户空间边界（CropBox 优先，缺失时回退到 MediaBox）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PageBox {
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+}
+
+/// 沿文本前进方向估算当前行到页面边界的可用距离，返回字号缩放比例。
+/// 水平/旋转/斜排文本以 `matrix[0..2]` 为前进方向；竖排字体（垂直 CMap）
+/// 沿文本空间 -y 推进，以 `-matrix[2..4]` 为前进方向；起点按首字符的
+/// `/W2` 位置向量 `(v_x, v_y)` 偏移到字形盒左上角，再沿该方向射线与页面盒
+/// 边界求交；缺少有效页面边界或起点不在页面盒内时返回 None（保持原样）。
 fn fit_text_scale(
     text: &str,
     font_size: f64,
     matrix: [f64; 6],
-    page_right: Option<f64>,
+    page_box: Option<PageBox>,
     fallback: Option<FallbackKind>,
     metrics: Option<&FontMetrics>,
 ) -> Option<TextFit> {
     if !font_size.is_finite() || font_size <= 0.0 {
         return None;
     }
-    let right = page_right?;
-    // matrix[0] 是文本 x 轴在用户空间的缩放/方向；仅处理水平正向文本。
-    if !matrix[0].is_finite() || matrix[0] <= 0.01 || matrix[1].abs() > 0.05 {
+    let bounds = page_box?;
+    let vertical =
+        metrics.is_some_and(|m| m.vertical) || fallback.is_some_and(|kind| kind.is_vertical());
+    let (dx, dy, direction_scale) = advance_direction(matrix, vertical)?;
+    let (start_x, start_y) =
+        vertical_box_start(matrix, font_size, vertical, metrics, text.chars().next());
+    if start_x < bounds.min_x - 0.01
+        || start_x > bounds.max_x + 0.01
+        || start_y < bounds.min_y - 0.01
+        || start_y > bounds.max_y + 0.01
+    {
         return None;
     }
-    let start_x = matrix[4];
-    if !start_x.is_finite() || start_x >= right {
+    const AXIS_EPSILON: f64 = 1e-6;
+    let mut distance = f64::INFINITY;
+    if dx > AXIS_EPSILON {
+        distance = distance.min((bounds.max_x - start_x) / dx);
+    } else if dx < -AXIS_EPSILON {
+        distance = distance.min((bounds.min_x - start_x) / dx);
+    }
+    if dy > AXIS_EPSILON {
+        distance = distance.min((bounds.max_y - start_y) / dy);
+    } else if dy < -AXIS_EPSILON {
+        distance = distance.min((bounds.min_y - start_y) / dy);
+    }
+    if !distance.is_finite() || distance <= 1.0 {
         return None;
     }
-    let effective_size = font_size * matrix[0];
+    let effective_size = font_size * direction_scale;
     // 预留页面边缘安全余量；即使原文本身已超出页面，也按页面可用宽度缩小译文。
-    let limit = (right - start_x) * WIDTH_SAFETY;
+    let limit = distance * WIDTH_SAFETY;
     if limit <= 1.0 {
         return None;
     }
-    let width = estimate_text_width(text, effective_size, fallback, metrics);
+    let width = estimate_text_extent(text, effective_size, fallback, metrics);
+    if !width.is_finite() {
+        return None;
+    }
     if width <= limit + 0.01 {
         return Some(TextFit {
             scale: 1.0,
@@ -973,7 +2336,7 @@ fn object_number(doc: &Document, obj: &Object) -> Option<f64> {
     }
 }
 
-fn box_right(doc: &Document, obj: &Object) -> Option<f64> {
+fn box_bounds(doc: &Document, obj: &Object) -> Option<PageBox> {
     let resolved = match doc.dereference(obj) {
         Ok((_, value)) => value,
         Err(_) => obj,
@@ -983,19 +2346,29 @@ fn box_right(doc: &Document, obj: &Object) -> Option<f64> {
         return None;
     }
     let x1 = object_number(doc, &array[0])?;
+    let y1 = object_number(doc, &array[1])?;
     let x2 = object_number(doc, &array[2])?;
-    Some(x1.max(x2))
+    let y2 = object_number(doc, &array[3])?;
+    if !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite() {
+        return None;
+    }
+    Some(PageBox {
+        min_x: x1.min(x2),
+        min_y: y1.min(y2),
+        max_x: x1.max(x2),
+        max_y: y1.max(y2),
+    })
 }
 
-/// 读取页面 CropBox/MediaBox（含 Parent 继承）的右边界。
-fn page_right_bound(doc: &Document, page_id: ObjectId) -> Option<f64> {
+/// 读取页面 CropBox/MediaBox（含 Parent 继承）的完整边界。
+fn page_box_bounds(doc: &Document, page_id: ObjectId) -> Option<PageBox> {
     let mut current = doc.get_dictionary(page_id).ok()?.clone();
     let mut seen = HashSet::new();
     for _ in 0..64 {
         for key in [b"CropBox".as_slice(), b"MediaBox".as_slice()] {
             if let Ok(obj) = current.get(key) {
-                if let Some(right) = box_right(doc, obj) {
-                    return Some(right);
+                if let Some(bounds) = box_bounds(doc, obj) {
+                    return Some(bounds);
                 }
             }
         }
@@ -1015,37 +2388,6 @@ fn page_right_bound(doc: &Document, page_id: ObjectId) -> Option<f64> {
         current = parent_dict.clone();
     }
     None
-}
-
-/// 读取页面继承的 Rotate 属性（角度，缺失时为 0）。
-fn page_rotation(doc: &Document, page_id: ObjectId) -> i64 {
-    let mut current = match doc.get_dictionary(page_id) {
-        Ok(dict) => dict.clone(),
-        Err(_) => return 0,
-    };
-    let mut seen = HashSet::new();
-    for _ in 0..64 {
-        if let Ok(obj) = current.get(b"Rotate") {
-            if let Some(angle) = object_number(doc, obj) {
-                return angle.round() as i64;
-            }
-        }
-        let Some(parent) = current
-            .get(b"Parent")
-            .ok()
-            .and_then(|o| o.as_reference().ok())
-        else {
-            break;
-        };
-        if !seen.insert(parent) {
-            break;
-        }
-        let Ok(parent_dict) = doc.get_dictionary(parent) else {
-            break;
-        };
-        current = parent_dict.clone();
-    }
-    0
 }
 
 fn set_show_text(
@@ -1108,11 +2450,17 @@ fn create_fallback_font(doc: &mut Document, kind: FallbackKind) -> ObjectId {
             font.set("Encoding", Object::Name(b"WinAnsiEncoding".to_vec()));
             doc.add_object(Object::Dictionary(font))
         }
-        FallbackKind::CjkUcs2 | FallbackKind::CjkUtf16 => {
-            let cmap = if matches!(kind, FallbackKind::CjkUcs2) {
-                b"UniGB-UCS2-H".as_slice()
-            } else {
-                b"UniGB-UTF16-H".as_slice()
+        FallbackKind::CjkUcs2
+        | FallbackKind::CjkUtf16
+        | FallbackKind::CjkUcs2Vertical
+        | FallbackKind::CjkUtf16Vertical => {
+            let vertical = kind.is_vertical();
+            let ucs2 = matches!(kind, FallbackKind::CjkUcs2 | FallbackKind::CjkUcs2Vertical);
+            let cmap = match (ucs2, vertical) {
+                (true, false) => b"UniGB-UCS2-H".as_slice(),
+                (false, false) => b"UniGB-UTF16-H".as_slice(),
+                (true, true) => b"UniGB-UCS2-V".as_slice(),
+                (false, true) => b"UniGB-UTF16-V".as_slice(),
             };
             let mut descriptor = Dictionary::new();
             descriptor.set("Type", Object::Name(b"FontDescriptor".to_vec()));
@@ -1159,6 +2507,24 @@ fn create_fallback_font(doc: &mut Document, kind: FallbackKind) -> ObjectId {
                     Object::Integer(500),
                 ]),
             );
+            if vertical {
+                // 与 -V CMap 配套的竖排度量：全角与 ASCII 均以 1em 沿列前进，
+                // ASCII（CID 1..95）位置向量取半宽 250、默认高度 880。
+                cid.set(
+                    "DW2",
+                    Object::Array(vec![Object::Integer(880), Object::Integer(-1000)]),
+                );
+                cid.set(
+                    "W2",
+                    Object::Array(vec![
+                        Object::Integer(1),
+                        Object::Integer(95),
+                        Object::Integer(-1000),
+                        Object::Integer(250),
+                        Object::Integer(880),
+                    ]),
+                );
+            }
             let cid_id = doc.add_object(Object::Dictionary(cid));
 
             let mut font = Dictionary::new();
@@ -1316,6 +2682,128 @@ struct LineGroup {
     ops: Vec<(usize, String)>,
 }
 
+struct CollisionLine<'a> {
+    along: f64,
+    perp: f64,
+    id: &'a str,
+}
+
+#[derive(Debug, Clone)]
+struct TextOpPosition {
+    matrix: [f64; 6],
+    vertical: bool,
+    font: Option<Vec<u8>>,
+    font_size: f64,
+}
+
+/// 只跟踪文本矩阵、字体与字号状态，记录每个文本显示操作最终的
+/// `Tm * CTM` 矩阵、是否竖排字体以及字体名称/字号，用于在写回前获取每个
+/// 文本单元字形起点与前进方向，检测译文是否侵入同一行/列上的相邻文本。
+/// 矩阵状态迁移必须与 `extract_page_ops` 保持一致。
+fn collect_text_op_positions(
+    content: &Content<Vec<Operation>>,
+    metrics: &BTreeMap<Vec<u8>, FontMetrics>,
+) -> HashMap<usize, TextOpPosition> {
+    let mut positions = HashMap::new();
+    let mut ctm = IDENTITY;
+    let mut ctm_stack: Vec<[f64; 6]> = Vec::new();
+    let mut font: Option<Vec<u8>> = None;
+    let mut font_size = 12.0f64;
+    let mut font_stack: Vec<(Option<Vec<u8>>, f64)> = Vec::new();
+    let mut tm = IDENTITY;
+    let mut tlm = IDENTITY;
+    let mut leading = 0.0f64;
+
+    for (op_index, op) in content.operations.iter().enumerate() {
+        match op.operator.as_str() {
+            "q" => {
+                ctm_stack.push(ctm);
+                font_stack.push((font.clone(), font_size));
+                continue;
+            }
+            "Q" => {
+                ctm = ctm_stack.pop().unwrap_or(IDENTITY);
+                let (restored_font, restored_size) = font_stack.pop().unwrap_or((None, 12.0));
+                font = restored_font;
+                font_size = restored_size;
+                continue;
+            }
+            "cm" => {
+                if let Some(m) = operand_matrix(op) {
+                    ctm = matrix_mul(m, ctm);
+                }
+                continue;
+            }
+            "BT" => {
+                tm = IDENTITY;
+                tlm = IDENTITY;
+                continue;
+            }
+            "Tf" => {
+                if let Some(Object::Name(name)) = op.operands.first() {
+                    font = Some(name.clone());
+                }
+                if let Some(size) = op.operands.get(1).and_then(operand_number) {
+                    if size.is_finite() && size > 0.0 {
+                        font_size = size;
+                    }
+                }
+                continue;
+            }
+            "Tm" => {
+                if let Some(m) = operand_matrix(op) {
+                    tm = m;
+                    tlm = m;
+                }
+                continue;
+            }
+            "Td" | "TD" => {
+                let tx = op.operands.first().and_then(operand_number);
+                let ty = op.operands.get(1).and_then(operand_number);
+                if let (Some(tx), Some(ty)) = (tx, ty) {
+                    tlm = matrix_mul(matrix_translate(tx, ty), tlm);
+                    tm = tlm;
+                    if op.operator == "TD" {
+                        leading = -ty;
+                    }
+                }
+                continue;
+            }
+            "TL" => {
+                if let Some(value) = op.operands.first().and_then(operand_number) {
+                    leading = value;
+                }
+                continue;
+            }
+            "T*" | "'" | "\"" => {
+                tlm = matrix_mul(matrix_translate(0.0, -leading), tlm);
+                tm = tlm;
+                if op.operator == "T*" {
+                    continue;
+                }
+            }
+            "Tj" | "TJ" => {}
+            _ => continue,
+        }
+        if show_kind(&op.operator).is_some() {
+            let vertical = font
+                .as_ref()
+                .and_then(|name| metrics.get(name))
+                .is_some_and(|m| m.vertical);
+            positions.insert(
+                op_index,
+                TextOpPosition {
+                    matrix: matrix_mul(tm, ctm),
+                    vertical,
+                    font: font.clone(),
+                    font_size,
+                },
+            );
+        }
+    }
+    positions
+}
+
 /// 遍历一页内容流，按文本显示操作提取单元（需先获得页面字体表）。
 /// 同一基线（同一行）上的连续文本显示操作聚合为一个可翻译单元，避免把
 /// PDF 的单词/字距切分成碎片导致逐片翻译和写回重叠；同一基线上水平间隔
@@ -1325,6 +2813,7 @@ fn extract_page_ops(
     page_id: ObjectId,
     page_number: usize,
     fonts: &BTreeMap<Vec<u8>, FontCodec>,
+    metrics: &BTreeMap<Vec<u8>, FontMetrics>,
     content: &Content<Vec<lopdf::content::Operation>>,
 ) -> (Vec<PageTextLine>, usize) {
     let mut groups: Vec<LineGroup> = Vec::new();
@@ -1430,6 +2919,10 @@ fn extract_page_ops(
             continue;
         };
         let _ = (page_id, page_number, doc);
+        let vertical_font = current_font
+            .as_ref()
+            .and_then(|name| metrics.get(name))
+            .is_some_and(|m| m.vertical);
         let spacing = split_ws(&decoded);
         if spacing.text.is_empty() && decoded.is_empty() {
             continue;
@@ -1437,8 +2930,10 @@ fn extract_page_ops(
         let combined = matrix_mul(tm, ctm);
         let baseline_y = combined[5];
         let start_x = combined[4];
-        let horizontal =
-            combined[0].is_finite() && combined[0].abs() > 0.01 && combined[1].abs() <= 0.05;
+        let horizontal = !vertical_font
+            && combined[0].is_finite()
+            && combined[0].abs() > 0.01
+            && combined[1].abs() <= 0.05;
         let effective_size = if horizontal {
             current_size * combined[0].abs()
         } else {
@@ -1452,13 +2947,17 @@ fn extract_page_ops(
         let x_end = start_x + width;
         let gap_limit = (effective_size * 1.5).max(12.0);
         let is_whitespace_only = spacing.text.is_empty();
-        if let Some(group) = groups.last_mut() {
-            let same_line = (baseline_y - group.y).abs() <= LINE_TOLERANCE;
-            let close_enough = !horizontal || start_x - group.x_end <= gap_limit;
-            if same_line && close_enough {
-                group.x_end = group.x_end.max(x_end);
-                group.ops.push((op_index, decoded));
-                continue;
+        // 竖排字体按列自上而下推进，不同列可能共享同一顶部基线；
+        // 不做水平行合并，避免把相邻竖排列误并为同一翻译单元。
+        if !vertical_font {
+            if let Some(group) = groups.last_mut() {
+                let same_line = (baseline_y - group.y).abs() <= LINE_TOLERANCE;
+                let close_enough = !horizontal || start_x - group.x_end <= gap_limit;
+                if same_line && close_enough {
+                    group.x_end = group.x_end.max(x_end);
+                    group.ops.push((op_index, decoded));
+                    continue;
+                }
             }
         }
         if is_whitespace_only {
@@ -1508,6 +3007,128 @@ fn page_content(
         .map_err(|e| AdapterError::MalformedArchive(format!("PDF 内容流解析失败：{}", e)))
 }
 
+const MAX_XOBJECT_IMAGE_DEPTH: usize = 4;
+
+#[derive(Default)]
+struct ImageScanState {
+    memo: HashMap<ObjectId, bool>,
+    visiting: HashSet<ObjectId>,
+}
+
+/// 判断内容流是否实际绘制了图像：内联图像，或通过 `Do` 调用的图像/表单 XObject。
+fn content_draws_image(
+    doc: &Document,
+    content: &Content<Vec<Operation>>,
+    resources: &Dictionary,
+    depth: usize,
+    state: &mut ImageScanState,
+) -> bool {
+    if content
+        .operations
+        .iter()
+        .any(|op| matches!(op.operator.as_str(), "BI" | "ID" | "EI"))
+    {
+        return true;
+    }
+    let Some(xobjects) = resources
+        .get(b"XObject")
+        .ok()
+        .and_then(|obj| deref_or(doc, obj).as_dict().ok())
+    else {
+        return false;
+    };
+    content.operations.iter().any(|op| {
+        if op.operator != "Do" {
+            return false;
+        }
+        let Some(Object::Name(name)) = op.operands.first() else {
+            return false;
+        };
+        let Ok(child) = xobjects.get(name) else {
+            return false;
+        };
+        xobject_draws_image(doc, child, resources, depth + 1, state)
+    })
+}
+
+/// 判断被调用的 XObject 是否绘制图像（含 Form XObject 内嵌图像），限制递归深度。
+/// 只对被实际调用且带有自身 Resources 的对象做 memo，避免共享表单被反复遍历。
+fn xobject_draws_image(
+    doc: &Document,
+    obj: &Object,
+    parent_resources: &Dictionary,
+    depth: usize,
+    state: &mut ImageScanState,
+) -> bool {
+    if depth > MAX_XOBJECT_IMAGE_DEPTH {
+        return false;
+    }
+    let object_id = obj.as_reference().ok();
+    if let Some(id) = object_id {
+        if let Some(cached) = state.memo.get(&id) {
+            return *cached;
+        }
+        if !state.visiting.insert(id) {
+            return false;
+        }
+    }
+    let mut cacheable = true;
+    let result = match deref_or(doc, obj) {
+        Object::Stream(stream) => {
+            let subtype = stream
+                .dict
+                .get(b"Subtype")
+                .ok()
+                .map(|value| deref_or(doc, value))
+                .and_then(|value| value.as_name().ok().map(|name| name.to_vec()));
+            if subtype.as_deref() == Some(b"Image") {
+                true
+            } else if subtype.as_deref() == Some(b"Form") {
+                let own_resources = stream
+                    .dict
+                    .get(b"Resources")
+                    .ok()
+                    .and_then(|value| deref_or(doc, value).as_dict().ok());
+                if own_resources.is_none() {
+                    cacheable = false;
+                }
+                let resources = own_resources.unwrap_or(parent_resources);
+                let data = stream
+                    .decompressed_content()
+                    .unwrap_or_else(|_| stream.content.clone());
+                match Content::decode(&data) {
+                    Ok(content) => content_draws_image(doc, &content, resources, depth, state),
+                    Err(_) => false,
+                }
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
+    if let Some(id) = object_id {
+        state.visiting.remove(&id);
+        if cacheable {
+            state.memo.insert(id, result);
+        }
+    }
+    result
+}
+
+/// 判断页面内容流是否实际绘制了图片/扫描内容。
+fn page_has_image(
+    doc: &Document,
+    page_id: ObjectId,
+    content: &Content<Vec<lopdf::content::Operation>>,
+    state: &mut ImageScanState,
+) -> bool {
+    let Ok(page) = doc.get_dictionary(page_id) else {
+        return false;
+    };
+    let resources = resolve_page_resources(doc, page);
+    content_draws_image(doc, content, &resources, 0, state)
+}
+
 impl DocumentAdapter for PdfAdapter {
     fn format(&self) -> DocFormat {
         DocFormat::Pdf
@@ -1527,16 +3148,44 @@ impl DocumentAdapter for PdfAdapter {
         let mut unmapped_total = 0usize;
         let mut unsupported_font_names = 0usize;
         let mut no_text_pages: Vec<usize> = Vec::new();
+        let mut image_only_pages: Vec<usize> = Vec::new();
+        let mut empty_pages: Vec<usize> = Vec::new();
+        let mut text_only_pages = 0usize;
+        let mut mixed_page_nums: Vec<usize> = Vec::new();
         let signed = pdf_has_signature(&doc);
+        let archive_descriptor = pdf_archive_descriptor(&doc);
+        let tagged = doc
+            .catalog()
+            .ok()
+            .is_some_and(|catalog| pdf_is_tagged(&doc, catalog));
+        let mut image_scan = ImageScanState::default();
         for (page_num, page_id) in &pages {
             let content = page_content(&doc, *page_id)?;
             let (fonts, unsupported) = page_font_codecs(&doc, *page_id);
+            let metrics = page_font_metrics(&doc, *page_id, &fonts);
             unsupported_font_names += unsupported;
-            let (page_ops, unmapped) =
-                extract_page_ops(&doc, *page_id, *page_num as usize, &fonts, &content);
+            let (page_ops, unmapped) = extract_page_ops(
+                &doc,
+                *page_id,
+                *page_num as usize,
+                &fonts,
+                &metrics,
+                &content,
+            );
             unmapped_total += unmapped;
-            if page_ops.is_empty() && unmapped == 0 {
+            let has_text = !page_ops.is_empty() || unmapped > 0;
+            let has_image = page_has_image(&doc, *page_id, &content, &mut image_scan);
+            if has_text && has_image {
+                mixed_page_nums.push(*page_num as usize);
+            } else if has_text {
+                text_only_pages += 1;
+            } else {
                 no_text_pages.push(*page_num as usize);
+                if has_image {
+                    image_only_pages.push(*page_num as usize);
+                } else {
+                    empty_pages.push(*page_num as usize);
+                }
             }
             for line in page_ops {
                 let id = unit_id("pdf", "", units.len());
@@ -1579,24 +3228,70 @@ impl DocumentAdapter for PdfAdapter {
             ));
         }
         if !no_text_pages.is_empty() {
+            let mut details = Vec::new();
+            if !image_only_pages.is_empty() {
+                details.push(format!(
+                    "图片/扫描页 {} 页：{}",
+                    image_only_pages.len(),
+                    format_page_list(&image_only_pages)
+                ));
+            }
+            if !empty_pages.is_empty() {
+                details.push(format!(
+                    "无图片的空白/纯图形页 {} 页：{}",
+                    empty_pages.len(),
+                    format_page_list(&empty_pages)
+                ));
+            }
+            let ocr_note = if image_only_pages.is_empty() {
+                ""
+            } else {
+                "；图片/扫描页未启用 OCR，图像中的文字保持原样"
+            };
             warnings.push(DocumentWarning::new(
                 "pdf_pages_without_text",
                 format!(
-                    "有 {} 页未检测到可翻译文本（{}，可能为扫描页、纯图片页或空白页），这些页面保持原样",
+                    "有 {} 页未检测到可翻译文本：{}，这些页面保持原样{}",
                     no_text_pages.len(),
-                    format_page_list(&no_text_pages)
+                    details.join("；"),
+                    ocr_note
                 ),
+            ));
+        }
+        if !mixed_page_nums.is_empty() {
+            warnings.push(DocumentWarning::new(
+                "pdf_mixed_pages",
+                format!(
+                    "有 {} 页同时包含文本与图片（{}）；仅翻译可提取的文本层，页面图片及图片内文字保持原样（未启用 OCR）",
+                    mixed_page_nums.len(),
+                    format_page_list(&mixed_page_nums)
+                ),
+            ));
+        }
+        if let Some(archive) = archive_descriptor {
+            warnings.push(DocumentWarning::new(
+                "pdf_archive_conformance_risk",
+                format!(
+                    "检测到 {}；导出会写回译文并可能替换字体，PDF/A 归档一致性可能失效，请保留原件并在导出后用 PDF/A 校验器复核",
+                    archive
+                ),
+            ));
+        }
+        if tagged {
+            warnings.push(DocumentWarning::new(
+                "pdf_tagged_structure_preserved",
+                "检测到 Tagged PDF 逻辑结构（StructTreeRoot/MarkInfo）；导出会保留原结构对象，但不会重建标记内容与 StructTree 映射，译文与原标记的对应关系、阅读顺序和无障碍语义可能变化",
             ));
         }
         if signed {
             warnings.push(DocumentWarning::new(
                 "pdf_signature_detected",
-                "检测到 PDF 数字签名或签名域；修改后原签名将失效，请另存文件并自行重新签名",
+                "检测到 PDF 数字签名或签名域；导出会写回译文并使原签名失效，导出的文件不再具有有效签名，请另存文件并在需要时重新签名",
             ));
         }
         warnings.push(DocumentWarning::new(
             "pdf_layout_partial",
-            "PDF 页面版式保留（文本型文件，译文保持原位置与行结构，水平文本过长时会优先自动缩小字号至原字号的 60% 下限（旋转/竖排文本不缩放），不自动换行；最小字号下仍可能超出页面）；原字体无法表示译文时改用 PDF 标准替代字体，不保证像素级一致",
+            "PDF 页面版式保留（文本型文件，译文保持原位置与行结构，水平/旋转/竖排文本过长时会沿文本方向按页面边界自动缩小字号至原字号的 60% 下限，不自动换行；最小字号下仍可能超出页面）；原字体无法表示译文时改用 PDF 标准替代字体，不保证像素级一致",
         ));
         let parts = vec![PackagePartSummary {
             path: String::new(),
@@ -1614,6 +3309,13 @@ impl DocumentAdapter for PdfAdapter {
         );
         caps.page_count = Some(pages.len());
         caps.notes.push(format!("页数：{}", pages.len()));
+        caps.notes.push(format!(
+            "页面分类：文本页 {}、混合（文本+图片）页 {}、图片/扫描页 {}、空白/纯图形页 {}",
+            text_only_pages,
+            mixed_page_nums.len(),
+            image_only_pages.len(),
+            empty_pages.len()
+        ));
         caps.notes.push(
             "扫描版 PDF 不支持 OCR/图像文字清理；原字体无法表示译文时改用 PDF 标准替代字体"
                 .to_string(),
@@ -1645,7 +3347,11 @@ impl DocumentAdapter for PdfAdapter {
         }
         let pages = doc.get_pages();
         let mut by_page: HashMap<usize, Vec<(&TextUnit, &String)>> = HashMap::new();
+        let mut units_by_page: HashMap<usize, Vec<&TextUnit>> = HashMap::new();
         for (unit, translation) in units.iter().zip(translations.iter()) {
+            if let TextAnchor::Pdf { page, .. } = &unit.anchor {
+                units_by_page.entry(*page).or_default().push(unit);
+            }
             let Some(translated) = translation else {
                 continue;
             };
@@ -1661,6 +3367,7 @@ impl DocumentAdapter for PdfAdapter {
         let mut scaled_units = 0usize;
         let mut overflow_units = 0usize;
         let mut unscaled_long_units = 0usize;
+        let mut collision_units = 0usize;
         let mut min_scale = 1.0f64;
         let mut page_updates: Vec<PageUpdate> = Vec::new();
 
@@ -1671,11 +3378,88 @@ impl DocumentAdapter for PdfAdapter {
             let mut content = page_content(&doc, *page_id)?;
             let (fonts, _) = page_font_codecs(&doc, *page_id);
             let metrics = page_font_metrics(&doc, *page_id, &fonts);
+            let positions = collect_text_op_positions(&content, &metrics);
+            let mut collision_groups: HashMap<(i64, i64), Vec<CollisionLine<'_>>> = HashMap::new();
+            if let Some(page_units) = units_by_page.get(&(*page_num as usize)) {
+                for unit in page_units {
+                    let TextAnchor::Pdf { ops, .. } = &unit.anchor else {
+                        continue;
+                    };
+                    let Some(first_op) = ops.first() else {
+                        continue;
+                    };
+                    let Some(position) = positions.get(&first_op.object_index) else {
+                        continue;
+                    };
+                    let Some((dir_x, dir_y, _)) =
+                        advance_direction(position.matrix, position.vertical)
+                    else {
+                        continue;
+                    };
+                    let origin_metrics = position.font.as_ref().and_then(|name| metrics.get(name));
+                    let (origin_x, origin_y) = vertical_box_start(
+                        position.matrix,
+                        position.font_size,
+                        position.vertical,
+                        origin_metrics,
+                        unit.source_text.chars().next(),
+                    );
+                    let key = (
+                        (dir_x * 1000.0).round() as i64,
+                        (dir_y * 1000.0).round() as i64,
+                    );
+                    collision_groups
+                        .entry(key)
+                        .or_default()
+                        .push(CollisionLine {
+                            along: dir_x * origin_x + dir_y * origin_y,
+                            perp: dir_x * origin_y - dir_y * origin_x,
+                            id: unit.id.as_str(),
+                        });
+                }
+            }
+            let mut collision_limits: HashMap<&str, f64> = HashMap::new();
+            let mut buckets: HashMap<i64, Vec<&CollisionLine<'_>>> = HashMap::new();
+            for group in collision_groups.values() {
+                buckets.clear();
+                for line in group {
+                    let bucket = (line.perp / LINE_TOLERANCE).floor() as i64;
+                    buckets.entry(bucket).or_default().push(line);
+                }
+                for bucket_lines in buckets.values_mut() {
+                    bucket_lines.sort_by(|a, b| a.along.total_cmp(&b.along));
+                }
+                for line in group {
+                    let bucket = (line.perp / LINE_TOLERANCE).floor() as i64;
+                    let mut next_start: Option<f64> = None;
+                    for candidate_bucket in [bucket - 1, bucket, bucket + 1] {
+                        let Some(candidates) = buckets.get(&candidate_bucket) else {
+                            continue;
+                        };
+                        let start = candidates
+                            .partition_point(|candidate| candidate.along <= line.along + 0.01);
+                        for candidate in &candidates[start..] {
+                            let distance = candidate.along - line.along;
+                            if next_start.is_some_and(|best| distance >= best) {
+                                break;
+                            }
+                            if candidate.id != line.id
+                                && (candidate.perp - line.perp).abs() <= LINE_TOLERANCE
+                            {
+                                next_start = Some(distance);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(distance) = next_start {
+                        collision_limits.insert(line.id, distance);
+                    }
+                }
+            }
             let base_fonts = page_font_base_fonts(&doc, *page_id);
-            // 旋转页面的视觉右边界不在用户空间 x 轴上，无法用简单右边界
-            // 估算宽度；仅对未旋转页面启用自动缩小，避免错误压缩字号。
-            let page_right = page_right_bound(&doc, *page_id)
-                .filter(|_| page_rotation(&doc, *page_id).rem_euclid(360) == 0);
+            // 页面边界与文本前进方向共同决定可用宽度；旋转页面和竖排/斜排文本
+            // 一律在用户空间中沿基线方向求交，不依赖视觉旋转后的坐标轴。
+            let page_box = page_box_bounds(&doc, *page_id);
             let mut used_names: std::collections::BTreeSet<Vec<u8>> =
                 fonts.keys().cloned().collect();
             let mut next_fallback_name = 1usize;
@@ -1843,23 +3627,47 @@ impl DocumentAdapter for PdfAdapter {
                 let combined = matrix_mul(tm, ctm);
                 let current_size_num = current_size.as_ref().and_then(operand_number);
                 let current_metrics = current_font.as_ref().and_then(|name| metrics.get(name));
-                let scale_eligible = page_right.is_some()
-                    && combined[0].is_finite()
-                    && combined[0] > 0.01
-                    && combined[1].abs() <= 0.05;
-                if !scale_eligible {
+                let current_vertical = current_metrics.is_some_and(|m| m.vertical);
+                let direction_scale = advance_direction(combined, current_vertical)
+                    .map(|(_, _, scale)| scale)
+                    .unwrap_or(0.0);
+                let collision_limit = collision_limits.get(unit.id.as_str()).copied();
+                let collision_size = current_size_num.unwrap_or(12.0) * direction_scale;
+                let collision_risk = |width: f64| {
+                    collision_limit.is_some_and(|limit| {
+                        direction_scale.is_finite()
+                            && direction_scale > 0.01
+                            && collision_size.is_finite()
+                            && collision_size > 0.0
+                            && width.is_finite()
+                            && width > limit + 0.01
+                    })
+                };
+                let fit_for = |fallback: Option<FallbackKind>,
+                               metrics: Option<&FontMetrics>|
+                 -> Option<TextFit> {
+                    let size = current_size_num?;
+                    current_size.as_ref()?;
+                    fit_text_scale(
+                        &replacement_text,
+                        size,
+                        combined,
+                        page_box,
+                        fallback,
+                        metrics,
+                    )
+                };
+                if fit_for(None, current_metrics).is_none() {
                     if let Some(size_val) = current_size_num {
-                        let direction_scale =
-                            (combined[0] * combined[0] + combined[1] * combined[1]).sqrt();
                         let effective_size = size_val * direction_scale;
                         if effective_size.is_finite() && effective_size > 0.01 {
-                            let source_width = estimate_text_width(
+                            let source_width = estimate_text_extent(
                                 &unit.source_text,
                                 effective_size,
                                 None,
                                 current_metrics,
                             );
-                            let translated_width = estimate_text_width(
+                            let translated_width = estimate_text_extent(
                                 &replacement_text,
                                 effective_size,
                                 None,
@@ -1871,20 +3679,6 @@ impl DocumentAdapter for PdfAdapter {
                         }
                     }
                 }
-                let fit_for = |fallback: Option<FallbackKind>,
-                               metrics: Option<&FontMetrics>|
-                 -> Option<TextFit> {
-                    let size = current_size_num?;
-                    current_size.as_ref()?;
-                    fit_text_scale(
-                        &replacement_text,
-                        size,
-                        combined,
-                        page_right,
-                        fallback,
-                        metrics,
-                    )
-                };
                 if let Some(encoded) = codec.encode(&replacement_text) {
                     let mut fit: Option<(f64, TextFit)> = None;
                     if let (Some(size_val), Some(result)) =
@@ -1897,6 +3691,17 @@ impl DocumentAdapter for PdfAdapter {
                     if set_show_text(op, &kind, encoded, false) {
                         applied_here = true;
                         patched_units += 1;
+                        let final_scale = fit.map(|(_, result)| result.scale).unwrap_or(1.0);
+                        if collision_risk(
+                            estimate_text_extent(
+                                &replacement_text,
+                                collision_size,
+                                None,
+                                current_metrics,
+                            ) * final_scale,
+                        ) {
+                            collision_units += 1;
+                        }
                         if let (Some(font_name), Some((size_val, result))) =
                             (current_font.clone(), fit)
                         {
@@ -1920,13 +3725,15 @@ impl DocumentAdapter for PdfAdapter {
                 }
 
                 // 原字体无法表示译文时，使用 PDF 标准替代字体（Helvetica 或
-                // 预定义 CMap 的中文 CID 字体），仅替换字体与文本操作数，
+                // 预定义 CMap 的中文 CID 字体；竖排原字体使用 -V 竖排 CMap
+                // 与 /DW2、/W2 竖排度量），仅替换字体与文本操作数，
                 // 不改动页面尺寸、图形或其它对象。
                 let base = current_font
                     .as_ref()
                     .and_then(|name| base_fonts.get(name))
                     .map(|v| v.as_slice());
-                let (fallback_kind, encoded) = fallback_encoding(&replacement_text, base);
+                let (fallback_kind, encoded) =
+                    fallback_encoding(&replacement_text, base, current_vertical);
                 let fit = fit_for(Some(fallback_kind), None);
                 let fallback_name = if let Some((_, existing)) =
                     fallbacks.iter().find(|(k, _)| *k == fallback_kind)
@@ -1944,6 +3751,17 @@ impl DocumentAdapter for PdfAdapter {
                     name
                 };
                 if set_show_text(op, &kind, encoded, true) {
+                    let final_scale = fit.map(|result| result.scale).unwrap_or(1.0);
+                    if collision_risk(
+                        estimate_text_extent(
+                            &replacement_text,
+                            collision_size,
+                            Some(fallback_kind),
+                            None,
+                        ) * final_scale,
+                    ) {
+                        collision_units += 1;
+                    }
                     let (size, scaled) = match fit {
                         Some(result) if result.scale < 0.999 => {
                             let base_size = current_size_num.unwrap_or(12.0);
@@ -2077,8 +3895,17 @@ impl DocumentAdapter for PdfAdapter {
             warnings.push(DocumentWarning::new(
                 "pdf_text_unscaled_risk",
                 format!(
-                    "有 {} 个文本单元因旋转/竖排或旋转页面未参与自动缩小字号，译文较长时可能超出页面，请导出后检查版式",
+                    "有 {} 个文本单元因缺少有效页面边界或文本方向异常未参与自动缩小字号，译文较长时可能超出页面，请导出后检查版式",
                     unscaled_long_units
+                ),
+            ));
+        }
+        if collision_units > 0 {
+            warnings.push(DocumentWarning::new(
+                "pdf_text_collision_risk",
+                format!(
+                    "有 {} 个文本单元因译文较长，沿文本方向估算宽度超过同一基线上相邻文本的起始位置，可能与相邻栏/单元格文字重叠，请导出后检查版式",
+                    collision_units
                 ),
             ));
         }
@@ -2167,6 +3994,7 @@ impl DocumentAdapter for PdfAdapter {
             b"StructTreeRoot",
             b"MarkInfo",
             b"Metadata",
+            b"OutputIntents",
             b"Lang",
         ] {
             let a = catalog_orig.get(key).ok();
@@ -2428,11 +4256,15 @@ mod tests {
 
         let analyzed = StructuredDocument::analyze(&signed_bytes, "signed.pdf").unwrap();
         assert_eq!(analyzed.units.len(), 1);
-        assert!(analyzed
+        let signature = analyzed
             .manifest
             .warnings
             .iter()
-            .any(|w| w.code == "pdf_signature_detected"));
+            .find(|w| w.code == "pdf_signature_detected")
+            .expect("应提示数字签名");
+        assert!(signature.message.contains("原签名失效"));
+        assert!(signature.message.contains("不再具有有效签名"));
+        assert!(signature.message.contains("另存文件"));
         assert!(analyzed
             .manifest
             .warnings
@@ -2445,6 +4277,372 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.code == "pdf_signature_detected"));
+    }
+
+    #[test]
+    fn pdf_reports_pdfa_warning_from_xmp_and_output_intent_and_allows_export() {
+        use lopdf::{Dictionary, Object, Stream, StringFormat};
+
+        let pdf = build_pdf("BT /F1 12 Tf 72 720 Td (Archive Hello) Tj ET");
+        let mut doc = lopdf::Document::load_mem(&pdf).unwrap();
+        let xmp = br#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/">
+   <pdfaid:part>2</pdfaid:part>
+   <pdfaid:conformance>B</pdfaid:conformance>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"#;
+        let mut meta_dict = Dictionary::new();
+        meta_dict.set("Type", Object::Name(b"Metadata".to_vec()));
+        meta_dict.set("Subtype", Object::Name(b"XML".to_vec()));
+        let meta_id = doc.add_object(Object::Stream(Stream::new(meta_dict, xmp.to_vec())));
+        let mut intent = Dictionary::new();
+        intent.set("Type", Object::Name(b"OutputIntent".to_vec()));
+        intent.set("S", Object::Name(b"GTS_PDFA1".to_vec()));
+        intent.set(
+            "OutputConditionIdentifier",
+            Object::String(b"sRGB".to_vec(), StringFormat::Literal),
+        );
+        let intent_id = doc.add_object(Object::Dictionary(intent));
+        {
+            let catalog = doc.catalog_mut().unwrap();
+            catalog.set("Metadata", Object::Reference(meta_id));
+            catalog.set(
+                "OutputIntents",
+                Object::Array(vec![Object::Reference(intent_id)]),
+            );
+        }
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+
+        let analyzed = StructuredDocument::analyze(&bytes, "pdfa.pdf").unwrap();
+        let archive = analyzed
+            .manifest
+            .warnings
+            .iter()
+            .find(|w| w.code == "pdf_archive_conformance_risk")
+            .expect("应提示 PDF/A 归档一致性风险");
+        assert!(
+            archive.message.contains("PDF/A-2B"),
+            "实际提示：{}",
+            archive.message
+        );
+        assert!(!analyzed
+            .manifest
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_tagged_structure_preserved"));
+
+        let results = vec![UnitResult::done(&analyzed.units[0], "Bonjour")];
+        let artifact = analyzed.rebuild(&results).unwrap();
+        assert!(artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_archive_conformance_risk"));
+        let out = lopdf::Document::load_mem(&artifact.bytes).unwrap();
+        let catalog = out.catalog().unwrap();
+        assert!(catalog.get(b"OutputIntents").is_ok());
+        assert!(catalog.get(b"Metadata").is_ok());
+    }
+
+    #[test]
+    fn pdf_detects_pdfa_from_output_intent_without_xmp() {
+        use lopdf::{Dictionary, Object, StringFormat};
+
+        let pdf = build_pdf("BT /F1 12 Tf 72 720 Td (Archive Hello) Tj ET");
+        let mut doc = lopdf::Document::load_mem(&pdf).unwrap();
+        let mut intent = Dictionary::new();
+        intent.set("Type", Object::Name(b"OutputIntent".to_vec()));
+        intent.set("S", Object::Name(b"GTS_PDFA1".to_vec()));
+        intent.set(
+            "OutputConditionIdentifier",
+            Object::String(b"sRGB".to_vec(), StringFormat::Literal),
+        );
+        let intent_id = doc.add_object(Object::Dictionary(intent));
+        doc.catalog_mut().unwrap().set(
+            "OutputIntents",
+            Object::Array(vec![Object::Reference(intent_id)]),
+        );
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+
+        let analyzed = StructuredDocument::analyze(&bytes, "pdfa-intent.pdf").unwrap();
+        let archive = analyzed
+            .manifest
+            .warnings
+            .iter()
+            .find(|w| w.code == "pdf_archive_conformance_risk")
+            .expect("应提示 PDF/A 输出意图");
+        assert!(
+            archive.message.contains("GTS_PDFA1"),
+            "实际提示：{}",
+            archive.message
+        );
+    }
+
+    #[test]
+    fn pdf_reports_tagged_structure_warning_and_preserves_structure() {
+        use lopdf::{Dictionary, Object};
+
+        let pdf = build_pdf("BT /F1 12 Tf 72 720 Td (Tagged Hello) Tj ET");
+        let mut doc = lopdf::Document::load_mem(&pdf).unwrap();
+        let mut mark = Dictionary::new();
+        mark.set("Marked", Object::Boolean(true));
+        let mut struct_root = Dictionary::new();
+        struct_root.set("Type", Object::Name(b"StructTreeRoot".to_vec()));
+        struct_root.set("K", Object::Array(Vec::new()));
+        {
+            let catalog = doc.catalog_mut().unwrap();
+            catalog.set("MarkInfo", Object::Dictionary(mark));
+            catalog.set("StructTreeRoot", Object::Dictionary(struct_root));
+        }
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+
+        let analyzed = StructuredDocument::analyze(&bytes, "tagged.pdf").unwrap();
+        assert!(analyzed
+            .manifest
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_tagged_structure_preserved"));
+        assert!(!analyzed
+            .manifest
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_archive_conformance_risk"));
+
+        let results = vec![UnitResult::done(&analyzed.units[0], "Bonjour")];
+        let artifact = analyzed.rebuild(&results).unwrap();
+        assert!(artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_tagged_structure_preserved"));
+        let out = lopdf::Document::load_mem(&artifact.bytes).unwrap();
+        let catalog = out.catalog().unwrap();
+        assert!(catalog.get(b"StructTreeRoot").is_ok());
+        assert!(catalog.get(b"MarkInfo").is_ok());
+    }
+
+    #[test]
+    fn pdf_pages_without_text_classifies_image_and_blank_pages() {
+        use lopdf::{Dictionary, Object, Stream};
+
+        let pdf = build_pdf("BT /F1 12 Tf 72 720 Td (Hello) Tj ET");
+        let mut doc = lopdf::Document::load_mem(&pdf).unwrap();
+
+        let mut image_dict = Dictionary::new();
+        image_dict.set("Type", Object::Name(b"XObject".to_vec()));
+        image_dict.set("Subtype", Object::Name(b"Image".to_vec()));
+        image_dict.set("Width", Object::Integer(1));
+        image_dict.set("Height", Object::Integer(1));
+        image_dict.set("ColorSpace", Object::Name(b"DeviceGray".to_vec()));
+        image_dict.set("BitsPerComponent", Object::Integer(8));
+        image_dict.set("Length", Object::Integer(1));
+        let image_id = doc.add_object(Object::Stream(Stream::new(image_dict, vec![0u8])));
+
+        // 第 1 页只有文本与实际未使用的图片资源，不应被归类为混合页。
+        let page1_id = doc.get_pages()[&1];
+        let mut page1_xobjects = Dictionary::new();
+        page1_xobjects.set("Im1", Object::Reference(image_id));
+        let mut page1_fonts = Dictionary::new();
+        page1_fonts.set("F1", Object::Reference((4, 0)));
+        let mut page1_resources = Dictionary::new();
+        page1_resources.set("Font", Object::Dictionary(page1_fonts));
+        page1_resources.set("XObject", Object::Dictionary(page1_xobjects));
+        doc.get_dictionary_mut(page1_id)
+            .unwrap()
+            .set("Resources", Object::Dictionary(page1_resources.clone()));
+
+        let image_content_id = doc.add_object(Object::Stream(Stream::new(
+            Dictionary::new(),
+            b"q 100 0 0 100 10 10 cm /Im1 Do Q".to_vec(),
+        )));
+        let mut image_page = Dictionary::new();
+        image_page.set("Type", Object::Name(b"Page".to_vec()));
+        image_page.set("Parent", Object::Reference((2, 0)));
+        image_page.set(
+            "MediaBox",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(300),
+                Object::Integer(200),
+            ]),
+        );
+        let mut xobjects = Dictionary::new();
+        xobjects.set("Im1", Object::Reference(image_id));
+        let mut resources = Dictionary::new();
+        resources.set("XObject", Object::Dictionary(xobjects));
+        image_page.set("Resources", Object::Dictionary(resources));
+        image_page.set("Contents", Object::Reference(image_content_id));
+        let image_page_id = doc.add_object(Object::Dictionary(image_page));
+
+        let mut blank_page = Dictionary::new();
+        blank_page.set("Type", Object::Name(b"Page".to_vec()));
+        blank_page.set("Parent", Object::Reference((2, 0)));
+        blank_page.set(
+            "MediaBox",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(300),
+                Object::Integer(200),
+            ]),
+        );
+        blank_page.set("Resources", Object::Dictionary(Dictionary::new()));
+        let blank_page_id = doc.add_object(Object::Dictionary(blank_page));
+
+        // 第 4 页同时包含文本并实际绘制图片，归类为混合（文本+图片）页。
+        let mixed_content_id = doc.add_object(Object::Stream(Stream::new(
+            Dictionary::new(),
+            b"BT /F1 12 Tf 72 720 Td (Mixed) Tj ET q 10 0 0 10 10 10 cm /Im1 Do Q".to_vec(),
+        )));
+        let mut mixed_page = Dictionary::new();
+        mixed_page.set("Type", Object::Name(b"Page".to_vec()));
+        mixed_page.set("Parent", Object::Reference((2, 0)));
+        mixed_page.set(
+            "MediaBox",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(300),
+                Object::Integer(200),
+            ]),
+        );
+        mixed_page.set("Resources", Object::Dictionary(page1_resources));
+        mixed_page.set("Contents", Object::Reference(mixed_content_id));
+        let mixed_page_id = doc.add_object(Object::Dictionary(mixed_page));
+
+        {
+            let pages = doc.get_dictionary_mut((2, 0)).unwrap();
+            pages.set(
+                "Kids",
+                Object::Array(vec![
+                    Object::Reference((3, 0)),
+                    Object::Reference(image_page_id),
+                    Object::Reference(blank_page_id),
+                    Object::Reference(mixed_page_id),
+                ]),
+            );
+            pages.set("Count", Object::Integer(4));
+        }
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+
+        let analyzed = StructuredDocument::analyze(&bytes, "mixed.pdf").unwrap();
+        let warning = analyzed
+            .manifest
+            .warnings
+            .iter()
+            .find(|w| w.code == "pdf_pages_without_text")
+            .expect("应提示无文本页面");
+        assert!(
+            warning.message.contains("图片/扫描页 1 页：第 2 页"),
+            "实际提示：{}",
+            warning.message
+        );
+        assert!(
+            warning
+                .message
+                .contains("无图片的空白/纯图形页 1 页：第 3 页"),
+            "实际提示：{}",
+            warning.message
+        );
+        assert!(warning.message.contains("未启用 OCR"));
+        assert!(!warning.message.contains("第 1 页"));
+        assert!(!warning.message.contains("第 4 页"));
+        let mixed = analyzed
+            .manifest
+            .warnings
+            .iter()
+            .find(|w| w.code == "pdf_mixed_pages")
+            .expect("应提示混合页图片文字保持原样");
+        assert!(
+            mixed.message.contains("第 4 页"),
+            "实际提示：{}",
+            mixed.message
+        );
+        assert!(mixed.message.contains("未启用 OCR"));
+        assert!(!mixed.message.contains("第 1 页"));
+        assert!(!mixed.message.contains("第 2 页"));
+        assert!(analyzed.manifest.capabilities.notes.iter().any(|note| note
+            == "页面分类：文本页 1、混合（文本+图片）页 1、图片/扫描页 1、空白/纯图形页 1"));
+    }
+
+    #[test]
+    fn pdf_form_xobject_image_is_classified_as_mixed() {
+        use lopdf::{Dictionary, Object, Stream};
+
+        let pdf = build_pdf("BT /F1 12 Tf 72 720 Td (Hello) Tj ET");
+        let mut doc = lopdf::Document::load_mem(&pdf).unwrap();
+
+        let mut image_dict = Dictionary::new();
+        image_dict.set("Type", Object::Name(b"XObject".to_vec()));
+        image_dict.set("Subtype", Object::Name(b"Image".to_vec()));
+        image_dict.set("Width", Object::Integer(1));
+        image_dict.set("Height", Object::Integer(1));
+        image_dict.set("ColorSpace", Object::Name(b"DeviceGray".to_vec()));
+        image_dict.set("BitsPerComponent", Object::Integer(8));
+        image_dict.set("Length", Object::Integer(1));
+        let image_id = doc.add_object(Object::Stream(Stream::new(image_dict, vec![0u8])));
+
+        let mut form_xobjects = Dictionary::new();
+        form_xobjects.set("Im1", Object::Reference(image_id));
+        let mut form_resources = Dictionary::new();
+        form_resources.set("XObject", Object::Dictionary(form_xobjects));
+        let mut form_dict = Dictionary::new();
+        form_dict.set("Type", Object::Name(b"XObject".to_vec()));
+        form_dict.set("Subtype", Object::Name(b"Form".to_vec()));
+        form_dict.set(
+            "BBox",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(10),
+                Object::Integer(10),
+            ]),
+        );
+        form_dict.set("Resources", Object::Dictionary(form_resources));
+        let form_id = doc.add_object(Object::Stream(Stream::new(
+            form_dict,
+            b"q 10 0 0 10 0 0 cm /Im1 Do Q".to_vec(),
+        )));
+
+        let page_id = doc.get_pages()[&1];
+        let resources = doc
+            .get_dictionary(page_id)
+            .unwrap()
+            .get(b"Resources")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .clone();
+        let mut resources = resources;
+        let mut page_xobjects = Dictionary::new();
+        page_xobjects.set("Fm1", Object::Reference(form_id));
+        resources.set("XObject", Object::Dictionary(page_xobjects));
+        let content_id = doc.add_object(Object::Stream(Stream::new(
+            Dictionary::new(),
+            b"BT /F1 12 Tf 72 720 Td (Hello) Tj ET q /Fm1 Do Q".to_vec(),
+        )));
+        let page = doc.get_dictionary_mut(page_id).unwrap();
+        page.set("Resources", Object::Dictionary(resources));
+        page.set("Contents", Object::Reference(content_id));
+
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        let analyzed = StructuredDocument::analyze(&bytes, "form.pdf").unwrap();
+        assert_eq!(analyzed.units.len(), 1);
+        assert!(analyzed
+            .manifest
+            .warnings
+            .iter()
+            .any(|w| { w.code == "pdf_mixed_pages" && w.message.contains("第 1 页") }));
+        assert!(analyzed.manifest.capabilities.notes.iter().any(|note| note
+            == "页面分类：文本页 0、混合（文本+图片）页 1、图片/扫描页 0、空白/纯图形页 0"));
     }
 
     #[test]
@@ -2573,6 +4771,313 @@ mod tests {
             "MediaBox",
             lopdf::Object::Array(media_box.into_iter().map(lopdf::Object::Integer).collect()),
         );
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    }
+
+    fn pdf_with_vertical_type0_font(
+        content: &str,
+        media_box: [i64; 4],
+        dw2: [i64; 2],
+        w2: Vec<lopdf::Object>,
+    ) -> Vec<u8> {
+        use lopdf::{Dictionary, Object};
+
+        let base = build_pdf(content);
+        let mut doc = lopdf::Document::load_mem(&base).unwrap();
+        let mut cid = Dictionary::new();
+        cid.set("Type", Object::Name(b"Font".to_vec()));
+        cid.set("Subtype", Object::Name(b"CIDFontType2".to_vec()));
+        cid.set("BaseFont", Object::Name(b"TestCJK".to_vec()));
+        cid.set("DW", Object::Integer(500));
+        cid.set(
+            "W",
+            Object::Array(vec![
+                Object::Integer(65),
+                Object::Array(vec![Object::Integer(500)]),
+            ]),
+        );
+        cid.set(
+            "DW2",
+            Object::Array(dw2.into_iter().map(Object::Integer).collect()),
+        );
+        cid.set("W2", Object::Array(w2));
+        let cid_id = doc.add_object(Object::Dictionary(cid));
+        let mut font = Dictionary::new();
+        font.set("Type", Object::Name(b"Font".to_vec()));
+        font.set("Subtype", Object::Name(b"Type0".to_vec()));
+        font.set("BaseFont", Object::Name(b"TestCJK".to_vec()));
+        font.set("Encoding", Object::Name(b"UniGB-UCS2-V".to_vec()));
+        font.set(
+            "DescendantFonts",
+            Object::Array(vec![Object::Reference(cid_id)]),
+        );
+        doc.objects.insert((4, 0), Object::Dictionary(font));
+        let page_id = doc.get_pages()[&1];
+        doc.get_dictionary_mut(page_id).unwrap().set(
+            "MediaBox",
+            Object::Array(media_box.into_iter().map(Object::Integer).collect()),
+        );
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    }
+
+    fn pdf_with_vertical_tounicode_font(
+        content: &str,
+        media_box: [i64; 4],
+        to_unicode: &str,
+        dw2: [i64; 2],
+        w2: Vec<lopdf::Object>,
+    ) -> Vec<u8> {
+        use lopdf::{Dictionary, Object, Stream};
+
+        let base = build_pdf(content);
+        let mut doc = lopdf::Document::load_mem(&base).unwrap();
+        let mut cid = Dictionary::new();
+        cid.set("Type", Object::Name(b"Font".to_vec()));
+        cid.set("Subtype", Object::Name(b"CIDFontType2".to_vec()));
+        cid.set("BaseFont", Object::Name(b"TestCJK".to_vec()));
+        cid.set("DW", Object::Integer(500));
+        cid.set(
+            "W",
+            Object::Array(vec![
+                Object::Integer(65),
+                Object::Array(vec![Object::Integer(500)]),
+            ]),
+        );
+        cid.set(
+            "DW2",
+            Object::Array(dw2.into_iter().map(Object::Integer).collect()),
+        );
+        cid.set("W2", Object::Array(w2));
+        let cid_id = doc.add_object(Object::Dictionary(cid));
+        let to_unicode_id = doc.add_object(Object::Stream(Stream::new(
+            Dictionary::new(),
+            to_unicode.as_bytes().to_vec(),
+        )));
+        let mut font = Dictionary::new();
+        font.set("Type", Object::Name(b"Font".to_vec()));
+        font.set("Subtype", Object::Name(b"Type0".to_vec()));
+        font.set("BaseFont", Object::Name(b"TestCJK".to_vec()));
+        font.set("Encoding", Object::Name(b"UniGB-UCS2-V".to_vec()));
+        font.set("ToUnicode", Object::Reference(to_unicode_id));
+        font.set(
+            "DescendantFonts",
+            Object::Array(vec![Object::Reference(cid_id)]),
+        );
+        doc.objects.insert((4, 0), Object::Dictionary(font));
+        let page_id = doc.get_pages()[&1];
+        doc.get_dictionary_mut(page_id).unwrap().set(
+            "MediaBox",
+            Object::Array(media_box.into_iter().map(Object::Integer).collect()),
+        );
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    }
+
+    fn pdf_with_embedded_cmap_stream(
+        content: &str,
+        media_box: [i64; 4],
+        cmap_text: &str,
+        wmode_in_dict: Option<i64>,
+        use_cmap: Option<&str>,
+        to_unicode: Option<&str>,
+    ) -> Vec<u8> {
+        use lopdf::{Dictionary, Object, Stream};
+
+        let base = build_pdf(content);
+        let mut doc = lopdf::Document::load_mem(&base).unwrap();
+        let mut cmap_dict = Dictionary::new();
+        cmap_dict.set("Type", Object::Name(b"CMap".to_vec()));
+        if let Some(mode) = wmode_in_dict {
+            cmap_dict.set("WMode", Object::Integer(mode));
+        }
+        if let Some(name) = use_cmap {
+            cmap_dict.set("UseCMap", Object::Name(name.as_bytes().to_vec()));
+        }
+        let cmap_id = doc.add_object(Object::Stream(Stream::new(
+            cmap_dict,
+            cmap_text.as_bytes().to_vec(),
+        )));
+        let mut cid = Dictionary::new();
+        cid.set("Type", Object::Name(b"Font".to_vec()));
+        cid.set("Subtype", Object::Name(b"CIDFontType2".to_vec()));
+        cid.set("BaseFont", Object::Name(b"TestCJK".to_vec()));
+        cid.set("DW", Object::Integer(1000));
+        cid.set(
+            "W",
+            Object::Array(vec![
+                Object::Integer(1),
+                Object::Integer(95),
+                Object::Integer(500),
+            ]),
+        );
+        let cid_id = doc.add_object(Object::Dictionary(cid));
+        let mut font = Dictionary::new();
+        font.set("Type", Object::Name(b"Font".to_vec()));
+        font.set("Subtype", Object::Name(b"Type0".to_vec()));
+        font.set("BaseFont", Object::Name(b"TestCJK".to_vec()));
+        font.set("Encoding", Object::Reference(cmap_id));
+        if let Some(text) = to_unicode {
+            let to_unicode_id = doc.add_object(Object::Stream(Stream::new(
+                Dictionary::new(),
+                text.as_bytes().to_vec(),
+            )));
+            font.set("ToUnicode", Object::Reference(to_unicode_id));
+        }
+        font.set(
+            "DescendantFonts",
+            Object::Array(vec![Object::Reference(cid_id)]),
+        );
+        doc.objects.insert((4, 0), Object::Dictionary(font));
+        let page_id = doc.get_pages()[&1];
+        doc.get_dictionary_mut(page_id).unwrap().set(
+            "MediaBox",
+            Object::Array(media_box.into_iter().map(Object::Integer).collect()),
+        );
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    }
+
+    fn minimal_sfnt_with_cmap(cmap: &[u8]) -> Vec<u8> {
+        let mut font = Vec::new();
+        font.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        font.extend_from_slice(&1u16.to_be_bytes());
+        font.extend_from_slice(&0u16.to_be_bytes());
+        font.extend_from_slice(&0u16.to_be_bytes());
+        font.extend_from_slice(&0u16.to_be_bytes());
+        font.extend_from_slice(b"cmap");
+        font.extend_from_slice(&0u32.to_be_bytes());
+        font.extend_from_slice(&28u32.to_be_bytes());
+        font.extend_from_slice(&(cmap.len() as u32).to_be_bytes());
+        font.extend_from_slice(cmap);
+        font
+    }
+
+    fn minimal_ttf_with_format12_cmap(pairs: &[(u32, u16)]) -> Vec<u8> {
+        let mut groups = pairs.to_vec();
+        groups.sort_by_key(|(code, _)| *code);
+        let sub_len = 16 + groups.len() * 12;
+        let cmap_len = 12 + sub_len;
+        let mut cmap = Vec::with_capacity(cmap_len);
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&3u16.to_be_bytes());
+        cmap.extend_from_slice(&10u16.to_be_bytes());
+        cmap.extend_from_slice(&12u32.to_be_bytes());
+        cmap.extend_from_slice(&12u16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&(sub_len as u32).to_be_bytes());
+        cmap.extend_from_slice(&0u32.to_be_bytes());
+        cmap.extend_from_slice(&(groups.len() as u32).to_be_bytes());
+        for (code, gid) in &groups {
+            cmap.extend_from_slice(&code.to_be_bytes());
+            cmap.extend_from_slice(&code.to_be_bytes());
+            cmap.extend_from_slice(&u32::from(*gid).to_be_bytes());
+        }
+        minimal_sfnt_with_cmap(&cmap)
+    }
+
+    fn minimal_ttf_with_format4_cmap(pairs: &[(u16, u16)]) -> Vec<u8> {
+        let mut entries = pairs.to_vec();
+        entries.sort_by_key(|(code, _)| *code);
+        entries.push((0xFFFF, 0));
+        let seg_count = entries.len() as u16;
+        let seg_count_x2 = seg_count * 2;
+        let sub_len = 16 + usize::from(seg_count) * 8;
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&3u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&12u32.to_be_bytes());
+        cmap.extend_from_slice(&4u16.to_be_bytes());
+        cmap.extend_from_slice(&(sub_len as u16).to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&seg_count_x2.to_be_bytes());
+        cmap.extend_from_slice(&seg_count_x2.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        for (code, _) in &entries {
+            cmap.extend_from_slice(&code.to_be_bytes());
+        }
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        for (code, _) in &entries {
+            cmap.extend_from_slice(&code.to_be_bytes());
+        }
+        for (code, gid) in &entries {
+            let delta = gid.wrapping_sub(*code);
+            cmap.extend_from_slice(&delta.to_be_bytes());
+        }
+        for _ in &entries {
+            cmap.extend_from_slice(&0u16.to_be_bytes());
+        }
+        minimal_sfnt_with_cmap(&cmap)
+    }
+
+    fn pdf_with_embedded_cidfont(
+        content: &str,
+        encoding_name: Option<&str>,
+        cmap_text: Option<&str>,
+        cid_to_gid_map: Option<&[u8]>,
+        cmap_pairs: &[(u32, u16)],
+    ) -> Vec<u8> {
+        use lopdf::{Dictionary, Object, Stream};
+
+        let base = build_pdf(content);
+        let mut doc = lopdf::Document::load_mem(&base).unwrap();
+        let font_file_id = doc.add_object(Object::Stream(Stream::new(
+            Dictionary::new(),
+            minimal_ttf_with_format12_cmap(cmap_pairs),
+        )));
+        let mut descriptor = Dictionary::new();
+        descriptor.set("Type", Object::Name(b"FontDescriptor".to_vec()));
+        descriptor.set("FontName", Object::Name(b"TestEmbedded".to_vec()));
+        descriptor.set("FontFile2", Object::Reference(font_file_id));
+        let descriptor_id = doc.add_object(Object::Dictionary(descriptor));
+        let mut cid = Dictionary::new();
+        cid.set("Type", Object::Name(b"Font".to_vec()));
+        cid.set("Subtype", Object::Name(b"CIDFontType2".to_vec()));
+        cid.set("BaseFont", Object::Name(b"TestEmbedded".to_vec()));
+        cid.set("FontDescriptor", Object::Reference(descriptor_id));
+        cid.set("DW", Object::Integer(1000));
+        cid.set(
+            "DW2",
+            Object::Array(vec![Object::Integer(880), Object::Integer(-1000)]),
+        );
+        match cid_to_gid_map {
+            Some(bytes) => {
+                let map_id = doc.add_object(Object::Stream(Stream::new(
+                    Dictionary::new(),
+                    bytes.to_vec(),
+                )));
+                cid.set("CIDToGIDMap", Object::Reference(map_id));
+            }
+            None => cid.set("CIDToGIDMap", Object::Name(b"Identity".to_vec())),
+        }
+        let cid_id = doc.add_object(Object::Dictionary(cid));
+        let mut font = Dictionary::new();
+        font.set("Type", Object::Name(b"Font".to_vec()));
+        font.set("Subtype", Object::Name(b"Type0".to_vec()));
+        font.set("BaseFont", Object::Name(b"TestEmbedded".to_vec()));
+        if let Some(name) = encoding_name {
+            font.set("Encoding", Object::Name(name.as_bytes().to_vec()));
+        } else if let Some(text) = cmap_text {
+            let cmap_id = doc.add_object(Object::Stream(Stream::new(
+                Dictionary::new(),
+                text.as_bytes().to_vec(),
+            )));
+            font.set("Encoding", Object::Reference(cmap_id));
+        }
+        font.set(
+            "DescendantFonts",
+            Object::Array(vec![Object::Reference(cid_id)]),
+        );
+        doc.objects.insert((4, 0), Object::Dictionary(font));
         let mut out = Vec::new();
         doc.save_to(&mut out).unwrap();
         out
@@ -2707,7 +5212,7 @@ mod tests {
     }
 
     #[test]
-    fn pdf_rotated_page_skips_auto_scaling() {
+    fn pdf_rotated_page_scales_along_user_space_bounds() {
         let pdf = pdf_with_media_box("BT /F1 12 Tf 10 100 Td (Hi) Tj ET", [0, 0, 300, 200]);
         let mut doc = lopdf::Document::load_mem(&pdf).unwrap();
         let page_id = doc.get_pages()[&1];
@@ -2721,23 +5226,29 @@ mod tests {
         let translated = "translated words repeated to fit the page width nicely now";
         let results = vec![UnitResult::done(&doc.units[0], translated)];
         let artifact = doc.rebuild(&results).unwrap();
-        assert!(!artifact
-            .warnings
-            .iter()
-            .any(|w| w.code == "pdf_text_scaled"));
         assert!(artifact
             .warnings
             .iter()
-            .any(|w| w.code == "pdf_text_unscaled_risk"));
-        assert!(tf_sizes(&artifact.bytes)
+            .any(|w| w.code == "pdf_text_scaled"));
+        assert!(!artifact
+            .warnings
             .iter()
-            .all(|size| (*size - 12.0).abs() < 0.01));
+            .any(|w| w.code == "pdf_text_unscaled_risk"));
+        assert!(!artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_overflow_risk"));
+        let sizes = tf_sizes(&artifact.bytes);
+        assert!(
+            sizes.iter().any(|size| *size < 11.9 && *size > 7.2),
+            "旋转页面应沿用户空间边界缩小字号，实际 Tf 字号：{sizes:?}"
+        );
         let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
         assert_eq!(out.units[0].source_text, translated);
     }
 
     #[test]
-    fn pdf_vertical_text_matrix_skips_auto_scaling() {
+    fn pdf_vertical_text_matrix_scales_along_advance_direction() {
         let pdf = pdf_with_media_box(
             "BT /F1 12 Tf 0 1 -1 0 100 100 Tm (Hi) Tj ET",
             [0, 0, 300, 200],
@@ -2746,14 +5257,23 @@ mod tests {
         let translated = "translated words repeated to fit the page width nicely now";
         let results = vec![UnitResult::done(&doc.units[0], translated)];
         let artifact = doc.rebuild(&results).unwrap();
-        assert!(!artifact
+        assert!(artifact
             .warnings
             .iter()
             .any(|w| w.code == "pdf_text_scaled"));
         assert!(artifact
             .warnings
             .iter()
+            .any(|w| w.code == "pdf_text_overflow_risk"));
+        assert!(!artifact
+            .warnings
+            .iter()
             .any(|w| w.code == "pdf_text_unscaled_risk"));
+        let sizes = tf_sizes(&artifact.bytes);
+        assert!(
+            sizes.iter().any(|size| (*size - 7.2).abs() < 0.05),
+            "竖排文本应沿页面高度缩小至 60% 下限，实际 Tf 字号：{sizes:?}"
+        );
     }
 
     #[test]
@@ -2809,6 +5329,28 @@ mod tests {
     }
 
     #[test]
+    fn pdf_vertical_text_collision_reports_risk() {
+        let pdf = pdf_with_media_box(
+            "BT /F1 12 Tf 0 1 -1 0 100 100 Tm (Low) Tj 0 1 -1 0 100 150 Tm (High) Tj ET",
+            [0, 0, 300, 200],
+        );
+        let doc = StructuredDocument::analyze(&pdf, "vertical-collide.pdf").unwrap();
+        assert_eq!(doc.units.len(), 2);
+        let results = vec![
+            UnitResult::done(
+                &doc.units[0],
+                "translated vertical text repeated beyond neighbor",
+            ),
+            UnitResult::done(&doc.units[1], "High"),
+        ];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_collision_risk"));
+    }
+
+    #[test]
     fn pdf_two_columns_on_same_baseline_stay_separate() {
         let pdf = build_pdf(
             "BT /F1 12 Tf 1 0 0 1 72 720 Tm (Left one) Tj 1 0 0 1 350 720 Tm (Right one) Tj \
@@ -2826,12 +5368,61 @@ mod tests {
             .map(|u| UnitResult::done(u, format!("T {}", u.source_text)))
             .collect();
         let artifact = doc.rebuild(&results).unwrap();
+        assert!(!artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_collision_risk"));
         let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
         let texts: Vec<&str> = out.units.iter().map(|u| u.source_text.as_str()).collect();
         assert_eq!(
             texts,
             vec!["T Left one", "T Right one", "T Left two", "T Right two"]
         );
+    }
+
+    #[test]
+    fn pdf_long_translation_colliding_with_same_line_neighbor_warns() {
+        let pdf =
+            build_pdf("BT /F1 12 Tf 1 0 0 1 72 720 Tm (Left) Tj 1 0 0 1 120 720 Tm (Right) Tj ET");
+        let doc = StructuredDocument::analyze(&pdf, "collide.pdf").unwrap();
+        assert_eq!(doc.units.len(), 2);
+        let results = vec![
+            UnitResult::done(
+                &doc.units[0],
+                "Left cell translated far beyond its right neighbor",
+            ),
+            UnitResult::done(&doc.units[1], "Right"),
+        ];
+        let artifact = doc.rebuild(&results).unwrap();
+        let warning = artifact
+            .warnings
+            .iter()
+            .find(|w| w.code == "pdf_text_collision_risk")
+            .expect("译文越过同一基线上的右侧文本时应发出碰撞风险警告");
+        assert!(warning.message.contains("1 个文本单元"));
+    }
+
+    #[test]
+    fn pdf_fallback_cjk_translation_collision_reports_risk() {
+        let pdf =
+            build_pdf("BT /F1 12 Tf 1 0 0 1 72 720 Tm (Left) Tj 1 0 0 1 120 720 Tm (Right) Tj ET");
+        let doc = StructuredDocument::analyze(&pdf, "collide-cjk.pdf").unwrap();
+        let results = vec![
+            UnitResult::done(
+                &doc.units[0],
+                "左侧单元格的中文译文很长可能覆盖右侧单元格文字",
+            ),
+            UnitResult::done(&doc.units[1], "Right"),
+        ];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_fallback_font_used"));
+        assert!(artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_collision_risk"));
     }
 
     #[test]
@@ -2983,6 +5574,601 @@ mod tests {
         assert_eq!(metrics.width_em('['), Some(0.25));
         // 未列出的 CID 使用 /DW 默认宽度。
         assert_eq!(metrics.width_em('C'), Some(1.0));
+    }
+
+    #[test]
+    fn pdf_font_metrics_reads_cid_vertical_metrics() {
+        use lopdf::{Dictionary, Object, Stream};
+
+        fn metrics_with_encoding(encoding: &[u8]) -> super::FontMetrics {
+            let mut doc = lopdf::Document::new();
+            let mut cid = Dictionary::new();
+            cid.set("Type", Object::Name(b"Font".to_vec()));
+            cid.set("Subtype", Object::Name(b"CIDFontType2".to_vec()));
+            cid.set("DW", Object::Integer(500));
+            cid.set(
+                "W",
+                Object::Array(vec![
+                    Object::Integer(65),
+                    Object::Array(vec![Object::Integer(250)]),
+                    Object::Integer(66),
+                    Object::Integer(67),
+                    Object::Integer(250),
+                ]),
+            );
+            cid.set(
+                "DW2",
+                Object::Array(vec![Object::Integer(700), Object::Integer(-1500)]),
+            );
+            cid.set(
+                "W2",
+                Object::Array(vec![
+                    Object::Integer(65),
+                    Object::Array(vec![
+                        Object::Integer(-500),
+                        Object::Integer(250),
+                        Object::Integer(880),
+                        Object::Integer(-1200),
+                        Object::Integer(250),
+                        Object::Integer(880),
+                    ]),
+                    Object::Integer(67),
+                    Object::Integer(68),
+                    Object::Integer(-900),
+                    Object::Integer(250),
+                    Object::Integer(880),
+                ]),
+            );
+            let cid_id = doc.add_object(Object::Dictionary(cid));
+            let mut font = Dictionary::new();
+            font.set("Type", Object::Name(b"Font".to_vec()));
+            font.set("Subtype", Object::Name(b"Type0".to_vec()));
+            font.set("Encoding", Object::Name(encoding.to_vec()));
+            font.set(
+                "DescendantFonts",
+                Object::Array(vec![Object::Reference(cid_id)]),
+            );
+            let font_id = doc.add_object(Object::Dictionary(font));
+            let font_dict = doc.get_dictionary(font_id).unwrap();
+            super::font_metrics(&doc, font_dict, &super::FontCodec::Utf16Be)
+        }
+
+        let vertical = metrics_with_encoding(b"UniGB-UCS2-V");
+        assert!(vertical.vertical);
+        // /W2 数组形式：A = -500，B = -1200（单位 1/1000 em）。
+        assert_eq!(vertical.width_em('A'), Some(0.5));
+        assert_eq!(vertical.width_em('B'), Some(1.2));
+        // /W2 范围形式：C、D = -900。
+        assert_eq!(vertical.width_em('C'), Some(0.9));
+        assert_eq!(vertical.width_em('D'), Some(0.9));
+        // 未列出的字符使用 /DW2 第二个元素（-1500）。
+        assert_eq!(vertical.width_em('E'), Some(1.5));
+        // 位置向量 (v_x, v_y) 完整保留（单位转为 em）。
+        let metric_a = vertical.vertical_glyph_metric('A');
+        assert_eq!(metric_a.v_x_em, 0.25);
+        assert_eq!(metric_a.v_y_em, 0.88);
+        let metric_b = vertical.vertical_glyph_metric('B');
+        assert_eq!(metric_b.v_x_em, 0.25);
+        assert_eq!(metric_b.v_y_em, 0.88);
+        // 未列出字符的 v_y 取 /DW2 第一个元素（700），v_x 取水平宽度一半
+        // （/DW 500 → 0.25 em）。
+        let metric_e = vertical.vertical_glyph_metric('E');
+        assert_eq!(metric_e.v_y_em, 0.7);
+        assert_eq!(metric_e.v_x_em, 0.25);
+        // 水平 /DW 仍被读取，但竖排前进宽度不使用它。
+        assert_eq!(vertical.default_width, Some(0.5));
+
+        // 同样带 /W2 /DW2 的水平字体仍按水平 /W /DW 取宽。
+        let horizontal = metrics_with_encoding(b"UniGB-UCS2-H");
+        assert!(!horizontal.vertical);
+        assert_eq!(horizontal.width_em('A'), Some(0.25));
+        assert_eq!(horizontal.width_em('B'), Some(0.25));
+        assert_eq!(horizontal.width_em('D'), Some(0.5));
+
+        // 嵌入式 CMap 流以 /WMode 1 标记竖排。
+        let mut doc = lopdf::Document::new();
+        let mut cid = Dictionary::new();
+        cid.set("Type", Object::Name(b"Font".to_vec()));
+        cid.set("Subtype", Object::Name(b"CIDFontType2".to_vec()));
+        let cid_id = doc.add_object(Object::Dictionary(cid));
+        let mut cmap = Dictionary::new();
+        cmap.set("WMode", Object::Integer(1));
+        let cmap_id = doc.add_object(Object::Stream(Stream::new(cmap, Vec::new())));
+        let mut font = Dictionary::new();
+        font.set("Type", Object::Name(b"Font".to_vec()));
+        font.set("Subtype", Object::Name(b"Type0".to_vec()));
+        font.set("Encoding", Object::Reference(cmap_id));
+        font.set(
+            "DescendantFonts",
+            Object::Array(vec![Object::Reference(cid_id)]),
+        );
+        let font_id = doc.add_object(Object::Dictionary(font));
+        let font_dict = doc.get_dictionary(font_id).unwrap();
+        let metrics = super::font_metrics(&doc, font_dict, &super::FontCodec::Utf16Be);
+        assert!(metrics.vertical);
+        assert_eq!(metrics.width_em('X'), Some(1.0));
+    }
+
+    #[test]
+    fn pdf_vertical_font_uses_vertical_metrics_for_scaling() {
+        use lopdf::Object;
+
+        // 内容为 "AB"（UTF-16BE），矩阵位于页面左上附近；
+        // /DW2 默认 0.5em，/W2 为小写字母设置 2em 前进宽度（范围形式）。
+        let pdf = pdf_with_vertical_type0_font(
+            "BT /F1 12 Tf 1 0 0 1 10 190 Tm <00410042> Tj ET",
+            [0, 0, 300, 200],
+            [880, -500],
+            vec![
+                Object::Integer(97),
+                Object::Integer(122),
+                Object::Integer(-2000),
+                Object::Integer(250),
+                Object::Integer(880),
+            ],
+        );
+        let doc = StructuredDocument::analyze(&pdf, "vertical-font.pdf").unwrap();
+        assert_eq!(doc.units.len(), 1);
+        assert_eq!(doc.units[0].source_text, "AB");
+        let translated = "vertical";
+        let results = vec![UnitResult::done(&doc.units[0], translated)];
+        let artifact = doc.rebuild(&results).unwrap();
+        // 沿文本列向下可用高度 190pt，安全余量后 186.2pt；
+        // 8 个字符按 2em 计算宽 192pt（12pt 字号），理论缩放约 0.9698。
+        assert!(artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_scaled"));
+        assert!(!artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_overflow_risk"));
+        assert!(!artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_unscaled_risk"));
+        let sizes = tf_sizes(&artifact.bytes);
+        assert!(
+            sizes.iter().any(|size| (*size - 11.6375).abs() < 0.05),
+            "竖排字体应按 /W2 与纵向可用高度缩小，实际 Tf 字号：{sizes:?}"
+        );
+        let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        assert_eq!(out.units[0].source_text, translated);
+    }
+
+    #[test]
+    fn pdf_vertical_font_columns_stay_separate() {
+        let pdf = pdf_with_vertical_type0_font(
+            "BT /F1 12 Tf 1 0 0 1 150 180 Tm <00410042> Tj ET \
+             BT /F1 12 Tf 1 0 0 1 120 180 Tm <00430044> Tj ET",
+            [0, 0, 300, 200],
+            [880, -1000],
+            Vec::new(),
+        );
+        let doc = StructuredDocument::analyze(&pdf, "vertical-columns.pdf").unwrap();
+        assert_eq!(doc.units.len(), 2, "相邻竖排列不应合并为同一单元");
+        assert_eq!(doc.units[0].source_text, "AB");
+        assert_eq!(doc.units[1].source_text, "CD");
+    }
+
+    #[test]
+    fn pdf_vertical_font_collision_reports_risk() {
+        let pdf = pdf_with_vertical_type0_font(
+            "BT /F1 12 Tf 1 0 0 1 100 180 Tm <00410042> Tj ET \
+             BT /F1 12 Tf 1 0 0 1 100 120 Tm <00430044> Tj ET",
+            [0, 0, 300, 200],
+            [880, -1000],
+            Vec::new(),
+        );
+        let doc = StructuredDocument::analyze(&pdf, "vertical-font-collide.pdf").unwrap();
+        assert_eq!(doc.units.len(), 2);
+        let results = vec![
+            UnitResult::done(
+                &doc.units[0],
+                "translated vertical column repeated beyond lower neighbor",
+            ),
+            UnitResult::done(&doc.units[1], "CD"),
+        ];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_collision_risk"));
+    }
+
+    #[test]
+    fn pdf_vertical_position_vector_offsets_glyph_start_and_scaling() {
+        use lopdf::Object;
+
+        let pdf = pdf_with_vertical_type0_font(
+            "BT /F1 12 Tf 1 0 0 1 10 190 Tm <00410042> Tj ET",
+            [0, 0, 300, 200],
+            [880, -500],
+            vec![
+                Object::Integer(97),
+                Object::Integer(122),
+                Object::Integer(-2000),
+                Object::Integer(250),
+                Object::Integer(500),
+            ],
+        );
+        let doc = StructuredDocument::analyze(&pdf, "vertical-v.pdf").unwrap();
+        assert_eq!(doc.units.len(), 1);
+        assert_eq!(doc.units[0].source_text, "AB");
+        let translated = "vertical";
+        let results = vec![UnitResult::done(&doc.units[0], translated)];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_scaled"));
+        assert!(!artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_overflow_risk"));
+        assert!(!artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_text_unscaled_risk"));
+        // 首字符 v_y=0.5em、v_x=0.25em：字形盒起点上移 0.38em（4.56pt），
+        // 可用高度 194.56pt*0.98=190.6688pt，8×2em 宽 192pt，
+        // 缩放约 0.9931，字号约 11.9168。
+        let sizes = tf_sizes(&artifact.bytes);
+        assert!(
+            sizes.iter().any(|size| (*size - 11.9168).abs() < 0.05),
+            "应按 /W2 位置向量偏移起点后缩放，实际 Tf 字号：{sizes:?}"
+        );
+        let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        assert_eq!(out.units[0].source_text, translated);
+
+        let mut metrics = super::FontMetrics::default();
+        metrics.vertical = true;
+        metrics.vertical_metrics.insert(
+            'A',
+            super::VerticalGlyphMetric {
+                advance_em: 1.0,
+                v_x_em: 0.25,
+                v_y_em: 0.5,
+            },
+        );
+        metrics.default_vertical_width = Some(1.0);
+        metrics.default_vertical_v_y = Some(0.88);
+        let (x, y) = super::vertical_box_start(
+            [1.0, 0.0, 0.0, 1.0, 100.0, 100.0],
+            12.0,
+            true,
+            Some(&metrics),
+            Some('A'),
+        );
+        assert!((x - 97.0).abs() < 1e-6, "v_x 应把字形左边界左移：{x}");
+        assert!((y - 104.56).abs() < 1e-6, "v_y 应把字形起点上移：{y}");
+    }
+
+    #[test]
+    fn pdf_vertical_fallback_uses_vertical_cmap_and_metrics() {
+        use lopdf::Object;
+
+        let to_unicode = "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n\
+            2 beginbfchar\n<0041> <0041>\n<0042> <0042>\nendbfchar\n";
+        let pdf = pdf_with_vertical_tounicode_font(
+            "BT /F1 12 Tf 1 0 0 1 10 190 Tm <00410042> Tj ET",
+            [0, 0, 300, 200],
+            to_unicode,
+            [880, -1000],
+            Vec::new(),
+        );
+        let doc = StructuredDocument::analyze(&pdf, "vertical-fallback.pdf").unwrap();
+        assert_eq!(doc.units.len(), 1);
+        assert_eq!(doc.units[0].source_text, "AB");
+        for translation in ["你好", "Hello"] {
+            let results = vec![UnitResult::done(&doc.units[0], translation)];
+            let artifact = doc.rebuild(&results).unwrap();
+            assert!(artifact
+                .warnings
+                .iter()
+                .any(|w| w.code == "pdf_fallback_font_used"));
+            let new_doc = lopdf::Document::load_mem(&artifact.bytes).unwrap();
+            let page_id = new_doc.get_pages()[&1];
+            let page = new_doc.get_dictionary(page_id).unwrap();
+            let resources = match page.get(b"Resources").unwrap() {
+                Object::Dictionary(dict) => dict.clone(),
+                Object::Reference(id) => new_doc.get_dictionary(*id).unwrap().clone(),
+                _ => panic!("页面资源类型错误"),
+            };
+            let fonts = match resources.get(b"Font").unwrap() {
+                Object::Dictionary(dict) => dict.clone(),
+                Object::Reference(id) => new_doc.get_dictionary(*id).unwrap().clone(),
+                _ => panic!("字体资源类型错误"),
+            };
+            let (_, font_ref) = fonts
+                .iter()
+                .find(|(name, _)| name.as_slice().starts_with(b"QTF"))
+                .expect("应创建竖排标准替代字体");
+            let font = new_doc
+                .get_object(font_ref.as_reference().unwrap())
+                .unwrap()
+                .as_dict()
+                .unwrap();
+            assert_eq!(font.get(b"Subtype").unwrap().as_name().unwrap(), b"Type0");
+            assert_eq!(
+                font.get(b"Encoding").unwrap().as_name().unwrap(),
+                b"UniGB-UCS2-V"
+            );
+            let descendants = font.get(b"DescendantFonts").unwrap().as_array().unwrap();
+            let cid = new_doc
+                .get_dictionary(descendants[0].as_reference().unwrap())
+                .unwrap();
+            let dw2 = cid.get(b"DW2").unwrap().as_array().unwrap();
+            assert_eq!(dw2[0].as_i64().unwrap(), 880);
+            assert_eq!(dw2[1].as_i64().unwrap(), -1000);
+            let w2 = cid.get(b"W2").unwrap().as_array().unwrap();
+            assert_eq!(w2.len(), 5);
+            assert_eq!(w2[2].as_i64().unwrap(), -1000);
+            assert_eq!(w2[3].as_i64().unwrap(), 250);
+            let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+            assert!(
+                out.units.iter().any(|unit| unit.source_text == translation),
+                "输出应能回读译文：{:?}",
+                out.units.iter().map(|u| &u.source_text).collect::<Vec<_>>()
+            );
+        }
+        let (kind, _) = super::fallback_encoding("Hello", None, true);
+        assert_eq!(kind, super::FallbackKind::CjkUcs2Vertical);
+    }
+
+    #[test]
+    fn pdf_embedded_cmap_stream_decodes_known_cmaps() {
+        // CMapName 指向预定义 Unicode 竖排 CMap，/WMode 1 写在流内容中。
+        let cmap = "begincmap\n/CMapName /UniGB-UCS2-V def\n/WMode 1 def\n\
+            1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\nendcmap\n";
+        let pdf = pdf_with_embedded_cmap_stream(
+            "BT /F1 12 Tf 1 0 0 1 10 180 Tm <00410042> Tj ET",
+            [0, 0, 300, 200],
+            cmap,
+            None,
+            None,
+            None,
+        );
+        let doc = StructuredDocument::analyze(&pdf, "cmap-unicode.pdf").unwrap();
+        assert_eq!(doc.units.len(), 1);
+        assert_eq!(doc.units[0].source_text, "AB");
+        let results = vec![UnitResult::done(&doc.units[0], "你好")];
+        let artifact = doc.rebuild(&results).unwrap();
+        let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        assert_eq!(out.units[0].source_text, "你好");
+
+        // 嵌入式 CMap 通过 usecmap 继承旧式 GBK 编码。
+        let (gbk, _, had_unmappable) = encoding_rs::GBK.encode("你好");
+        assert!(!had_unmappable);
+        let hex: String = gbk.iter().map(|byte| format!("{:02X}", byte)).collect();
+        let content = format!("BT /F1 12 Tf 50 100 Td <{hex}> Tj ET");
+        let cmap = "begincmap\n/CMapName /Custom-GBK-H def\n/WMode 0 def\n\
+            1 begincodespacerange\n<00> <FF>\nendcodespacerange\n\
+            /GBK-EUC-H usecmap\nendcmap\n";
+        let pdf = pdf_with_embedded_cmap_stream(&content, [0, 0, 300, 200], cmap, None, None, None);
+        let doc = StructuredDocument::analyze(&pdf, "cmap-gbk.pdf").unwrap();
+        assert_eq!(doc.units.len(), 1);
+        assert_eq!(doc.units[0].source_text, "你好");
+        let results = vec![UnitResult::done(&doc.units[0], "Bonjour")];
+        let artifact = doc.rebuild(&results).unwrap();
+        let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        assert_eq!(out.units[0].source_text, "Bonjour");
+
+        // 嵌入式 Encoding 流自身携带 bfchar 映射。
+        let content = "BT /F1 12 Tf 1 0 0 1 10 180 Tm <00010002> Tj ET";
+        let cmap = "begincmap\n/WMode 1 def\n1 begincodespacerange\n<0000> <FFFF>\n\
+            endcodespacerange\n2 beginbfchar\n<0001> <4F60>\n<0002> <597D>\n\
+            endbfchar\nendcmap\n";
+        let pdf = pdf_with_embedded_cmap_stream(content, [0, 0, 300, 200], cmap, None, None, None);
+        let doc = StructuredDocument::analyze(&pdf, "cmap-bfchar.pdf").unwrap();
+        assert_eq!(doc.units.len(), 1);
+        assert_eq!(doc.units[0].source_text, "你好");
+        let results = vec![UnitResult::done(&doc.units[0], "好你")];
+        let artifact = doc.rebuild(&results).unwrap();
+        let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        assert_eq!(out.units[0].source_text, "好你");
+
+        // CMap 流字典通过 /UseCMap 指向预定义竖排 CMap。
+        let cmap = "begincmap\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\nendcmap\n";
+        let pdf = pdf_with_embedded_cmap_stream(
+            "BT /F1 12 Tf 1 0 0 1 10 180 Tm <00410042> Tj ET",
+            [0, 0, 300, 200],
+            cmap,
+            None,
+            Some("UniGB-UCS2-V"),
+            None,
+        );
+        let doc = StructuredDocument::analyze(&pdf, "cmap-use.pdf").unwrap();
+        assert_eq!(doc.units.len(), 1);
+        assert_eq!(doc.units[0].source_text, "AB");
+        let results = vec![UnitResult::done(&doc.units[0], "CD")];
+        let artifact = doc.rebuild(&results).unwrap();
+        let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        assert_eq!(out.units[0].source_text, "CD");
+    }
+
+    #[test]
+    fn pdf_embedded_cmap_without_unicode_mapping_keeps_original_with_warnings() {
+        use lopdf::{Dictionary, Object};
+
+        let cmap = "begincmap\n/CMapName /Custom-Identity-H def\n/WMode 0 def\n\
+            1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n\
+            1 begincidrange\n<0000> <FFFF> 0\nendcidrange\nendcmap\n";
+        let content = "BT /F1 12 Tf 10 180 Td <00010002> Tj ET \
+             BT /F2 12 Tf 10 100 Td (Hello) Tj ET";
+        let pdf = pdf_with_embedded_cmap_stream(content, [0, 0, 300, 200], cmap, None, None, None);
+        let mut doc = lopdf::Document::load_mem(&pdf).unwrap();
+        let mut helvetica = Dictionary::new();
+        helvetica.set("Type", Object::Name(b"Font".to_vec()));
+        helvetica.set("Subtype", Object::Name(b"Type1".to_vec()));
+        helvetica.set("BaseFont", Object::Name(b"Helvetica".to_vec()));
+        helvetica.set("Encoding", Object::Name(b"WinAnsiEncoding".to_vec()));
+        let helvetica_id = doc.add_object(Object::Dictionary(helvetica));
+        let page_id = doc.get_pages()[&1];
+        super::install_page_font_resources(&mut doc, page_id, &[(b"F2".to_vec(), helvetica_id)])
+            .unwrap();
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+
+        let analyzed = StructuredDocument::analyze(&bytes, "unmapped-cmap.pdf").unwrap();
+        assert_eq!(analyzed.units.len(), 1);
+        assert_eq!(analyzed.units[0].source_text, "Hello");
+        assert!(analyzed
+            .manifest
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_unmapped_text_preserved"));
+        assert!(analyzed
+            .manifest
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_unsupported_font_preserved"));
+    }
+
+    #[test]
+    fn embedded_font_cmap_format4_reverse_maps_gid_to_unicode() {
+        let font = minimal_ttf_with_format4_cmap(&[(0x0041, 1), (0x0042, 2), (0x4F60, 3)]);
+        let map = super::embedded_font_gid_to_unicode(&font);
+        assert_eq!(map.get(&1), Some(&'A'));
+        assert_eq!(map.get(&2), Some(&'B'));
+        assert_eq!(map.get(&3), Some(&'你'));
+        assert_eq!(map.len(), 3);
+
+        // idRangeOffset 指向 glyphIdArray 的格式 4 子表。
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&3u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&12u32.to_be_bytes());
+        cmap.extend_from_slice(&4u16.to_be_bytes());
+        cmap.extend_from_slice(&38u16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&4u16.to_be_bytes());
+        cmap.extend_from_slice(&4u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&0x0043u16.to_be_bytes());
+        cmap.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&0x0041u16.to_be_bytes());
+        cmap.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&4u16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        for gid in [5u16, 6, 7] {
+            cmap.extend_from_slice(&gid.to_be_bytes());
+        }
+        let font = minimal_sfnt_with_cmap(&cmap);
+        let map = super::embedded_font_gid_to_unicode(&font);
+        assert_eq!(map.get(&5), Some(&'A'));
+        assert_eq!(map.get(&6), Some(&'B'));
+        assert_eq!(map.get(&7), Some(&'C'));
+        assert_eq!(map.len(), 3);
+    }
+
+    #[test]
+    fn pdf_embedded_font_cmap_recovers_unicode_for_identity_encoding() {
+        let content = "BT /F1 12 Tf 1 0 0 1 100 700 Tm <000100020003> Tj ET";
+        let pdf = pdf_with_embedded_cidfont(
+            content,
+            Some("Identity-V"),
+            None,
+            None,
+            &[(0x4F60, 1), (0x597D, 2), (0x0041, 3)],
+        );
+        let doc = StructuredDocument::analyze(&pdf, "embedded-identity.pdf").unwrap();
+        assert_eq!(doc.units.len(), 1);
+        assert_eq!(doc.units[0].source_text, "你好A");
+        assert!(!doc
+            .manifest
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_unmapped_text_preserved"));
+        assert!(!doc
+            .manifest
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_unsupported_font_preserved"));
+
+        let results = vec![UnitResult::done(&doc.units[0], "好你")];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(!artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_fallback_font_used"));
+        let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        assert_eq!(out.units[0].source_text, "好你");
+
+        // 嵌入字体 cmap 未覆盖的译文仍回退竖排标准字体安全写回。
+        let results = vec![UnitResult::done(&doc.units[0], "Hello")];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_fallback_font_used"));
+        let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        assert_eq!(out.units[0].source_text, "Hello");
+    }
+
+    #[test]
+    fn pdf_embedded_font_cmap_recovers_unicode_for_custom_cid_cmap() {
+        let cmap = "begincmap\n/CMapName /Custom-V def\n/WMode 1 def\n\
+            1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n\
+            1 begincidrange\n<0001> <0002> 10\nendcidrange\n\
+            1 begincidchar\n<0005> 12\nendcidchar\nendcmap\n";
+        let mut cid_to_gid = vec![0u8; 13 * 2];
+        for (cid, gid) in [(10u16, 1u16), (11, 2), (12, 3)] {
+            let at = usize::from(cid) * 2;
+            cid_to_gid[at..at + 2].copy_from_slice(&gid.to_be_bytes());
+        }
+        let content = "BT /F1 12 Tf 1 0 0 1 100 700 Tm <000100020005> Tj ET";
+        let pdf = pdf_with_embedded_cidfont(
+            content,
+            None,
+            Some(cmap),
+            Some(&cid_to_gid),
+            &[(0x4F60, 1), (0x597D, 2), (0x0041, 3)],
+        );
+        let doc = StructuredDocument::analyze(&pdf, "embedded-cmap.pdf").unwrap();
+        assert_eq!(doc.units.len(), 1);
+        assert_eq!(doc.units[0].source_text, "你好A");
+        assert!(!doc
+            .manifest
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_unmapped_text_preserved"));
+        let results = vec![UnitResult::done(&doc.units[0], "好你")];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(!artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_fallback_font_used"));
+        let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        assert_eq!(out.units[0].source_text, "好你");
+
+        // 自定义 CMap 流通过 usecmap 继承 Identity-V，码位直接等于 CID。
+        let cmap = "begincmap\n/Identity-V usecmap\n\
+            1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\nendcmap\n";
+        let pdf = pdf_with_embedded_cidfont(
+            "BT /F1 12 Tf 1 0 0 1 100 700 Tm <00010002> Tj ET",
+            None,
+            Some(cmap),
+            None,
+            &[(0x4F60, 1), (0x597D, 2)],
+        );
+        let doc = StructuredDocument::analyze(&pdf, "embedded-usecmap.pdf").unwrap();
+        assert_eq!(doc.units.len(), 1);
+        assert_eq!(doc.units[0].source_text, "你好");
+        let results = vec![UnitResult::done(&doc.units[0], "好你")];
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(!artifact
+            .warnings
+            .iter()
+            .any(|w| w.code == "pdf_fallback_font_used"));
+        let out = StructuredDocument::analyze(&artifact.bytes, "out.pdf").unwrap();
+        assert_eq!(out.units[0].source_text, "好你");
     }
 
     #[test]

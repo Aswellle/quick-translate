@@ -11,6 +11,9 @@ interface CopyButtonProps {
   label?: string;
   /** 只显示图标（用于段落级等紧凑场景）；可访问名称取自 label。 */
   compact?: boolean;
+  /** 可选：点击复制时才异步获取全文（用于大文档避免每次渲染拼接 MB 级字符串）。 */
+  loadText?: () => Promise<string>;
+  disabled?: boolean;
 }
 
 export function CopyButton({
@@ -18,8 +21,11 @@ export function CopyButton({
   className = "",
   label = "复制",
   compact = false,
+  loadText,
+  disabled = false,
 }: CopyButtonProps) {
   const [copied, setCopied] = useState(false);
+  const [loading, setLoading] = useState(false);
 
   const copiedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -30,8 +36,11 @@ export function CopyButton({
   }, []);
 
   const handleCopy = useCallback(async () => {
+    if (disabled || loading) return;
+    setLoading(true);
     try {
-      await copyToClipboard(text);
+      const resolved = loadText ? await loadText() : text;
+      await copyToClipboard(resolved);
       setCopied(true);
       if (copiedTimer.current) clearTimeout(copiedTimer.current);
       copiedTimer.current = setTimeout(() => setCopied(false), 1200);
@@ -39,8 +48,10 @@ export function CopyButton({
       // 复制是浮窗的主操作，静默失败看起来像按钮坏了 —— 走全局 toast
       console.error("复制失败:", err);
       toast("复制失败，请重试", "error");
+    } finally {
+      setLoading(false);
     }
-  }, [text]);
+  }, [disabled, loading, loadText, text]);
 
   // label 可能是动词短语（「复制译文」）或名词（「译文」）—— 标题统一成「复制…」
   const actionLabel = label.startsWith("复制") ? label : `复制${label}`;
@@ -50,6 +61,8 @@ export function CopyButton({
     <button
       type="button"
       onClick={handleCopy}
+      disabled={disabled || loading}
+      aria-busy={loading || undefined}
       title={title}
       aria-label={compact ? title : undefined}
       className={[
@@ -106,7 +119,7 @@ export function CopyButton({
               strokeLinecap="round"
             />
           </svg>
-          {!compact && <span>{label}</span>}
+          {!compact && <span>{loading ? "复制中…" : label}</span>}
         </>
       )}
     </button>

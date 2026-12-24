@@ -669,8 +669,19 @@ export async function discardDocumentJob(jobId: string): Promise<boolean> {
   return invoke("discard_document_job", { jobId });
 }
 
-export async function getDocumentSegments(jobId: string): Promise<DocumentSegmentView[]> {
-  return invoke("get_document_segments", { jobId });
+/**
+ * 取分段视图。传 offset/limit 时分页拉取（index 仍为全局分段序号）；
+ * 不传时返回全部（仅用于用户主动点击“复制全部”等一次性动作）。
+ */
+export async function getDocumentSegments(
+  jobId: string,
+  offset?: number,
+  limit?: number
+): Promise<DocumentSegmentView[]> {
+  const params: Record<string, unknown> = { jobId };
+  if (offset !== undefined) params.offset = offset;
+  if (limit !== undefined) params.limit = limit;
+  return invoke("get_document_segments", params);
 }
 
 export async function renderDocumentExport(jobId: string): Promise<string> {

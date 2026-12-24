@@ -36,6 +36,60 @@ struct Extracted {
     warnings: Vec<DocumentWarning>,
 }
 
+struct PendingText {
+    start: usize,
+    end: usize,
+    text: String,
+    role: TextRole,
+}
+
+fn flush_pending(
+    pending: &mut Option<PendingText>,
+    source: &str,
+    units: &mut Vec<TextUnit>,
+) -> Result<(), AdapterError> {
+    let Some(pending) = pending.take() else {
+        return Ok(());
+    };
+    let trimmed = split_ws(&pending.text);
+    if trimmed.text.is_empty() {
+        return Ok(());
+    }
+    if pending.start > pending.end
+        || pending.end > source.len()
+        || !source.is_char_boundary(pending.start)
+        || !source.is_char_boundary(pending.end)
+    {
+        return Err(AdapterError::ParseFailed(
+            "Markdown 文本范围越界".to_string(),
+        ));
+    }
+    let raw = source[pending.start..pending.end].to_string();
+    if raw.trim().is_empty() {
+        return Ok(());
+    }
+    let id = unit_id("md", "", units.len());
+    let anchor = TextAnchor::TextSpans {
+        part: String::new(),
+        spans: vec![RawSpan {
+            start: pending.start,
+            end: pending.end,
+            raw,
+        }],
+    };
+    units.push(TextUnit::new(
+        id,
+        units.len(),
+        pending.role,
+        "",
+        trimmed.text,
+        trimmed.leading,
+        trimmed.trailing,
+        anchor,
+    ));
+    Ok(())
+}
+
 fn extract(source: &str) -> Result<Extracted, AdapterError> {
     let mut units = Vec::new();
     let mut warnings = Vec::new();
@@ -44,9 +98,13 @@ fn extract(source: &str) -> Result<Extracted, AdapterError> {
     let mut skipped_html = 0usize;
     let mut skipped_frontmatter = 0usize;
     let mut skipped_image = 0usize;
+    let mut pending: Option<PendingText> = None;
 
     let parser = Parser::new_ext(source, options()).into_offset_iter();
     for (event, range) in parser {
+        if !matches!(&event, Event::Text(_)) {
+            flush_pending(&mut pending, source, &mut units)?;
+        }
         match event {
             Event::Start(tag) => {
                 let frame = match &tag {
@@ -119,44 +177,42 @@ fn extract(source: &str) -> Result<Extracted, AdapterError> {
                         "Markdown 文本范围不在字符边界".to_string(),
                     ));
                 }
-                let decoded = text.as_ref();
-                let trimmed = split_ws(decoded);
-                if trimmed.text.is_empty() {
-                    // 纯空白节点不单独翻译，保留原样。
-                    continue;
-                }
-                let raw = source[range.start..range.end].to_string();
-                if raw.trim().is_empty() {
-                    continue;
-                }
                 let role = frames
                     .iter()
                     .rev()
                     .find_map(|f| f.role.clone())
                     .unwrap_or(TextRole::MarkdownText);
-                let id = unit_id("md", "", units.len());
-                let anchor = TextAnchor::TextSpans {
-                    part: String::new(),
-                    spans: vec![RawSpan {
-                        start: range.start,
-                        end: range.end,
-                        raw,
-                    }],
-                };
-                units.push(TextUnit::new(
-                    id,
-                    units.len(),
+                let decoded = text.as_ref();
+                // 转义标点/实体等内容会被解析器拆成相邻的 Text 事件；
+                // 事件 range 不含转义反斜杠，且仅在同一角色、中间只隔转义
+                // 反斜杠时合并，保持段落语义单元完整并避免写回后残留反斜杠。
+                if let Some(current) = pending.as_mut() {
+                    let gap_is_escape = current.end < range.start
+                        && source.as_bytes()[current.end..range.start]
+                            .iter()
+                            .all(|byte| *byte == b'\\');
+                    if (current.end == range.start || gap_is_escape) && current.role == role {
+                        current.text.push_str(decoded);
+                        current.end = range.end;
+                        continue;
+                    }
+                }
+                flush_pending(&mut pending, source, &mut units)?;
+                let mut start = range.start;
+                while start > 0 && source.as_bytes()[start - 1] == b'\\' {
+                    start -= 1;
+                }
+                pending = Some(PendingText {
+                    start,
+                    end: range.end,
+                    text: decoded.to_string(),
                     role,
-                    "",
-                    trimmed.text,
-                    trimmed.leading,
-                    trimmed.trailing,
-                    anchor,
-                ));
+                });
             }
             _ => {}
         }
     }
+    flush_pending(&mut pending, source, &mut units)?;
 
     if skipped_code > 0 {
         warnings.push(DocumentWarning::new(
@@ -377,5 +433,20 @@ mod tests {
         assert!(out.starts_with(&[0xEF, 0xBB, 0xBF]));
         assert!(out.ends_with(b"\r\n"));
         assert!(String::from_utf8_lossy(&out).contains("你好"));
+    }
+
+    #[test]
+    fn markdown_escaped_punctuation_reanalyzes_as_single_unit() {
+        let src = "Hello world\n";
+        let doc = StructuredDocument::analyze(src.as_bytes(), "plain.md").unwrap();
+        assert_eq!(doc.units.len(), 1);
+        let translated = "[T] Hello & world *bold* `code`";
+        let results = vec![super::super::UnitResult::done(&doc.units[0], translated)];
+        let artifact = doc.rebuild(&results).unwrap();
+        let out = String::from_utf8(artifact.bytes.clone()).unwrap();
+        assert!(out.contains("\\[T\\] Hello \\& world \\*bold\\* \\`code\\`"));
+        let reanalyzed = StructuredDocument::analyze(&artifact.bytes, "out.md").unwrap();
+        assert_eq!(reanalyzed.units.len(), 1);
+        assert_eq!(reanalyzed.units[0].source_text, translated);
     }
 }

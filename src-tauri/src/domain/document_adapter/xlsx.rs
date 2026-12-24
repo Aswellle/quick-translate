@@ -485,4 +485,48 @@ mod tests {
         assert!(out_texts.contains(&"译:Hello & welcome"));
         assert!(out_texts.contains(&"译:Rich text"));
     }
+
+    #[test]
+    fn xlsx_accepts_strict_ooxml_namespace() {
+        let strict_ns = "http://purl.oclc.org/ooxml/spreadsheetml/main";
+        let shared = format!(r#"<sst xmlns="{strict_ns}"><si><t>Strict cell</t></si></sst>"#);
+        let sheet = format!(
+            r#"<worksheet xmlns="{strict_ns}"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="inlineStr"><is><t>Strict inline</t></is></c></row></sheetData></worksheet>"#
+        );
+        let bytes = build_xlsx(
+            &[
+                ("[Content_Types].xml", "<Types/>"),
+                ("xl/sharedStrings.xml", &shared),
+                ("xl/worksheets/sheet1.xml", &sheet),
+            ],
+            &[],
+        );
+        let doc = StructuredDocument::analyze(&bytes, "strict.xlsx").unwrap();
+        let texts: Vec<_> = doc.units.iter().map(|u| u.source_text.as_str()).collect();
+        assert_eq!(texts, vec!["Strict cell", "Strict inline"]);
+        let results: Vec<_> = doc
+            .units
+            .iter()
+            .map(|u| UnitResult::done(u, format!("译:{}", u.source_text)))
+            .collect();
+        let artifact = doc.rebuild(&results).unwrap();
+        let mut archive =
+            zip::ZipArchive::new(std::io::Cursor::new(artifact.bytes.as_slice())).unwrap();
+        let mut sheet_out = String::new();
+        std::io::Read::read_to_string(
+            &mut archive.by_name("xl/worksheets/sheet1.xml").unwrap(),
+            &mut sheet_out,
+        )
+        .unwrap();
+        assert!(sheet_out.contains(strict_ns));
+        assert!(sheet_out.contains("译:Strict inline"));
+        let reanalyzed = StructuredDocument::analyze(&artifact.bytes, "out.xlsx").unwrap();
+        let out_texts: Vec<_> = reanalyzed
+            .units
+            .iter()
+            .map(|u| u.source_text.as_str())
+            .collect();
+        assert!(out_texts.contains(&"译:Strict cell"));
+        assert!(out_texts.contains(&"译:Strict inline"));
+    }
 }

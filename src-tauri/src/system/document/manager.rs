@@ -76,11 +76,16 @@ struct JobRuntime {
     /// 这是「不得仅信任前端 force=true」的落点：凭证存在后端，绑定任务，
     /// 消费一次即失效，且有 5 分钟时效。
     override_until: Option<std::time::Instant>,
+    /// 防止同一任务有多个 run_job 同时挂在全局 run_lock 上：
+    /// 第一个循环退出前若收到暂停后又快速恢复，第二个循环不得并发启动。
+    run_generation: u64,
 }
 
 /// 任务句柄：注册表里存的就是它。
 pub struct JobHandle {
     runtime: Mutex<JobRuntime>,
+    /// 同一任务串行运行：避免重复 start/resume 派生出多个等待 run_lock 的循环。
+    run_guard: Mutex<()>,
 }
 
 impl JobHandle {
@@ -96,30 +101,49 @@ impl JobHandle {
 
     /// 请求取消。
     pub async fn cancel(&self) {
+        // 先在锁内取消 token：立即唤醒 `tokio::select!` 中的在飞请求，
+        // 不需要等待 `runtime` 锁以外的其它异步操作。
         let mut rt = self.runtime.lock().await;
         rt.cancel.cancel();
+        rt.paused.store(false, Ordering::SeqCst);
         rt.job.mark_cancelled();
     }
 
-    /// 请求暂停（分段边界生效）。
+    /// 请求暂停（分段边界生效；仍在排队的 Pending 任务也可进入 Paused）。
     pub async fn pause(&self) -> bool {
         let mut rt = self.runtime.lock().await;
-        rt.paused.store(true, Ordering::SeqCst);
-        rt.job.mark_paused()
+        let changed = rt.job.mark_paused();
+        // 即使 job 已进入 Paused（例如排队时 paused），也确保原子标志同步。
+        if changed {
+            rt.paused.store(true, Ordering::SeqCst);
+            // 广播一次进度事件由调用方/循环负责；这里直接通知 sink 不可见（无 sink），
+            // 依靠下一次循环或调用方返回的快照同步前端。为让排队任务的暂停立即反映到 UI，
+            // 由 pause_document_job 读取快照后触发一次 emit（见 manager.emit_snapshot）。
+        }
+        changed
     }
 
-    /// 恢复执行。
+    /// 恢复执行：清除暂停标志并允许从 Paused/Pending/Partial 进入 Running。
     pub async fn resume(&self) -> bool {
         let mut rt = self.runtime.lock().await;
         rt.paused.store(false, Ordering::SeqCst);
         rt.job.mark_running()
     }
 
-    /// 分段视图：原文、译文、状态。前端据此渲染阅读/对照。
+    /// 分段视图（全量）：复制全部、兼容旧调用或测试使用。
     pub async fn segment_views(&self) -> Vec<SegmentView> {
+        self.segment_views_range(0, usize::MAX).await
+    }
+
+    /// 分段视图（分页）：只在锁内克隆请求窗口的字符串，避免大文档每次 IPC
+    /// 都深拷贝全部 20,000 段的原文与译文。
+    pub async fn segment_views_range(&self, offset: usize, limit: usize) -> Vec<SegmentView> {
         let rt = self.runtime.lock().await;
-        rt.job
-            .segments
+        if offset >= rt.job.segments.len() || limit == 0 {
+            return Vec::new();
+        }
+        let end = offset.saturating_add(limit).min(rt.job.segments.len());
+        rt.job.segments[offset..end]
             .iter()
             .map(|seg| SegmentView {
                 status: status_name(seg.status),
@@ -259,7 +283,9 @@ impl DocumentJobManager {
                 paused: AtomicBool::new(false),
                 sensitive_rule,
                 override_until: None,
+                run_generation: 0,
             }),
+            run_guard: Mutex::new(()),
         });
         let id = handle.id().await;
         self.jobs.write().await.insert(id, handle.clone());
@@ -307,16 +333,45 @@ impl DocumentJobManager {
         (self.sink)(event);
     }
 
+    /// 控制命令（暂停）改变状态后主动推送一次快照，使排队中的任务也能立即通知前端。
+    pub async fn emit_snapshot(&self, handle: &Arc<JobHandle>) {
+        self.emit(JobEvent::Progress(handle.snapshot().await));
+    }
+
     /// 执行任务：串行处理每个待办分段，直到完成/取消/暂停。
     ///
     /// 返回任务结束时的快照。取消或暂停时不推进任务终态（暂停保留
     /// Partial/Running 语义，取消已是 Cancelled）。
     pub async fn run_job(&self, handle: Arc<JobHandle>, translator: Arc<dyn SegmentTranslator>) {
-        // 任务串行：拿到全局锁才开始。锁在函数结束（含取消路径）时释放。
-        let _serial = self.run_lock.lock().await;
+        // 同一任务同一时刻只允许一个 run_job 实例在运行或排队等 run_lock：
+        // 后到者在 `try_lock` 失败时直接返回，不再往全局 run_lock 队列里堆积。
+        // 唯一例外：任务当前处于 Paused（排队暂停后恢复）时，旧循环可能即将退出；
+        // 由于旧循环在暂停检查前释放 runtime 锁并立刻 return，这里先 try_lock 失败
+        // 的场景由 `resume` 侧重新 spawn 保证推进。
+        let _job_guard = match handle.run_guard.try_lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
 
-        {
+        // 排队等全局 run_lock 时也监听取消，避免任务排在长任务后面却被用户取消后
+        // 仍阻塞等到前面任务跑完才退出。
+        let wait_cancel = {
+            let rt = handle.runtime.lock().await;
+            rt.cancel.clone()
+        };
+        let _serial = tokio::select! {
+            biased;
+            _ = wait_cancel.cancelled() => return,
+            guard = self.run_lock.lock() => guard,
+        };
+
+        let my_generation = {
             let mut rt = handle.runtime.lock().await;
+            // 拿到全局锁后立刻复查取消：取消在排队期间发生时状态已是 Cancelled，
+            // 上面的 `mark_running` 会拒绝（终态），此处也提前退出。
+            if rt.cancel.is_cancelled() {
+                return;
+            }
             // 敏感内容未获放行：拒绝启动，让前端弹确认（不发送任何请求）
             if let Some(rule) = rt.sensitive_rule.clone() {
                 let allowed = matches!(
@@ -332,69 +387,86 @@ impl DocumentJobManager {
                     return;
                 }
             }
-            if !rt.job.mark_running() {
-                // 已终态或无法运行：不发事件，直接返回
+            // 排队时被暂停：拿到锁也不能变成 Running。
+            if rt.paused.load(Ordering::SeqCst) || rt.job.state == JobState::Paused {
+                rt.paused.store(true, Ordering::SeqCst);
+                let snap = rt.job.snapshot();
+                drop(rt);
+                self.emit(JobEvent::Progress(snap));
                 return;
             }
-        }
+            if !rt.job.mark_running() {
+                return;
+            }
+            rt.run_generation = rt.run_generation.wrapping_add(1);
+            rt.run_generation
+        };
         self.emit(JobEvent::Progress(handle.snapshot().await));
 
         loop {
-            // 取消：立即退出，迟到结果不会被写回
-            {
-                let rt = handle.runtime.lock().await;
+            // 取消 / 暂停 / 取下一段合并到同一把 runtime 锁内完成（游标 O(1) 推进）。
+            let next = {
+                let mut rt = handle.runtime.lock().await;
                 if rt.cancel.is_cancelled() {
-                    self.emit(JobEvent::Finished(rt.job.snapshot()));
+                    let snap = rt.job.snapshot();
+                    // 在仍持有 runtime 锁时先释放 run_guard：后续 resume/retry 必须拿到
+                    // runtime 锁，因此不可能在 run_guard 已释放而本循环尚未退出的窗口内误判。
+                    drop(_job_guard);
+                    drop(rt);
+                    self.emit(JobEvent::Finished(snap));
                     return;
                 }
-                // 暂停：在分段边界退出循环，保留已完成段
                 if rt.paused.load(Ordering::SeqCst) {
-                    self.emit(JobEvent::Progress(rt.job.snapshot()));
+                    // 若被并发的重复 start 调用了 mark_running（状态暂时变回 Running），
+                    // 在退出前恢复 Paused，杜绝前端永远显示“翻译中”但不再推进。
+                    rt.job.mark_paused();
+                    let snap = rt.job.snapshot();
+                    drop(_job_guard);
+                    drop(rt);
+                    self.emit(JobEvent::Progress(snap));
                     return;
                 }
-            }
-
-            // 取下一个待办分段
-            let (index, text, target_lang, source_lang, cancel_token) = {
-                let rt = handle.runtime.lock().await;
-                match rt.job.next_pending_index() {
+                if rt.run_generation != my_generation {
+                    return;
+                }
+                match rt.job.take_next_pending() {
                     Some(idx) => {
-                        let seg = &rt.job.segments[idx];
-                        (
-                            idx,
-                            seg.spec.text.clone(),
-                            rt.job.target_lang.clone(),
-                            rt.job.source_lang.clone(),
-                            rt.cancel.clone(),
-                        )
+                        // 段开始不单独发 Progress 事件：state 与 done 均未变化，
+                        // 前端不会因它刷新分段视图，20,000 段可省掉一半事件与锁开销。
+                        let text = rt.job.segments[idx].spec.text.clone();
+                        let target_lang = rt.job.target_lang.clone();
+                        let source_lang = rt.job.source_lang.clone();
+                        let cancel_token = rt.cancel.clone();
+                        Some((idx, text, target_lang, source_lang, cancel_token))
                     }
                     None => {
-                        // 没有待办 → 收束终态
-                        let mut rt = rt;
                         rt.job.settle();
                         let snap = rt.job.snapshot();
+                        drop(rt);
                         self.emit(JobEvent::Finished(snap));
                         return;
                     }
                 }
             };
 
-            // 标记该段开始
-            {
-                let mut rt = handle.runtime.lock().await;
-                if !rt.job.mark_segment_running(index) {
-                    // 该段已是终态（并发或重复调度）：跳过
-                    continue;
-                }
-            }
-            self.emit(JobEvent::Progress(handle.snapshot().await));
+            let Some((index, text, target_lang, source_lang, cancel_token)) = next else {
+                continue;
+            };
 
-            // 取消与翻译竞争：取消会立刻放弃这次网络请求
+            // 取消与翻译竞争：取消会立刻放弃这次请求；外部 cancel() 已把 Running 段退回 Pending。
             let outcome = tokio::select! {
                 biased;
                 _ = cancel_token.cancelled() => {
                     let rt = handle.runtime.lock().await;
-                    self.emit(JobEvent::Finished(rt.job.snapshot()));
+                    // 若旧 token 被取消后用户已立刻发起重试（更换了新 token），
+                    // 本循环退出即可，不得把新任务状态广播成 Finished(Cancelled)。
+                    let snap = rt.job.snapshot();
+                    let emit_finished = rt.cancel.is_cancelled();
+                    drop(_job_guard);
+                    drop(rt);
+                    if emit_finished {
+                        self.emit(JobEvent::Finished(snap));
+                    }
                     return;
                 }
                 result = translator.translate_segment(
@@ -409,6 +481,10 @@ impl DocumentJobManager {
                 let mut rt = handle.runtime.lock().await;
                 // 取消后到达的结果必须丢弃（不写入、不推进进度）
                 if rt.cancel.is_cancelled() {
+                    let snap = rt.job.snapshot();
+                    drop(_job_guard);
+                    drop(rt);
+                    self.emit(JobEvent::Finished(snap));
                     return;
                 }
                 match outcome {
@@ -419,8 +495,6 @@ impl DocumentJobManager {
                         rt.job.mark_segment_done(index, translated, provider);
                     }
                     Err(e) => {
-                        // 错误码进任务（不含原文）；Permanent 类失败重试无意义，
-                        // 但仍标记 Failed 让用户看到具体哪一段出了问题
                         rt.job
                             .mark_segment_failed(index, e.error_code().to_string());
                     }
@@ -454,11 +528,18 @@ impl DocumentJobManager {
             if !any {
                 return false;
             }
+            // 同步修正 failed_count 缓存与游标（失败段重置后可能排在游标之前）。
+            rt.job.recount_after_retry_reset();
+            // 取消任务重试时必须换新的 CancellationToken：旧 token 已 cancelled，
+            // 不更换会在 run_job 第一轮立刻取消退出（历史隐藏 bug）。
+            rt.cancel = CancellationToken::new();
             rt.paused.store(false, Ordering::SeqCst);
             // 任务本身也要回到可运行态：Failed/Partial 都是终态，不重置的话
             // `mark_running` 会拒绝启动，重试就变成空操作。
             rt.job.reopen_for_retry();
             rt.job.bump_revision();
+            // 使仍挂在旧请求上的上一轮循环在醒来后直接退出，不与新循环并发。
+            rt.run_generation = rt.run_generation.wrapping_add(1);
         }
         true
     }
@@ -835,6 +916,188 @@ mod tests {
         mgr.run_job(b.clone(), Arc::new(FakeTranslator::ok())).await;
         assert_eq!(a.snapshot().await.done, 0);
         assert_eq!(b.snapshot().await.done, 0);
+    }
+
+    #[tokio::test]
+    async fn cancel_resets_in_flight_segment_back_to_pending() {
+        let (sink, _events) = collect_sink();
+        let mgr = DocumentJobManager::new(sink);
+        let handle = mgr.register(job_with(5)).await;
+        let translator = Arc::new(FakeTranslator::slow(Duration::from_millis(5_000)));
+
+        let m1 = mgr.run_job(handle.clone(), translator);
+        let h = handle.clone();
+        let cancel_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            h.cancel().await;
+        });
+        tokio::time::timeout(Duration::from_millis(500), m1)
+            .await
+            .expect("取消必须在 500ms 内中止 5s 的在飞请求并返回");
+        cancel_task.await.unwrap();
+
+        let snap = handle.snapshot().await;
+        assert_eq!(snap.state, JobState::Cancelled);
+        assert_eq!(snap.done, 0);
+        assert!(
+            handle
+                .segment_views()
+                .await
+                .iter()
+                .all(|v| v.status != "running"),
+            "取消后不得残留 running 分段"
+        );
+        assert_eq!(
+            handle.segment_views().await[0].status,
+            "pending",
+            "被取消的在飞段应退回 pending"
+        );
+    }
+
+    #[tokio::test]
+    async fn pause_while_queued_enters_paused_and_never_runs_until_resume() {
+        let (sink, _events) = collect_sink();
+        let mgr = Arc::new(DocumentJobManager::new(sink));
+        let holder = mgr.register(job_with_id("holder-p", 3)).await;
+        let queued = mgr.register(job_with_id("queued-p", 4)).await;
+        let translator = Arc::new(FakeTranslator::slow(Duration::from_millis(60)));
+
+        let mh = mgr.clone();
+        let t_h = translator.clone();
+        let jh = tokio::spawn(async move { mh.run_job(holder, t_h).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let mq = mgr.clone();
+        let hq = queued.clone();
+        let t_q = translator.clone();
+        let jq = tokio::spawn(async move { mq.run_job(hq, t_q).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        assert!(queued.pause().await, "排队中的 Pending 任务必须允许暂停");
+        assert_eq!(queued.snapshot().await.state, JobState::Paused);
+
+        jh.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), jq)
+            .await
+            .expect("暂停的排队任务拿到锁后应立即退出，不得卡在 run_job")
+            .unwrap();
+
+        let snap = queued.snapshot().await;
+        assert_eq!(
+            snap.state,
+            JobState::Paused,
+            "排队暂停后任务不得变成 Running 空转"
+        );
+        assert_eq!(snap.done, 0, "暂停期间不得翻译任何分段");
+
+        // 恢复后从第一段接着跑完
+        assert!(queued.resume().await);
+        mgr.run_job(queued.clone(), translator).await;
+        assert_eq!(queued.snapshot().await.state, JobState::Completed);
+        assert_eq!(queued.snapshot().await.done, 4);
+    }
+
+    #[tokio::test]
+    async fn retry_failed_after_cancel_resets_cancellation_token() {
+        let (sink, _events) = collect_sink();
+        let mgr = DocumentJobManager::new(sink);
+        let handle = mgr.register(job_with(4)).await;
+
+        // 第 0 段成功、第 1 段起失败 -> Partial；或者用失败 + 取消：
+        // 先让前 1 段失败、第 2 段在飞时取消，使任务同时含 Failed 段和 Cancelled 状态。
+        struct FailFirstOne(Arc<AtomicUsize>);
+        #[async_trait::async_trait]
+        impl SegmentTranslator for FailFirstOne {
+            async fn translate_segment(
+                &self,
+                text: &str,
+                _t: &str,
+                _s: Option<&str>,
+            ) -> Result<SegmentOutcome, AppError> {
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    return Err(AppError::Timeout { timeout_secs: 3 });
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok(SegmentOutcome {
+                    translated: text.to_string(),
+                    provider: None,
+                })
+            }
+        }
+        let t = Arc::new(FailFirstOne(Arc::new(AtomicUsize::new(0))));
+        let m1 = mgr.run_job(handle.clone(), t);
+        let h = handle.clone();
+        let cancel_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            h.cancel().await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), m1)
+            .await
+            .expect("cancel returns");
+        cancel_task.await.unwrap();
+        assert_eq!(handle.snapshot().await.state, JobState::Cancelled);
+        assert_eq!(handle.snapshot().await.failed, 1);
+
+        assert!(
+            mgr.retry_failed(&handle).await,
+            "Cancelled 且含失败段时 retry_failed 必须可执行"
+        );
+        mgr.run_job(handle.clone(), Arc::new(FakeTranslator::ok()))
+            .await;
+
+        let snap = handle.snapshot().await;
+        assert_eq!(
+            snap.state,
+            JobState::Completed,
+            "取消后重试必须更换 CancellationToken 并真正执行，不得停在 Cancelled"
+        );
+        assert_eq!(snap.done, 4);
+        assert_eq!(snap.failed, 0);
+    }
+
+    #[tokio::test]
+    async fn duplicate_run_job_calls_do_not_spawn_parallel_loops() {
+        let (sink, events) = collect_sink();
+        let mgr = Arc::new(DocumentJobManager::new(sink));
+        let handle = mgr.register(job_with_id("dup-guard", 10)).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        struct Counting(Arc<AtomicUsize>);
+        #[async_trait::async_trait]
+        impl SegmentTranslator for Counting {
+            async fn translate_segment(
+                &self,
+                text: &str,
+                _t: &str,
+                _s: Option<&str>,
+            ) -> Result<SegmentOutcome, AppError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                Ok(SegmentOutcome {
+                    translated: text.to_string(),
+                    provider: None,
+                })
+            }
+        }
+        let t_a: Arc<dyn SegmentTranslator> = Arc::new(Counting(calls.clone()));
+        let t_b = t_a.clone();
+        let m_a = mgr.clone();
+        let m_b = mgr.clone();
+        let h_a = handle.clone();
+        let h_b = handle.clone();
+        let ja = tokio::spawn(async move { m_a.run_job(h_a, t_a).await });
+        tokio::time::sleep(Duration::from_millis(8)).await;
+        let jb = tokio::spawn(async move { m_b.run_job(h_b, t_b).await });
+        ja.await.unwrap();
+        jb.await.unwrap();
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            10,
+            "重复 run_job 不得产生第二条循环重复处理或排队空转"
+        );
+        assert_eq!(handle.snapshot().await.state, JobState::Completed);
+        drop(events);
     }
 
     #[tokio::test]
