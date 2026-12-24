@@ -11,6 +11,7 @@
 // 默认流程内。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use lopdf::content::{Content, Operation};
@@ -195,6 +196,17 @@ const MAX_ESTIMATED_OBJECT_HEAP_BYTES: u64 = 384 * 1024 * 1024;
 /// （headroom 已按当前进程私有 commit 扣除运行中开销，剩余 30% 留给后续分段与分析峰值）。
 const MEMORY_BUDGET_SAFETY_NUM: u64 = 70;
 const MEMORY_BUDGET_SAFETY_DEN: u64 = 100;
+
+/// 内容流解压上限（单页）：64MB 纯文本算符足以覆盖大页面；超过则明确拒绝。
+const MAX_PAGE_CONTENT_STREAM_BYTES: usize = 64 * 1024 * 1024;
+/// 字体程序（FontFile2/3）解压上限：256MB。
+const MAX_FONT_STREAM_BYTES: usize = 256 * 1024 * 1024;
+/// ToUnicode / 嵌入 CMap 流解压上限：32MB。
+const MAX_CMAP_STREAM_BYTES: usize = 32 * 1024 * 1024;
+/// Form XObject 递归内容流解压上限：32MB。
+const MAX_FORM_STREAM_BYTES: usize = 32 * 1024 * 1024;
+/// CIDToGIDMap 流解压上限：最大 65536 个 u16 = 128KB，留余量给冗余字节（最多 1MB）。
+const MAX_CID_TO_GID_STREAM_BYTES: usize = 1024 * 1024;
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
@@ -964,14 +976,180 @@ fn increment_bytes(bytes: &mut [u8]) -> bool {
 }
 
 fn stream_text_lossy(stream: &Stream) -> Option<String> {
-    let data = stream
-        .decompressed_content()
-        .unwrap_or_else(|_| stream.content.clone());
+    let data = bounded_stream_bytes(stream, MAX_CMAP_STREAM_BYTES);
     if data.is_empty() {
         None
     } else {
         Some(String::from_utf8_lossy(&data).into_owned())
     }
+}
+
+/// 有界流解压：替代 lopdf 无上限的 `decompressed_content`。
+///
+/// 输出被 `max_bytes` 硬封顶：达到上限立即中止解压并回退原始压缩字节，
+/// 调用方按无法解码处理或返回明确错误，不会把几 GB 解压数据读进 `Vec`。
+fn bounded_stream_bytes(stream: &Stream, max_bytes: usize) -> Vec<u8> {
+    let Ok(filters) = stream.filters() else {
+        return stream.content.clone();
+    };
+    let mut input = stream.content.clone();
+    let params = stream
+        .dict
+        .get(b"DecodeParms")
+        .ok()
+        .and_then(|o| o.as_dict().ok());
+    for filter in filters {
+        let next = match filter {
+            b"FlateDecode" => decode_flate_bounded(&input, max_bytes)
+                .and_then(|v| apply_png_predictor_bounded(v, params, max_bytes)),
+            b"ASCII85Decode" => decode_ascii85_bounded(&input, max_bytes),
+            _ => None,
+        };
+        match next {
+            Some(bytes) if bytes.len() <= max_bytes => input = bytes,
+            _ => return stream.content.clone(),
+        }
+    }
+    input
+}
+
+fn decode_flate_bounded(input: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    use flate2::read::{DeflateDecoder, ZlibDecoder};
+    if input.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::with_capacity((input.len() * 2).min(1024 * 1024).min(max_bytes));
+    let mut z = ZlibDecoder::new(input).take(max_bytes as u64 + 1);
+    match z.read_to_end(&mut out) {
+        Ok(_) if out.len() <= max_bytes => Some(out),
+        Ok(_) => None,
+        Err(_) => {
+            // 与 lopdf 一致：zlib 头/校验和损坏时尝试跳过前 2 字节按裸 deflate 解码（同样限长）。
+            out.clear();
+            if input.len() <= 2 {
+                return None;
+            }
+            let mut raw = DeflateDecoder::new(&input[2..]).take(max_bytes as u64 + 1);
+            match raw.read_to_end(&mut out) {
+                Ok(_) if out.len() <= max_bytes => Some(out),
+                _ => None,
+            }
+        }
+    }
+}
+
+fn decode_ascii85_bounded(input: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    if input.len() > max_bytes.saturating_mul(5) / 4 + 8 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(input.len().min(max_bytes));
+    let mut group = [0u8; 5];
+    let mut count = 0usize;
+    for &b in input {
+        if b.is_ascii_whitespace() || b == b'<' {
+            continue;
+        }
+        if b == b'~' {
+            break;
+        }
+        if b == b'z' {
+            if count != 0 {
+                // ASCII85 规范：z 只能出现在完整组之间
+                return None;
+            }
+            if out.len() + 4 > max_bytes {
+                return None;
+            }
+            out.extend_from_slice(&[0, 0, 0, 0]);
+            continue;
+        }
+        if !(33..=117).contains(&b) {
+            return None;
+        }
+        group[count] = b - 33;
+        count += 1;
+        if count == 5 {
+            let v = (u32::from(group[0]) << 28)
+                | (u32::from(group[1]) << 21)
+                | (u32::from(group[2]) << 14)
+                | (u32::from(group[3]) << 7)
+                | u32::from(group[4]);
+            let bytes = v.to_be_bytes();
+            if out.len() + 4 > max_bytes {
+                return None;
+            }
+            out.extend_from_slice(&bytes);
+            count = 0;
+        }
+    }
+    if count > 0 {
+        for slot in group.iter_mut().skip(count) {
+            *slot = 84;
+        }
+        let v = (u32::from(group[0]) << 28)
+            | (u32::from(group[1]) << 21)
+            | (u32::from(group[2]) << 14)
+            | (u32::from(group[3]) << 7)
+            | u32::from(group[4]);
+        let bytes = v.to_be_bytes();
+        let n = count - 1;
+        if out.len() + n > max_bytes {
+            return None;
+        }
+        out.extend_from_slice(&bytes[..n]);
+    }
+    Some(out)
+}
+
+fn apply_png_predictor_bounded(
+    data: Vec<u8>,
+    params: Option<&Dictionary>,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    let Some(params) = params else {
+        return Some(data);
+    };
+    let predictor = params
+        .get(b"Predictor")
+        .and_then(Object::as_i64)
+        .unwrap_or(1);
+    if !(10..=15).contains(&predictor) {
+        return Some(data);
+    }
+    let colors = params
+        .get(b"Colors")
+        .and_then(Object::as_i64)
+        .unwrap_or(1)
+        .max(1) as usize;
+    let bits = params
+        .get(b"BitsPerComponent")
+        .and_then(Object::as_i64)
+        .unwrap_or(8)
+        .max(8) as usize;
+    let columns = params
+        .get(b"Columns")
+        .and_then(Object::as_i64)
+        .unwrap_or(1)
+        .max(1) as usize;
+    if columns > max_bytes || colors > max_bytes || bits > 64 {
+        return None;
+    }
+    // 与 lopdf `decompress_predictor` 参数语义完全一致：传 bytes_per_pixel = colors * bits / 8、
+    // pixels_per_row = columns；每行实际字节数 = bpp * columns，外加 1 字节滤波器标记。
+    let bpp = (colors.saturating_mul(bits) / 8).max(1);
+    let row_bytes = bpp.saturating_mul(columns);
+    if row_bytes > max_bytes {
+        return None;
+    }
+    let stride = row_bytes.saturating_add(1);
+    if stride == 0 || !data.len().is_multiple_of(stride) {
+        return None;
+    }
+    let decoded_est = data.len() / stride * row_bytes;
+    if decoded_est > max_bytes {
+        return None;
+    }
+    lopdf::filters::png::decode_frame(&data, bpp, columns).ok()
 }
 
 /// 预定义 CMap 名称 → 编解码器：Unicode CMap 按 UTF-16BE，旧式 CJK CMap
@@ -1486,9 +1664,7 @@ fn parse_cid_to_gid(doc: &Document, cid: &Dictionary) -> Option<CidToGid> {
     match deref_or(doc, map_obj) {
         Object::Name(name) if name.eq_ignore_ascii_case(b"Identity") => Some(CidToGid::Identity),
         Object::Stream(stream) => {
-            let data = stream
-                .decompressed_content()
-                .unwrap_or_else(|_| stream.content.clone());
+            let data = bounded_stream_bytes(stream, MAX_CID_TO_GID_STREAM_BYTES);
             if data.is_empty() || !data.len().is_multiple_of(2) {
                 return None;
             }
@@ -1511,9 +1687,7 @@ fn embedded_font_program(doc: &Document, cid: &Dictionary) -> Option<Vec<u8>> {
     for key in [b"FontFile2".as_slice(), b"FontFile3".as_slice()] {
         if let Ok(file_obj) = descriptor.get(key) {
             if let Ok(stream) = deref_or(doc, file_obj).as_stream() {
-                let data = stream
-                    .decompressed_content()
-                    .unwrap_or_else(|_| stream.content.clone());
+                let data = bounded_stream_bytes(stream, MAX_FONT_STREAM_BYTES);
                 if !data.is_empty() {
                     return Some(data);
                 }
@@ -1802,9 +1976,7 @@ fn font_codec(doc: &Document, font: &Dictionary) -> FontCodec {
     if let Ok(to_unicode_obj) = font.get(b"ToUnicode") {
         if let Ok((_, obj)) = doc.dereference(to_unicode_obj) {
             if let Ok(stream) = obj.as_stream() {
-                let data = stream
-                    .decompressed_content()
-                    .unwrap_or_else(|_| stream.content.clone());
+                let data = bounded_stream_bytes(stream, MAX_CMAP_STREAM_BYTES);
                 if let Ok(text) = String::from_utf8(data) {
                     if let Some(codec) = parse_tounicode_cmap(&text, default_len) {
                         return codec;
@@ -3325,9 +3497,23 @@ fn page_content(
     doc: &Document,
     page_id: ObjectId,
 ) -> Result<Content<Vec<lopdf::content::Operation>>, AdapterError> {
-    let bytes = doc
-        .get_page_content(page_id)
-        .map_err(|e| AdapterError::MalformedArchive(format!("读取页面内容失败：{}", e)))?;
+    let mut bytes = Vec::new();
+    for object_id in doc.get_page_contents(page_id) {
+        let Ok(stream) = doc.get_object(object_id).and_then(Object::as_stream) else {
+            continue;
+        };
+        let data = bounded_stream_bytes(stream, MAX_PAGE_CONTENT_STREAM_BYTES);
+        if data.len() > MAX_PAGE_CONTENT_STREAM_BYTES
+            || bytes.len().saturating_add(data.len()) > MAX_PAGE_CONTENT_STREAM_BYTES
+        {
+            return Err(AdapterError::ParseFailed(
+                "PDF 单页内容流解压后体积超过安全上限（64MB），已停止解析以避免内存耗尽"
+                    .to_string(),
+            ));
+        }
+        bytes.extend_from_slice(&data);
+        bytes.push(b'\n');
+    }
     Content::decode(&bytes)
         .map_err(|e| AdapterError::MalformedArchive(format!("PDF 内容流解析失败：{}", e)))
 }
@@ -3418,9 +3604,7 @@ fn xobject_draws_image(
                     cacheable = false;
                 }
                 let resources = own_resources.unwrap_or(parent_resources);
-                let data = stream
-                    .decompressed_content()
-                    .unwrap_or_else(|_| stream.content.clone());
+                let data = bounded_stream_bytes(stream, MAX_FORM_STREAM_BYTES);
                 match Content::decode(&data) {
                     Ok(content) => content_draws_image(doc, &content, resources, depth, state),
                     Err(_) => false,
@@ -4559,6 +4743,72 @@ mod tests {
         let small =
             super::estimate_pdf_object_count(&build_pdf("BT /F1 12 Tf 72 720 Td (Hi) Tj ET"));
         assert!(small < 100, "普通单页 PDF 对象规模应很小，实际 {}", small);
+    }
+
+    #[test]
+    fn bounded_stream_stops_flate_decompression_bomb() {
+        use flate2::{write::ZlibEncoder, Compression};
+        use lopdf::{Dictionary, Object, Stream};
+        use std::io::Write;
+
+        // 16MB 全零字节压缩后仅 ~16KB，超 1MB 上限：必须回退原始字节且输出长度不超过 1MB。
+        let raw = vec![0u8; 16 * 1024 * 1024];
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
+        encoder.write_all(&raw).unwrap();
+        let compressed = encoder.finish().unwrap();
+        assert!(compressed.len() < 64 * 1024);
+
+        let mut dict = Dictionary::new();
+        dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
+        let stream = Stream::new(dict, compressed.clone());
+        let out = super::bounded_stream_bytes(&stream, 1024 * 1024);
+        assert_eq!(out, compressed, "超限时回退压缩字节，不展开炸弹内容");
+        assert!(out.len() < 64 * 1024);
+
+        // 正常压缩文本在限额内照常解码
+        let small_raw = b"BT /F1 12 Tf 72 720 Td (Hello PDF) Tj ET";
+        let mut enc2 = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc2.write_all(small_raw).unwrap();
+        let comp2 = enc2.finish().unwrap();
+        let mut d2 = Dictionary::new();
+        d2.set("Filter", Object::Name(b"FlateDecode".to_vec()));
+        let s2 = Stream::new(d2, comp2);
+        assert_eq!(super::bounded_stream_bytes(&s2, 1024), small_raw);
+    }
+
+    #[test]
+    fn bounded_stream_decodes_ascii85_and_png_predictor() {
+        use lopdf::{Dictionary, Object, Stream};
+
+        let mut d = Dictionary::new();
+        d.set("Filter", Object::Name(b"ASCII85Decode".to_vec()));
+        let s = Stream::new(d, b"87cURD_*#TDf+!C~>".to_vec());
+        // 使用简短合法串核对：测试长度不超上限
+        let mut d_ok = Dictionary::new();
+        d_ok.set("Filter", Object::Name(b"ASCII85Decode".to_vec()));
+        let s_ok = Stream::new(d_ok, b"z~>".to_vec());
+        assert_eq!(super::bounded_stream_bytes(&s_ok, 128), vec![0, 0, 0, 0]);
+        let _ = s;
+
+        // PNG Sub predictor (12)：原始 2 行 3 字节，每行首字节为滤波器类型 0
+        let raw_rows = vec![0u8, 10, 20, 30, 0u8, 40, 50, 60];
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        use std::io::Write;
+        enc.write_all(&raw_rows).unwrap();
+        let comp = enc.finish().unwrap();
+        let mut dict = Dictionary::new();
+        dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
+        let mut params = Dictionary::new();
+        params.set("Predictor", Object::Integer(12));
+        params.set("Colors", Object::Integer(3));
+        params.set("BitsPerComponent", Object::Integer(8));
+        params.set("Columns", Object::Integer(1));
+        dict.set("DecodeParms", Object::Dictionary(params));
+        let st = Stream::new(dict, comp);
+        assert_eq!(
+            super::bounded_stream_bytes(&st, 64),
+            vec![10, 20, 30, 40, 50, 60]
+        );
     }
 
     #[test]

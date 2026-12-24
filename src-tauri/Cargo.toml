@@ -56,6 +56,8 @@ pdf-extract = "0.12"
 # PDF 结构保留：仅在原内容流文本对象上做安全替换；版本与 pdf-extract 的
 # 传递依赖对齐，避免额外引入第二套 PDF 解析器。
 lopdf = { version = "0.42", default-features = false }
+# PDF 单流有界解压：与 lopdf 内部使用的 flate2 同源同版本约束（不新增编译包）。
+flate2 = { version = "1.0", default-features = false, features = ["zlib-rs"] }
 encoding_rs = "0.8"
 # Markdown 结构保留：CommonMark 解析与 source offset，关闭默认的 CLI/HTML
 # 特性，只保留解析所需依赖，避免为导出文本额外引入渲染器。
