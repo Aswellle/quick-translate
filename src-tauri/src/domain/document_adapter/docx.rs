@@ -24,7 +24,6 @@ pub(crate) struct DocxAdapter;
 const MAIN_PART: &str = "word/document.xml";
 
 const SKIP_ELEMENTS: &[&str] = &[
-    "instrText",
     "delText",
     "txbxContent",
     "drawing",
@@ -40,6 +39,65 @@ const SKIP_ELEMENTS: &[&str] = &[
     "footnoteReference",
     "endnoteReference",
 ];
+
+// 结果随页码、章节号、序号或时间自动变化的域：域结果 <w:t> 不送入翻译，
+// 避免把目录页码或页眉页码数字改写、或与相邻标题拼成一个翻译单元。
+const NUMERIC_FIELD_KEYWORDS: &[&str] = &[
+    "PAGE",
+    "PAGEREF",
+    "NUMPAGES",
+    "SECTIONPAGES",
+    "SEQ",
+    "DATE",
+    "TIME",
+    "CREATEDATE",
+    "SAVEDATE",
+    "PRINTDATE",
+    "EDITTIME",
+    "LISTNUM",
+    "AUTONUM",
+    "AUTONUMLGL",
+    "AUTONUMOUT",
+    "SYMBOL",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FieldClass {
+    NumericResult,
+    TocResult,
+    TextResult,
+}
+
+struct FieldFrame {
+    simple: bool,
+    in_result: bool,
+    class: FieldClass,
+    after_tab: bool,
+    instr: String,
+}
+
+fn classify_field(instr: &str) -> FieldClass {
+    let trimmed = instr.trim_start();
+    if trimmed.starts_with('=') {
+        return FieldClass::NumericResult;
+    }
+    let keyword = trimmed
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    if NUMERIC_FIELD_KEYWORDS.contains(&keyword.as_str()) {
+        FieldClass::NumericResult
+    } else if keyword == "TOC" {
+        FieldClass::TocResult
+    } else {
+        FieldClass::TextResult
+    }
+}
+
+fn fld_char_type(attrs: &[super::xml_patch::XmlAttr]) -> Option<String> {
+    attr_value(attrs, "fldCharType").map(|s| s.to_ascii_lowercase())
+}
 
 #[derive(Default)]
 struct ParaBuilder {
@@ -63,6 +121,12 @@ enum PartMode {
     Comments,
 }
 
+#[derive(Default)]
+struct SdtFrame {
+    showing_plc: bool,
+    in_pr: bool,
+}
+
 struct DocxExtractor<'a> {
     part: &'a str,
     header: bool,
@@ -72,7 +136,12 @@ struct DocxExtractor<'a> {
     warnings: Vec<DocumentWarning>,
     skip_depth: usize,
     note_skip_depth: usize,
+    placeholder_skip_depth: usize,
     comment_depth: usize,
+    field_stack: Vec<FieldFrame>,
+    in_instr_text: bool,
+    sdt_stack: Vec<SdtFrame>,
+    placeholder_controls: usize,
     table_depth: usize,
     link_depth: usize,
     paras: Vec<ParaBuilder>,
@@ -92,7 +161,12 @@ impl<'a> DocxExtractor<'a> {
             warnings: Vec::new(),
             skip_depth: 0,
             note_skip_depth: 0,
+            placeholder_skip_depth: 0,
             comment_depth: 0,
+            field_stack: Vec::new(),
+            in_instr_text: false,
+            sdt_stack: Vec::new(),
+            placeholder_controls: 0,
             table_depth: 0,
             link_depth: 0,
             paras: Vec::new(),
@@ -104,6 +178,84 @@ impl<'a> DocxExtractor<'a> {
 
     fn paragraph_allowed(&self) -> bool {
         self.mode != PartMode::Comments || self.comment_depth > 0
+    }
+
+    /// 当前位置是否处于不翻译的域区域（域代码区、页码/序号类域结果区、
+    /// 或目录条目的页码尾部）。
+    fn field_text_suppressed(&self) -> bool {
+        self.in_instr_text
+            || self.field_stack.iter().any(|f| {
+                if f.simple {
+                    f.class == FieldClass::NumericResult
+                } else {
+                    !f.in_result
+                        || f.class == FieldClass::NumericResult
+                        || (f.class == FieldClass::TocResult && f.after_tab)
+                }
+            })
+    }
+
+    fn in_toc_result(&self) -> bool {
+        self.field_stack
+            .iter()
+            .any(|f| f.class == FieldClass::TocResult && f.in_result)
+    }
+
+    /// 在域结果或换页/制表边界切分当前段落聚合，避免被跳过的数字结果把前后
+    /// 两段文字拼成一个翻译单元。保留原段落的角色属性。
+    fn split_current_para(&mut self) {
+        if self.paras.last().map(|p| p.spans.is_empty()).unwrap_or(true) {
+            return;
+        }
+        let (heading, list, table, link) = {
+            let cur = self.paras.last().unwrap();
+            (cur.heading, cur.list, cur.table, cur.link)
+        };
+        if let Some(mut para) = self.paras.pop() {
+            Self::flush_para(&mut self.units, self.part, self.header, self.footer, &mut para);
+        }
+        self.paras.push(ParaBuilder {
+            heading,
+            list,
+            table,
+            link,
+            ..Default::default()
+        });
+    }
+
+    fn handle_fld_char(&mut self, attrs: &[super::xml_patch::XmlAttr]) {
+        match fld_char_type(attrs).as_deref() {
+            Some("begin") => {
+                self.split_current_para();
+                self.field_stack.push(FieldFrame {
+                    simple: false,
+                    in_result: false,
+                    class: FieldClass::TextResult,
+                    after_tab: false,
+                    instr: String::new(),
+                });
+            }
+            Some("separate") => {
+                if let Some(frame) = self.field_stack.last_mut() {
+                    if !frame.simple && !frame.in_result {
+                        let class = classify_field(&frame.instr);
+                        frame.class = class;
+                        frame.in_result = true;
+                        self.split_current_para();
+                    }
+                }
+            }
+            Some("end") => {
+                if let Some(pos) = self.field_stack.iter().rposition(|f| !f.simple) {
+                    let was_suppressed = self.field_text_suppressed();
+                    self.field_stack.truncate(pos);
+                    if was_suppressed || self.field_text_suppressed() {
+                        self.split_current_para();
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     fn flush_para(
@@ -158,6 +310,18 @@ impl<'a> DocxExtractor<'a> {
     }
 
     fn on_event(&mut self, event: XmlEvent<'_>) -> Result<(), AdapterError> {
+        // 占位提示内容控件（showingPlcHdr）整体跳过到对应 sdtContent 结束。
+        if self.placeholder_skip_depth > 0 {
+            match &event {
+                XmlEvent::Start {
+                    self_closing: false,
+                    ..
+                } => self.placeholder_skip_depth += 1,
+                XmlEvent::End { .. } => self.placeholder_skip_depth -= 1,
+                _ => {}
+            }
+            return Ok(());
+        }
         if self.note_skip_depth > 0 {
             match &event {
                 XmlEvent::Start {
@@ -175,11 +339,17 @@ impl<'a> DocxExtractor<'a> {
         }
         match event {
             XmlEvent::Start {
+                name: _,
                 local,
                 attrs,
                 self_closing,
                 ..
             } => {
+                if local == "instrText" {
+                    self.field_codes += 1;
+                    self.in_instr_text = !self_closing;
+                    return Ok(());
+                }
                 if self.mode == PartMode::Notes
                     && (local == "footnote" || local == "endnote")
                     && attr_value(&attrs, "type").is_some_and(|t| t != "normal")
@@ -195,10 +365,51 @@ impl<'a> DocxExtractor<'a> {
                     }
                     return Ok(());
                 }
-                if SKIP_ELEMENTS.contains(&local.as_str()) {
-                    if local == "instrText" {
-                        self.field_codes += 1;
+                if local == "sdt" {
+                    if !self_closing {
+                        self.sdt_stack.push(SdtFrame {
+                            showing_plc: false,
+                            in_pr: false,
+                        });
                     }
+                } else if local == "sdtPr" {
+                    if let Some(frame) = self.sdt_stack.last_mut() {
+                        frame.in_pr = true;
+                    }
+                    if !self_closing {
+                        return Ok(());
+                    }
+                    if let Some(frame) = self.sdt_stack.last_mut() {
+                        frame.in_pr = false;
+                    }
+                    return Ok(());
+                } else if local == "showingPlcHdr" {
+                    if let Some(frame) = self.sdt_stack.last_mut() {
+                        if frame.in_pr {
+                            frame.showing_plc = true;
+                        }
+                    }
+                    return Ok(());
+                } else if local == "sdtContent" {
+                    let placeholder = self
+                        .sdt_stack
+                        .last()
+                        .map(|f| f.showing_plc)
+                        .unwrap_or(false);
+                    if placeholder {
+                        self.placeholder_controls += 1;
+                        self.split_current_para();
+                        if !self_closing {
+                            self.placeholder_skip_depth = 1;
+                        }
+                        return Ok(());
+                    }
+                    if let Some(frame) = self.sdt_stack.last_mut() {
+                        frame.in_pr = false;
+                    }
+                }
+
+                if SKIP_ELEMENTS.contains(&local.as_str()) {
                     if local == "delText" || local == "del" {
                         self.deleted += 1;
                     }
@@ -210,16 +421,41 @@ impl<'a> DocxExtractor<'a> {
                     }
                     return Ok(());
                 }
+                if self.skip_depth > 0 {
+                    return Ok(());
+                }
+                // w:ins 与 w:moveTo 显式不在跳过列表中：修订插入和移入的正文
+                // 属于用户可见的当前文稿内容，应与上下文一起翻译；
+                // w:del / delText / moveFrom 在 SKIP_ELEMENTS 中保持原样。
+                if local == "fldChar" {
+                    self.handle_fld_char(&attrs);
+                    return Ok(());
+                }
+                if local == "fldSimple" {
+                    self.field_codes += 1;
+                    self.split_current_para();
+                    if !self_closing {
+                        let instr = attr_value(&attrs, "instr").unwrap_or("");
+                        self.field_stack.push(FieldFrame {
+                            simple: true,
+                            in_result: true,
+                            class: classify_field(instr),
+                            after_tab: false,
+                            instr: String::new(),
+                        });
+                    }
+                    return Ok(());
+                }
                 if local == "p" {
+                    for frame in &mut self.field_stack {
+                        frame.after_tab = false;
+                    }
                     if !self_closing && self.paragraph_allowed() {
                         self.paras.push(ParaBuilder {
                             table: self.table_depth > 0,
                             ..Default::default()
                         });
                     }
-                    return Ok(());
-                }
-                if self.skip_depth > 0 {
                     return Ok(());
                 }
                 match local.as_str() {
@@ -252,13 +488,26 @@ impl<'a> DocxExtractor<'a> {
                         }
                     }
                     "t" => {
-                        if !self_closing {
+                        if !self_closing && !self.field_text_suppressed() {
                             if let Some(para) = self.paras.last_mut() {
                                 para.in_t = true;
                             }
                         }
                     }
                     "br" | "tab" | "cr" => {
+                        // 目录条目中的制表符之后是页码区域，标题文字在前半段翻译，
+                        // 页码段不并入标题单元。
+                        if self.in_toc_result() && local == "tab" {
+                            self.split_current_para();
+                            for frame in self
+                                .field_stack
+                                .iter_mut()
+                                .filter(|f| f.class == FieldClass::TocResult)
+                            {
+                                frame.after_tab = true;
+                            }
+                            return Ok(());
+                        }
                         // 段落内的换行/制表符保留原标签，在此切分翻译单元，
                         // 避免把译文整体挪到换行符之前。
                         if let Some(para) = self.paras.last_mut() {
@@ -289,6 +538,25 @@ impl<'a> DocxExtractor<'a> {
                 }
             }
             XmlEvent::End { local, .. } => {
+                if local == "instrText" {
+                    self.in_instr_text = false;
+                    return Ok(());
+                }
+                if local == "sdt" {
+                    if self.placeholder_skip_depth == 0 {
+                        self.sdt_stack.pop();
+                    }
+                    return Ok(());
+                }
+                if local == "sdtPr" {
+                    if let Some(frame) = self.sdt_stack.last_mut() {
+                        frame.in_pr = false;
+                    }
+                    return Ok(());
+                }
+                if local == "showingPlcHdr" {
+                    return Ok(());
+                }
                 if self.mode == PartMode::Comments && local == "comment" {
                     if self.comment_depth > 0 {
                         self.comment_depth -= 1;
@@ -298,6 +566,19 @@ impl<'a> DocxExtractor<'a> {
                 if SKIP_ELEMENTS.contains(&local.as_str()) {
                     if self.skip_depth > 0 {
                         self.skip_depth -= 1;
+                    }
+                    return Ok(());
+                }
+                if self.skip_depth > 0 {
+                    return Ok(());
+                }
+                if local == "fldSimple" {
+                    if let Some(pos) = self.field_stack.iter().rposition(|f| f.simple) {
+                        let was_suppressed = self.field_text_suppressed();
+                        self.field_stack.truncate(pos);
+                        if was_suppressed {
+                            self.split_current_para();
+                        }
                     }
                     return Ok(());
                 }
@@ -311,9 +592,6 @@ impl<'a> DocxExtractor<'a> {
                             &mut para,
                         );
                     }
-                    return Ok(());
-                }
-                if self.skip_depth > 0 {
                     return Ok(());
                 }
                 match local.as_str() {
@@ -332,7 +610,20 @@ impl<'a> DocxExtractor<'a> {
                 }
             }
             XmlEvent::Text { start, end, raw } => {
-                if self.skip_depth > 0 {
+                if self.placeholder_skip_depth > 0 || self.note_skip_depth > 0 {
+                    return Ok(());
+                }
+                if self.in_instr_text {
+                    if let Some(frame) = self.field_stack.last_mut() {
+                        if !frame.in_result && frame.instr.len() < 1024 {
+                            let decoded = decode_xml_entities(raw)?;
+                            let remaining = 1024 - frame.instr.len();
+                            frame.instr.extend(decoded.chars().take(remaining));
+                        }
+                    }
+                    return Ok(());
+                }
+                if self.skip_depth > 0 || self.field_text_suppressed() {
                     return Ok(());
                 }
                 let in_t = self.paras.last().map(|p| p.in_t).unwrap_or(false);
@@ -420,13 +711,19 @@ fn extract_part(
     if extractor.field_codes > 0 {
         warnings.push(DocumentWarning::new(
             "docx_fields_preserved",
-            "域代码保持原样，仅翻译域显示结果",
+            "域代码及页码/页数/序号等自动编号域的显示结果保持原样，目录标题等普通文字正常翻译",
+        ));
+    }
+    if extractor.placeholder_controls > 0 {
+        warnings.push(DocumentWarning::new(
+            "docx_placeholder_preserved",
+            "内容控件中的占位提示文字保持原样，不参与翻译",
         ));
     }
     if extractor.deleted > 0 {
         warnings.push(DocumentWarning::new(
             "docx_tracked_deletions_preserved",
-            "修订删除的内容保持原样，不参与翻译",
+            "修订删除与移出的内容保持原样；修订插入与移入的文字正常翻译",
         ));
     }
     Ok((extractor.units, warnings))
@@ -477,8 +774,8 @@ impl DocumentAdapter for DocxAdapter {
             "批注与批注回复".to_string(),
         ];
         caps.skipped_parts = vec![
-            "域代码".to_string(),
-            "修订删除内容".to_string(),
+            "域代码与页码/序号域结果".to_string(),
+            "修订删除/移出内容".to_string(),
             "内容控件占位提示".to_string(),
             "文本框/图形".to_string(),
             "样式与图片".to_string(),
@@ -803,6 +1100,120 @@ mod tests {
         assert!(footnotes_out.contains("separator label"));
         assert!(footnotes_out.contains("[T] Footnote body"));
         assert!(footnotes_out.contains("> [T] Footnote body </w:t>"));
+    }
+
+    #[test]
+    fn docx_isolates_numeric_field_results_and_keeps_toc_titles() {
+        let document = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+<w:p><w:r><w:t>Page </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>12</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t> of </w:t></w:r><w:r><w:fldSimple w:instr=" NUMPAGES "><w:r><w:t>48</w:t></w:r></w:fldSimple></w:r><w:r><w:t> total</w:t></w:r></w:p>
+<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> TOC \o "1-3" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Chapter One</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>12</w:t></w:r><w:fldChar w:fldCharType="end"/><w:r><w:t>Trailing prose</w:t></w:r></w:p>
+<w:p><w:fldSimple w:instr=" PAGEREF _Toc1 \h "><w:r><w:t>99</w:t></w:r></w:fldSimple><w:r><w:t>Heading after ref</w:t></w:r></w:p>
+<w:p><w:fldSimple w:instr=" HYPERLINK &quot;https://example.com&quot; "><w:r><w:t>Visit site</w:t></w:r></w:fldSimple></w:p>
+<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> REF _Ref1 \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>see section Alpha</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>
+</w:body></w:document>"#;
+        let bytes = build_docx(&[("word/document.xml", document.as_bytes())]);
+        let doc = StructuredDocument::analyze(&bytes, "fields.docx").unwrap();
+        let texts: Vec<&str> = doc.units.iter().map(|u| u.source_text.as_str()).collect();
+        assert!(texts.contains(&"Page"), "页码前文字独立成单元：{texts:?}");
+        assert!(texts.contains(&"of"), "页码与总页数之间的文字独立成单元：{texts:?}");
+        assert!(texts.contains(&"total"), "总页数之后的文字独立成单元：{texts:?}");
+        assert!(texts.contains(&"Chapter One"), "目录标题正常翻译：{texts:?}");
+        assert!(texts.contains(&"Trailing prose"));
+        assert!(texts.contains(&"Heading after ref"));
+        assert!(texts.contains(&"Visit site"));
+        assert!(texts.contains(&"see section Alpha"));
+        for forbidden in ["12", "48", "99", "PAGE", "NUMPAGES", "PAGEREF", "Chapter One 12"] {
+            assert!(
+                !texts.iter().any(|t| *t == forbidden || t.contains(forbidden)),
+                "不应提取域代码或数字结果 {forbidden}：{texts:?}"
+            );
+        }
+        assert!(doc
+            .manifest
+            .warnings
+            .iter()
+            .any(|w| w.code == "docx_fields_preserved"));
+
+        // 写回验证：域代码、页码结果完全不动，目录标题被替换。
+        let results: Vec<_> = doc
+            .units
+            .iter()
+            .map(|u| UnitResult::done(u, format!("译({})", u.source_text)))
+            .collect();
+        let artifact = doc.rebuild(&results).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&artifact.bytes)).unwrap();
+        let mut out = String::new();
+        std::io::Read::read_to_string(
+            &mut archive.by_name("word/document.xml").unwrap(),
+            &mut out,
+        )
+        .unwrap();
+        assert!(out.contains("<w:instrText xml:space=\"preserve\"> PAGE </w:instrText>"));
+        assert!(out.contains("<w:t>12</w:t>"));
+        assert!(out.contains("<w:t>48</w:t>"));
+        assert!(out.contains("<w:t>99</w:t>"));
+        assert!(out.contains("译(Chapter One)"));
+        assert!(!out.contains("Chapter One</w:t>"));
+        // 重新分析译文文件不报错且不含数字结果
+        drop(archive);
+        let re = StructuredDocument::analyze(&artifact.bytes, "fields_out.docx").unwrap();
+        assert!(re.units.iter().all(|u| u.source_text != "12"));
+    }
+
+    #[test]
+    fn docx_translates_insertions_and_move_to_but_skips_deletions_and_placeholders() {
+        let document = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+<w:p>
+  <w:del><w:r><w:delText>Deleted run</w:delText></w:r></w:del>
+  <w:moveFrom><w:r><w:t>Moved from run</w:t></w:r></w:moveFrom>
+  <w:ins w:id="2" w:author="A"><w:r><w:t>Inserted sentence</w:t></w:r></w:ins>
+  <w:moveTo w:id="3" w:author="A"><w:r><w:t>Moved to sentence</w:t></w:r></w:moveTo>
+  <w:r><w:t> Normal text</w:t></w:r>
+</w:p>
+<w:sdt>
+  <w:sdtPr><w:alias w:val="ph"/><w:showingPlcHdr/></w:sdtPr>
+  <w:sdtContent><w:p><w:r><w:t>Click here to enter text.</w:t></w:r></w:p></w:sdtContent>
+</w:sdt>
+<w:sdt>
+  <w:sdtPr><w:alias w:val="real"/></w:sdtPr>
+  <w:sdtContent><w:p><w:r><w:t>Real control content</w:t></w:r></w:p></w:sdtContent>
+</w:sdt>
+<w:p><w:r><w:t>After controls</w:t></w:r></w:p>
+</w:body></w:document>"#;
+        let bytes = build_docx(&[("word/document.xml", document.as_bytes())]);
+        let doc = StructuredDocument::analyze(&bytes, "rev.docx").unwrap();
+        let texts: Vec<&str> = doc.units.iter().map(|u| u.source_text.as_str()).collect();
+        assert!(texts.contains(&"Inserted sentenceMoved to sentence Normal text"), "{texts:?}");
+        assert!(texts.contains(&"Real control content"));
+        assert!(texts.contains(&"After controls"));
+        assert!(!texts.iter().any(|t| t.contains("Deleted run")), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("Moved from run")), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("Click here")), "{texts:?}");
+        assert!(doc
+            .manifest
+            .warnings
+            .iter()
+            .any(|w| w.code == "docx_placeholder_preserved"));
+
+        let results: Vec<_> = doc
+            .units
+            .iter()
+            .map(|u| UnitResult::done(u, format!("<{}", u.source_text))
+            )
+            .collect();
+        let artifact = doc.rebuild(&results).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&artifact.bytes)).unwrap();
+        let mut out = String::new();
+        std::io::Read::read_to_string(
+            &mut archive.by_name("word/document.xml").unwrap(),
+            &mut out,
+        )
+        .unwrap();
+        assert!(out.contains("<w:delText>Deleted run</w:delText>"));
+        assert!(out.contains("<w:t>Moved from run</w:t>"));
+        assert!(out.contains("<w:t>Click here to enter text.</w:t>"));
+        assert!(out.contains("<w:showingPlcHdr/>"));
+        assert!(out.contains("&lt;Inserted sentenceMoved to sentence Normal text"));
     }
 
     #[test]
