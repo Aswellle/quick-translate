@@ -451,23 +451,31 @@ pub struct SegmentViewDto {
     pub error_code: Option<String>,
 }
 
-/// 取全部分段视图。
+/// 取分段视图。
+///
+/// `offset`/`limit` 缺省时返回全部分段（兼容 e2e 与外部调用）；分页时 `index`
+/// 保持分段在全文中的全局序号，前端可直接用 `seg.index` 作 React key。
 #[tauri::command]
 pub async fn get_document_segments(
     state: State<'_, AppState>,
     job_id: String,
+    offset: Option<usize>,
+    limit: Option<usize>,
 ) -> Result<Vec<SegmentViewDto>, AppError> {
     let handle = state
         .documents
         .get(&job_id)
         .await
         .ok_or_else(|| AppError::ConfigError("任务不存在".to_string()))?;
-    let views = handle.segment_views().await;
+    let start = offset.unwrap_or(0);
+    let views = handle
+        .segment_views_range(start, limit.unwrap_or(usize::MAX))
+        .await;
     Ok(views
         .into_iter()
         .enumerate()
         .map(|(local, v)| SegmentViewDto {
-            index: local,
+            index: start + local,
             status: v.status,
             source_text: v.source_text,
             translated_text: v.translated_text,
