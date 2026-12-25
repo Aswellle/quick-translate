@@ -34,10 +34,17 @@ const _: () = assert!(SEGMENT_TARGET_CHARS <= MAX_TEXT_CHARS);
 
 /// 单个文稿允许的最大字符数（解析后合计）。超出直接拒绝导入，
 /// 避免一次导入把内存和任务队列撑爆。
-pub const MAX_DOCUMENT_CHARS: usize = 2_000_000;
+pub const MAX_DOCUMENT_CHARS: usize = 8_000_000;
 
-/// 单个文稿允许的最大分段数。防御异常输入产生海量分段。
-pub const MAX_SEGMENTS: usize = 20_000;
+/// 单个文稿允许的最大分段数（单元数）。防御异常输入产生海量分段，
+/// 同时覆盖数百页标准（如 NIST SP 800-53 约 3 万单元）而无需手工拆分。
+pub const MAX_SEGMENTS: usize = 100_000;
+
+/// 自动分组推进时每个分组包含的可翻译段数。
+///
+/// 分组只是调度与进度展示的粒度：导出仍在全部段处理完后一次性按锚点重建，
+/// 用户无需拆分原文件，也不会因为分组而产生多份导出文件。
+pub const SEGMENTS_PER_GROUP: usize = 2_000;
 
 /// 块的类型。决定是否参与翻译，以及导出时如何还原。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -181,6 +188,8 @@ pub struct Segment {
     pub error_code: Option<String>,
     /// 本次实际使用的翻译源（诊断用）。
     pub provider: Option<String>,
+    /// 所属自动分组（0-based；Preserve 段为 `usize::MAX`，固定不变）。
+    pub group: usize,
 }
 
 impl Segment {
@@ -201,6 +210,7 @@ impl Segment {
             translated_text,
             error_code: None,
             provider: None,
+            group: usize::MAX,
         }
     }
 
@@ -558,6 +568,11 @@ pub struct DocumentJob {
     error_counts: BTreeMap<String, usize>,
     /// 本次任务参照的主力翻译源 id（用于把结果归入「主力源 / 备用源 / 本地缓存 / 无需翻译」）。
     primary_provider: Option<String>,
+    /// 每个分组包含的可翻译段数（创建时固定）。
+    group_sizes: Vec<usize>,
+    /// 每个分组已送翻处理（离开 Pending）的可翻译段数：Running 时 +1，
+    /// 取消退回 Pending 时 -1，重试重置时统一重算。
+    group_processed: Vec<usize>,
     /// 单调推进的待办游标，配合 `pending_rescan` 在取消/重试后回扫一次。
     pending_cursor: usize,
     pending_rescan: bool,
@@ -574,11 +589,22 @@ impl DocumentJob {
         source_lang: Option<String>,
         specs: Vec<SegmentSpec>,
     ) -> Self {
-        let segments: Vec<Segment> = specs.into_iter().map(Segment::new).collect();
-        let translatable_count = segments
-            .iter()
-            .filter(|s| s.spec.kind == SegmentKind::Translate)
-            .count();
+        let mut segments: Vec<Segment> = specs.into_iter().map(Segment::new).collect();
+        let mut group_sizes: Vec<usize> = Vec::new();
+        let mut seen_translatable = 0usize;
+        for seg in segments.iter_mut() {
+            if seg.spec.kind == SegmentKind::Translate {
+                let g = seen_translatable / SEGMENTS_PER_GROUP;
+                if group_sizes.len() <= g {
+                    group_sizes.push(0);
+                }
+                group_sizes[g] += 1;
+                seg.group = g;
+                seen_translatable += 1;
+            }
+        }
+        let translatable_count = seen_translatable;
+        let group_processed = vec![0; group_sizes.len()];
         Self {
             id,
             revision: 1,
@@ -595,6 +621,8 @@ impl DocumentJob {
             provider_counts: BTreeMap::new(),
             error_counts: BTreeMap::new(),
             primary_provider: None,
+            group_sizes,
+            group_processed,
             pending_cursor: 0,
             pending_rescan: false,
             cached_warnings: Vec::new(),
@@ -644,6 +672,35 @@ impl DocumentJob {
     /// 失败段数。
     pub fn failed_segments(&self) -> usize {
         self.failed_count
+    }
+
+    /// 当前自动分组进度（0-based 组号、组内已处理段数、当前组大小、总组数）。
+    ///
+    /// 「当前组」定义为第一个尚未把全部可翻译段送翻一遍的组；所有组都送翻过
+    /// （终态或仅余失败段待重试）时指向最后一组，便于完成摘要定位。
+    /// 最多扫描 `MAX_SEGMENTS / SEGMENTS_PER_GROUP`（50）个整数桶，成本 O(1)。
+    pub fn group_progress_info(&self) -> (usize, usize, usize, usize) {
+        let total_groups = self.group_sizes.len();
+        if total_groups == 0 {
+            return (0, 0, 0, 0);
+        }
+        for g in 0..total_groups {
+            if self.group_processed[g] < self.group_sizes[g] {
+                return (
+                    g,
+                    self.group_processed[g],
+                    self.group_sizes[g],
+                    total_groups,
+                );
+            }
+        }
+        let last = total_groups - 1;
+        (
+            last,
+            self.group_sizes[last],
+            self.group_sizes[last],
+            total_groups,
+        )
     }
 
     /// 记录本次任务的主力翻译源（用于快照归类）。
@@ -763,13 +820,21 @@ impl DocumentJob {
 
     /// 重试把 Failed 重置为 Pending 后调用：同步计数缓存并要求前缀回扫。
     pub fn recount_after_retry_reset(&mut self) {
-        self.failed_count = self
-            .segments
-            .iter()
-            .filter(|s| s.status == SegmentStatus::Failed)
-            .count();
+        let mut failed = 0usize;
+        let mut group_processed = vec![0usize; self.group_sizes.len()];
+        for seg in self.segments.iter() {
+            if seg.status == SegmentStatus::Failed {
+                failed += 1;
+            }
+            if seg.spec.kind == SegmentKind::Translate && seg.status != SegmentStatus::Pending {
+                group_processed[seg.group] += 1;
+            }
+        }
+        self.failed_count = failed;
+        self.group_processed = group_processed;
         self.error_counts.clear();
-        self.pending_rescan = true;
+        // 重试按原始文档顺序从头补译重置段，避免游标停在后段导致先补后段再回扫前段。
+        self.reset_pending_cursor();
     }
 
     /// 是否还有待处理段。
@@ -804,6 +869,9 @@ impl DocumentJob {
             return false;
         }
         seg.status = SegmentStatus::Running;
+        if seg.group < self.group_processed.len() {
+            self.group_processed[seg.group] += 1;
+        }
         self.bump_revision();
         true
     }
@@ -940,6 +1008,10 @@ impl DocumentJob {
         for seg in self.segments.iter_mut() {
             if seg.status == SegmentStatus::Running {
                 seg.status = SegmentStatus::Pending;
+                if seg.group < self.group_processed.len() {
+                    self.group_processed[seg.group] =
+                        self.group_processed[seg.group].saturating_sub(1);
+                }
                 self.pending_rescan = true;
                 changed = true;
             }
@@ -1028,6 +1100,8 @@ impl DocumentJob {
 
     /// 面向前端的事件快照。
     pub fn snapshot(&self) -> JobSnapshot {
+        let (g_idx, g_processed, g_size, g_count) = self.group_progress_info();
+        let group_progress = (g_processed * 100).checked_div(g_size).unwrap_or(100) as u32;
         JobSnapshot {
             job_id: self.id.clone(),
             revision: self.revision,
@@ -1037,6 +1111,11 @@ impl DocumentJob {
             done: self.done_segments(),
             failed: self.failed_segments(),
             progress: self.progress_percent(),
+            group_index: if g_count == 0 { 0 } else { g_idx + 1 },
+            group_count: g_count,
+            group_size: g_size,
+            group_processed: g_processed,
+            group_progress,
             file_name: self.file_name.clone(),
             target_lang: self.target_lang.clone(),
             format: self.structured.as_ref().map(|s| s.manifest.format.clone()),
@@ -1086,6 +1165,16 @@ pub struct JobSnapshot {
     pub done: usize,
     pub failed: usize,
     pub progress: u32,
+    /// 当前正在推进的自动分组序号（1-based；纯保留任务为 0）。
+    pub group_index: usize,
+    /// 自动分组总数（每组最多 `SEGMENTS_PER_GROUP` 个可翻译段）。
+    pub group_count: usize,
+    /// 当前分组的可翻译段总数。
+    pub group_size: usize,
+    /// 当前分组已送翻处理的段数（含成功与失败，重试时回到待处理会扣减）。
+    pub group_processed: usize,
+    /// 当前分组处理进度（0..=100）。
+    pub group_progress: u32,
     pub file_name: String,
     pub target_lang: String,
     /// 结构保留格式标识（纯文本任务为 None）。
@@ -1714,5 +1803,91 @@ mod tests {
                 count: 1,
             }]
         );
+    }
+
+    #[test]
+    fn long_document_above_legacy_caps_is_accepted_within_new_caps() {
+        // 文本路径按 SEGMENT_TARGET_CHARS 合并，2.1M 字符（旧 2M 上限之外）应正常分段；
+        // 8M 字符（新字符上限）对应的段数也必须低于 MAX_SEGMENTS。
+        let above_old_chars = "a".repeat(2_100_000);
+        let specs = segment_text(&above_old_chars, "txt").expect("2.1M 字符低于新 8M 上限");
+        assert!(specs.len() < MAX_SEGMENTS);
+
+        // 结构化文档单元数直接构造成 25,000（如 25,000 个 <w:p>）：分组数为 13
+        let job = DocumentJob::new(
+            "long".into(),
+            "long.docx".into(),
+            "zh".into(),
+            None,
+            (0..25_000)
+                .map(|i| SegmentSpec {
+                    kind: SegmentKind::Translate,
+                    text: format!("段落 {i}"),
+                })
+                .collect(),
+        );
+        let s = job.snapshot();
+        assert_eq!(s.translatable, 25_000);
+        assert_eq!(s.group_count, 13);
+        assert_eq!(s.group_index, 1);
+    }
+
+    #[test]
+    fn group_progress_tracks_running_cancel_and_retry_reset() {
+        let n = SEGMENTS_PER_GROUP * 2 + 500;
+        let specs = (0..n)
+            .map(|i| SegmentSpec {
+                kind: SegmentKind::Translate,
+                text: format!("段{i}"),
+            })
+            .collect();
+        let mut job = DocumentJob::new("g".into(), "big.txt".into(), "zh".into(), None, specs);
+
+        let s0 = job.snapshot();
+        assert_eq!(
+            (s0.group_index, s0.group_count, s0.group_size),
+            (1, 3, SEGMENTS_PER_GROUP)
+        );
+        assert_eq!((s0.group_processed, s0.group_progress), (0, 0));
+
+        // 第一组全部失败（不触发完成），取完第一组后再取一段进入第二组
+        for _ in 0..SEGMENTS_PER_GROUP {
+            let idx = job.take_next_pending().expect("有待处理段");
+            assert!(job.mark_segment_failed(idx, "TIMEOUT".into()));
+        }
+        let s1 = job.snapshot();
+        assert_eq!(
+            (s1.group_index, s1.group_processed, s1.group_size),
+            (2, 0, SEGMENTS_PER_GROUP)
+        );
+        assert_eq!(s1.group_progress, 0);
+        assert_eq!(s1.done, 0);
+
+        // 第二组取两段在飞后取消：Running 退回 Pending，组内 processed 回退
+        let i1 = job.take_next_pending().unwrap();
+        let i2 = job.take_next_pending().unwrap();
+        assert_eq!(job.snapshot().group_processed, 2);
+        assert!(job.mark_cancelled());
+        let sc = job.snapshot();
+        assert_eq!((sc.group_index, sc.group_processed), (2, 0));
+        assert!(job.mark_segment_running(i1));
+        assert!(job.mark_segment_running(i2));
+        assert_eq!(job.snapshot().group_processed, 2);
+
+        // 重试失败段：只有第 1 组全部 2000 个失败段重置回 Pending，第 2 组游标回扫后优先补第 1 组
+        job.state = JobState::Partial;
+        for seg in job.segments.iter_mut() {
+            if seg.status == SegmentStatus::Failed {
+                seg.status = SegmentStatus::Pending;
+            }
+        }
+        job.recount_after_retry_reset();
+        let sr = job.snapshot();
+        assert_eq!(
+            sr.group_index, 1,
+            "第 1 组重置回待处理后当前组必须回到第 1 组"
+        );
+        assert_eq!(sr.group_processed, 0);
+        assert_eq!(job.take_next_pending(), Some(0));
     }
 }

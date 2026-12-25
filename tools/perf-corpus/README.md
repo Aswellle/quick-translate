@@ -7,9 +7,9 @@
 文档导入有两条互相独立的硬上限：
 
 1. `MAX_IMPORT_BYTES = 32 MiB`（文件字节上限）。
-2. `MAX_DOCUMENT_CHARS = 2,000,000` 与 `MAX_SEGMENTS = 20,000`（文本字符数与单元数上限）。
+2. `MAX_DOCUMENT_CHARS = 8,000,000` 与 `MAX_SEGMENTS = 100,000`（文本字符数与单元数上限）。
 
-因此纯文本压缩包（DOCX/EPUB）不可能单靠文本达到 32 MB（2M 字符先触发文本上限）。“接近 32 MB”的真实形态是**内嵌高清媒体/大图 + 正常文本量**；而“接近 20,000 单元”才是纯文本/结构压力源。本生成器两类样本都生成。
+因此纯文本压缩包（DOCX/EPUB）即使按 8M 字符上限压缩后也很难单靠文本达到 32 MB。“接近 32 MB”的真实形态通常是**内嵌高清媒体/大图 + 正常文本量**。单元数上限支撑 NIST SP 800-53 级别（约 3 万单元）整本直接翻译，任务调度按每组 2,000 个可翻译段自动分组推进、一次性写回原格式；超过 10 万单元仍明确拒绝。
 
 ## 用法
 
@@ -26,9 +26,10 @@ python tools/perf-corpus/generate_perf_corpus.py [输出目录]
 | `near_20k_units_19800.pdf` | 990 页 × 20 行 ≈ 19,800 单元（~2.2 MB） | analyze + rebuild 通过，单元数一致 |
 | `near_32mb_media_31mb.docx` | 31 MB STORED 媒体 + ~14,000 段文本（~31.3 MB） | analyze + rebuild + 重分析通过 |
 | `reject_over_32mb.docx` | 33 MB STORED 媒体（> 32 MiB） | 读取前按文件大小立即拒绝（< 1 ms） |
-| `reject_over_20k_units.docx` | 20,050 段（> 20,000 单元上限） | analyze 阶段明确报错并提示拆分 |
-| `reject_over_2m_chars.txt` | ~2.12M 字符、4,166 段 | analyze 阶段按字符上限明确拒绝 |
-| `text_30mb_over_2m_chars.txt` | 30 MB 纯文本（45,459 段） | analyze 阶段按 20,000 段上限明确拒绝 |
+| `nist_scale_30000_units.docx` | 30,000 段（NIST SP 800-53 规模） | analyze 通过，自动分组推进 |
+| `reject_over_100k_units.docx` | 100,050 段（> 100,000 单元上限） | analyze 阶段明确报错并提示拆分 |
+| `reject_over_8m_chars.txt` | ~8.2M 字符 | analyze 阶段按字符上限明确拒绝 |
+| `text_30mb_over_char_limit.txt` | 30 MB 纯文本（段数 < 100,000） | analyze 阶段按 8M 字符上限明确拒绝 |
 | `near_32mb_scan_mixed.pdf` | ~31 MB：2 页文本（160 行）+ 5 页 1650×1300 RGB 扫描式图像（每页 ~6.4 MB 图像流） | analyze 提取文本页、保留图像流；rebuild 与重分析通过（接近 32 MiB 上限的混合扫描件） |
 
 ## 配套测量工具
