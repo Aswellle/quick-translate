@@ -7,7 +7,9 @@
 //     标签与 Office 文档的表格排版一律丢弃 —— 用户要的是译文，不是复刻文档外观。
 //   - 所有解析都在资源上限内进行：压缩包条目数、解压后总字节、XML 节点
 //     深度与实体展开都由本模块自己卡死，不依赖调用方。
-//   - 失败返回结构化错误，绝不 panic —— 一个畸形文件不能让进程崩溃。
+//   - 本模块自身不引入会 panic 的路径，失败一律返回结构化错误；第三方
+//     PDF 解析器在 unwind 构建（debug / 测试）里另由 catch_unwind 兜底，
+//     release（panic = "abort"）下靠文件头与对象图内存预算预检拦截。
 //
 // 为什么放在 domain 而不是 command：解析是纯逻辑（输入字节、输出文本），
 // 不碰 Tauri 也不需要 AppState，放这里能被单元测试完整覆盖。
@@ -602,14 +604,18 @@ pub(super) fn local_name(name: &[u8]) -> &[u8] {
 /// CID/ToUnicode 字体映射，交由 `pdf-extract` 解析；带空用户口令的
 /// 加密 PDF（常见于只限制权限的文档）也能读取，需要口令的仍明确拒绝。
 ///
-/// 第三方解析器面对畸形输入可能 panic；这里捕获并转为结构化错误，
-/// 绝不让导入命令的线程崩溃（否则 IPC 调用会永久悬挂）。
+/// 解析前先做与结构保留 PDF 路径相同的对象图内存预算预检：对象规模过大
+/// 的 PDF 在低内存下交给 `pdf-extract` 展开会触发分配失败 abort，必须在
+/// 进入解析前明确拒绝。第三方解析器的 `catch_unwind` 只对 unwind 构建
+/// 生效——release 配置为 `panic = "abort"`，无法捕获 panic。
 fn extract_pdf_text(bytes: &[u8]) -> Result<(String, usize), ImportError> {
     if !bytes.starts_with(b"%PDF-") {
         return Err(ImportError::MalformedArchive(
             "不是有效的 PDF 文件".to_string(),
         ));
     }
+    crate::domain::document_adapter::check_pdf_import_memory_budget(bytes)
+        .map_err(ImportError::ParseFailed)?;
 
     let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut doc = pdf_extract::Document::load_mem(bytes)?;
@@ -897,6 +903,30 @@ mod tests {
         let doc = import_document(&pdf, "a.pdf").unwrap();
         assert!(doc.text.contains("Hello PDF"));
         assert_eq!(doc.page_count, Some(1));
+    }
+
+    #[test]
+    fn pdf_with_huge_object_graph_is_rejected_before_parsing() {
+        // trailer /Size 声明 25 万对象：预估对象图超过 384MB 绝对预算上限，
+        // 无论机器可用内存多少都必须在进入 pdf-extract 之前拒绝，避免低内存下
+        // 展开对象图触发分配失败 abort。
+        let pdf = b"%PDF-1.7\ntrailer\n<< /Root 1 0 R /Size 250000 >>\nstartxref\n9\n%%EOF\n";
+        let err = import_document(pdf, "huge-objects.pdf").unwrap_err();
+        match &err {
+            ImportError::ParseFailed(msg) => {
+                assert!(msg.contains("内部对象规模过大"), "实际错误：{msg}");
+                assert!(
+                    msg.contains("为避免内存耗尽导致程序崩溃已停止加载"),
+                    "实际错误：{msg}"
+                );
+                assert!(msg.contains("拆分后导入"), "实际错误：{msg}");
+            }
+            other => panic!("期望 ParseFailed，得到 {other:?}"),
+        }
+        assert!(
+            err.to_string().starts_with("解析文档失败："),
+            "错误文案应保持统一前缀：{err}"
+        );
     }
 
     #[test]

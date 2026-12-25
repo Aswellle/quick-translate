@@ -342,6 +342,17 @@ impl From<ImportError> for AdapterError {
     }
 }
 
+/// 纯文本 PDF 导入路径（`document_import::extract_pdf_text`）在调用
+/// `pdf-extract` 前复用同一套对象图内存预算预检，防止低内存下解析大对象
+/// PDF 触发分配失败 abort。返回面向用户的纯错误文案（不带重复前缀）。
+pub(crate) fn check_pdf_import_memory_budget(source: &[u8]) -> Result<(), String> {
+    match pdf::check_pdf_memory_budget(source) {
+        Ok(()) => Ok(()),
+        Err(AdapterError::ParseFailed(msg)) => Err(msg),
+        Err(other) => Err(other.to_string()),
+    }
+}
+
 /// 格式适配器接口。
 pub trait DocumentAdapter: Send + Sync {
     fn format(&self) -> DocFormat;
