@@ -837,7 +837,12 @@ mod tests {
     use crate::domain::document::MAX_SEGMENTS;
 
     #[test]
-    fn analyze_rejects_too_many_units_with_split_hint() {
+    fn analyze_accepts_units_above_legacy_20k_and_rejects_above_cap() {
+        let legacy_over = "段落内容\n\n".repeat(25_000);
+        let doc = StructuredDocument::analyze(legacy_over.as_bytes(), "long.txt")
+            .expect("25,000 单元应可直接分析，不再要求手工拆分");
+        assert_eq!(doc.units.len(), 25_000);
+
         let mut text = String::with_capacity((MAX_SEGMENTS + 1) * 3);
         for _ in 0..=MAX_SEGMENTS {
             text.push_str("x\n\n");

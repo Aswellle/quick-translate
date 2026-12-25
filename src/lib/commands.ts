@@ -580,6 +580,16 @@ export interface ImportedDocumentInfo {
   notes: string[];
 }
 
+export interface DocumentProviderCount {
+  provider: string;
+  count: number;
+}
+
+export interface DocumentErrorReasonCount {
+  code: string;
+  count: number;
+}
+
 /** 任务进度快照。`revision` 单调递增，用于丢弃过时事件。 */
 export interface DocumentJobSnapshot {
   job_id: string;
@@ -590,6 +600,16 @@ export interface DocumentJobSnapshot {
   done: number;
   failed: number;
   progress: number;
+  /** 当前正在推进的自动分组序号（1-based；纯保留任务为 0） */
+  group_index: number;
+  /** 自动分组总数（每组最多 2,000 个可翻译段） */
+  group_count: number;
+  /** 当前分组的可翻译段总数 */
+  group_size: number;
+  /** 当前分组已送翻处理的段数 */
+  group_processed: number;
+  /** 当前分组处理进度（0..=100） */
+  group_progress: number;
   file_name: string;
   target_lang: string;
   /** 结构保留格式标识（纯文本任务为 null） */
@@ -599,6 +619,12 @@ export interface DocumentJobSnapshot {
   structure_preservation: StructurePreservation | null;
   supports_same_format_export: boolean;
   warnings: DocumentWarning[];
+  /** 本次任务参照的主力翻译源 id（未运行过为 null） */
+  primary_provider: string | null;
+  /** 已完成段按来源分布（`cache` = 本地缓存回退，`none` = 无需翻译） */
+  providers: DocumentProviderCount[];
+  /** 失败段按错误码聚合 */
+  error_reasons: DocumentErrorReasonCount[];
 }
 
 export interface DocumentSegmentView {
@@ -607,6 +633,8 @@ export interface DocumentSegmentView {
   source_text: string;
   translated_text: string | null;
   error_code: string | null;
+  /** 实际提供译文/原文的来源 id（`cache` = 本地缓存，`none` = 无需翻译） */
+  provider?: string | null;
 }
 
 /** 弹原生文件选择器（前端没有 dialog 插件，必须由后端发起）。 */

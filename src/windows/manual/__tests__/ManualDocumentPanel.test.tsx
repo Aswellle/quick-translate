@@ -106,6 +106,11 @@ function snap(over: Partial<DocumentJobSnapshot> = {}): DocumentJobSnapshot {
     done: 0,
     failed: 0,
     progress: 0,
+    group_index: 1,
+    group_count: 1,
+    group_size: 3,
+    group_processed: 0,
+    group_progress: 0,
     file_name: "report.docx",
     target_lang: "zh",
     format: "docx",
@@ -113,6 +118,9 @@ function snap(over: Partial<DocumentJobSnapshot> = {}): DocumentJobSnapshot {
     structure_preservation: "structure_preserved",
     supports_same_format_export: true,
     warnings: [],
+    primary_provider: null,
+    providers: [],
+    error_reasons: [],
     ...over,
   };
 }
@@ -239,37 +247,62 @@ describe("ManualTranslateWindow 文稿面板", () => {
     expect(container.textContent).toContain("待开始");
   });
 
-  it("大文档首屏只挂载前 300 段，点「再显示」按需扩展窗口", async () => {
+  it("超大文档首屏只拉取窗口前缀并挂载前 300 段，按需扩展不一次拉全量", async () => {
     mockedPick.mockResolvedValue("C:/docs/big.docx");
-    mockedImport.mockResolvedValue({ ...INFO, total_segments: 1000, translatable_segments: 1000 });
-    const manyViews: DocumentSegmentView[] = Array.from({ length: 1000 }, (_, i) => ({
+    mockedImport.mockResolvedValue({
+      ...INFO,
+      total_segments: 30_000,
+      translatable_segments: 30_000,
+    });
+    const allViews: DocumentSegmentView[] = Array.from({ length: 30_000 }, (_, i) => ({
       index: i,
       status: "done",
       source_text: `source-${i}`,
       translated_text: `译文-${i}`,
       error_code: null,
     }));
-    mockedSegments.mockImplementation(async () => manyViews);
+    // 按后端语义遵守 offset/limit，验证前端真的传了分页参数
+    mockedSegments.mockImplementation(async (_jobId, offset, limit) => {
+      const start = offset ?? 0;
+      const end = limit === undefined ? allViews.length : start + limit;
+      return allViews.slice(start, end);
+    });
 
     render();
     openDocumentTab();
     clickByText(container, "选择文件…");
     await flush();
-    emitProgress(snap({ revision: 2, state: "completed", done: 1000, translatable: 1000, progress: 100 }));
+    emitProgress(
+      snap({
+        revision: 2,
+        state: "running",
+        total: 30_000,
+        translatable: 30_000,
+        done: 100,
+        progress: 0,
+        group_index: 1,
+        group_count: 15,
+        group_size: 2_000,
+        group_processed: 100,
+        group_progress: 5,
+      })
+    );
     await flush();
 
+    expect(mockedSegments).toHaveBeenCalledWith("job-1", 0, 2300);
+    expect(mockedSegments.mock.calls.every((c) => typeof c[2] === "number")).toBe(true);
     let articles = container.querySelectorAll("#workspace-view-panel article");
     expect(articles.length, "首屏最多挂载 300 个分段卡片").toBe(300);
-    expect(container.textContent).toContain("已显示前 300 段，共 1000 段");
+    expect(container.textContent).toContain("已显示前 300 段，共 30000 段");
+    expect(container.textContent).not.toContain("显示全部");
 
-    clickByText(container, "再显示 500 段");
+    mockedSegments.mockClear();
+    clickByText(container, "再显示 2000 段");
     await flush();
+    expect(mockedSegments).toHaveBeenCalledWith("job-1", 0, 4300);
     articles = container.querySelectorAll("#workspace-view-panel article");
-    expect(articles.length).toBe(800);
-
-    clickByText(container, "显示全部");
-    await flush();
-    expect(container.querySelectorAll("#workspace-view-panel article").length).toBe(1000);
+    expect(articles.length).toBe(2300);
+    expect(container.textContent).toContain("已显示前 2300 段，共 30000 段");
   });
 
   it("「复制全部」在点击时拉取最新全量分段，而不是用节流前的旧缓存", async () => {
@@ -339,7 +372,7 @@ describe("ManualTranslateWindow 文稿面板", () => {
     emitProgress(snap({ revision: 2, state: "running", done: 1, progress: 33 }));
     await flush();
 
-    expect(mockedSegments).toHaveBeenCalledWith("job-1");
+    expect(mockedSegments).toHaveBeenCalledWith("job-1", 0, 4);
     expect(container.textContent).toContain("你好");
     expect(container.textContent).toContain("33%");
     expect(container.textContent).toContain("共 4 段");
@@ -632,5 +665,132 @@ describe("ManualTranslateWindow 文稿面板", () => {
     expect(mockedImport).toHaveBeenCalledWith("C:/docs/a.txt", "zh", undefined);
     expect(container.textContent).toContain("report.docx");
     expect(container.querySelector("#workspace-mode-tab-document")!.getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("展示主力源、备用源降级、本地缓存回退分布与单段来源提示", async () => {
+    mockedPick.mockResolvedValue("C:/docs/mixed.docx");
+    mockedImport.mockResolvedValue(INFO);
+    mockedSegments.mockResolvedValue([
+      {
+        index: 0,
+        status: "done",
+        source_text: "One",
+        translated_text: "一",
+        error_code: null,
+        provider: "deepl",
+      },
+      {
+        index: 1,
+        status: "done",
+        source_text: "Two",
+        translated_text: "二",
+        error_code: null,
+        provider: "google",
+      },
+      {
+        index: 2,
+        status: "done",
+        source_text: "Three",
+        translated_text: "三",
+        error_code: null,
+        provider: "cache",
+      },
+    ]);
+
+    render();
+    openDocumentTab();
+    clickByText(container, "选择文件…");
+    await flush();
+
+    emitProgress(
+      snap({
+        revision: 2,
+        state: "completed",
+        done: 3,
+        progress: 100,
+        primary_provider: "deepl",
+        providers: [
+          { provider: "deepl", count: 1 },
+          { provider: "google", count: 1 },
+          { provider: "cache", count: 1 },
+        ],
+      })
+    );
+    await flush();
+
+    const summaryBox = container.querySelector('[aria-label="翻译来源分布"]')!;
+    expect(summaryBox).not.toBeNull();
+    expect(summaryBox.textContent).toContain("主力源（DeepL） 1 段");
+    expect(summaryBox.textContent).toContain("备用源降级 1 段");
+    expect(summaryBox.textContent).toContain("Google 1");
+    expect(summaryBox.textContent).toContain("本地缓存回退 1 段");
+    expect(summaryBox.textContent).toContain("可能不是本次最新翻译");
+
+    const articles = container.querySelectorAll("#workspace-view-panel article");
+    expect(articles[0].textContent).not.toContain("备用源");
+    expect(articles[1].textContent).toContain("备用源 · Google");
+    expect(articles[2].textContent).toContain("本地缓存回退");
+  });
+
+  it("分组超过一个时显示组进度与预计请求量，并聚合展示失败原因", async () => {
+    mockedPick.mockResolvedValue("C:/docs/huge.docx");
+    mockedImport.mockResolvedValue({
+      ...INFO,
+      total_segments: 30_000,
+      translatable_segments: 29_950,
+    });
+    render();
+    openDocumentTab();
+    clickByText(container, "选择文件…");
+    await flush();
+
+    emitProgress(
+      snap({
+        revision: 2,
+        state: "running",
+        total: 30_000,
+        translatable: 29_950,
+        done: 4_200,
+        failed: 12,
+        progress: 14,
+        group_index: 3,
+        group_count: 15,
+        group_size: 2_000,
+        group_processed: 212,
+        group_progress: 10,
+        primary_provider: "tencent",
+        error_reasons: [
+          { code: "RATE_LIMIT", count: 9 },
+          { code: "TIMEOUT", count: 3 },
+        ],
+      })
+    );
+    await flush();
+
+    expect(container.textContent).toContain("第 3 / 15 组");
+    expect(container.textContent).toContain("本组 212 / 2,000 段已处理");
+    expect(container.textContent).toContain("请求频率过高，请稍后重试：9 段");
+    expect(container.textContent).toContain("翻译超时，请重试：3 段");
+
+    // 回到待开始（尚未发送）：提示请求规模与可暂停/取消
+    emitProgress(
+      snap({
+        revision: 3,
+        state: "pending",
+        total: 30_000,
+        translatable: 29_950,
+        done: 0,
+        failed: 0,
+        progress: 0,
+        group_index: 1,
+        group_count: 15,
+        group_size: 2_000,
+        group_processed: 0,
+        group_progress: 0,
+      })
+    );
+    await flush();
+    expect(container.textContent).toContain("将按 15 组依次翻译");
+    expect(container.textContent).toContain("每组最多 2,000 段");
   });
 });

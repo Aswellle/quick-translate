@@ -56,6 +56,11 @@ import {
   PROVIDER_LABELS,
   SUPPORTED_LANGUAGES,
 } from "@/lib/constants";
+import {
+  segmentSourceBadge,
+  summarizeErrorReasons,
+  summarizeSegmentSources,
+} from "@/lib/documentSourceSummary";
 import { isMacPlatform } from "@/lib/hotkeys";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { CopyButton } from "@/components/CopyButton";
@@ -71,10 +76,12 @@ export const MANUAL_MAX_CHARS = 5000;
 
 /** 文稿分段流式刷新节流间隔（运行中最多每 500ms 拉取一次分段视图，终态立即拉取）。 */
 const SEGMENT_REFRESH_INTERVAL_MS = 500;
-/** 首屏最多挂载的分段卡片数，防止 20,000 段文档一次性创建数万个 DOM 节点。 */
+/** 首屏最多挂载的分段卡片数，防止超大文档一次性创建数万个 DOM 节点。 */
 const SEGMENT_INITIAL_VISIBLE = 300;
-/** 每次点击「显示更多」追加挂载的分段数。 */
-const SEGMENT_VISIBLE_STEP = 500;
+/** 每次点击「再显示」追加挂载的分段数（大文档上限 2,000，避免一次渲染过多 DOM）。 */
+const SEGMENT_VISIBLE_STEP = 2_000;
+/** 自动分组边界常量，仅用于决定何时显示「共 N 组」提示（实际组划分以后端快照为准）。 */
+const GROUPED_TRANSLATION_MIN_SEGMENTS = 2_000;
 
 type Mode = "text" | "document";
 type ViewMode = "translated" | "source" | "compare";
@@ -267,6 +274,40 @@ function ErrorBanner({
   );
 }
 
+/** 导入或长文本建任务后，在后端首个进度事件到达前展示的初始快照。 */
+function initialDocumentJobSnapshot(
+  info: ImportedDocumentInfo,
+  targetLang: string
+): DocumentJobSnapshot {
+  const translatable = info.translatable_segments;
+  const groupCount = translatable === 0 ? 0 : Math.ceil(translatable / GROUPED_TRANSLATION_MIN_SEGMENTS);
+  return {
+    job_id: info.job_id,
+    revision: 1,
+    state: "pending",
+    total: info.total_segments,
+    translatable,
+    done: 0,
+    failed: 0,
+    progress: 0,
+    group_index: groupCount === 0 ? 0 : 1,
+    group_count: groupCount,
+    group_size: translatable === 0 ? 0 : Math.min(GROUPED_TRANSLATION_MIN_SEGMENTS, translatable),
+    group_processed: 0,
+    group_progress: 0,
+    file_name: info.file_name,
+    target_lang: targetLang,
+    format: info.format,
+    export_extension: info.export_extension,
+    structure_preservation: info.structure_preservation,
+    supports_same_format_export: info.supports_same_format_export,
+    warnings: info.warnings,
+    primary_provider: null,
+    providers: [],
+    error_reasons: [],
+  };
+}
+
 export function ManualTranslateWindow() {
   const config = useConfigStore((s) => s.config);
   const [mode, setMode] = useState<Mode>("text");
@@ -296,6 +337,8 @@ export function ManualTranslateWindow() {
   const [doc, setDoc] = useState<ImportedDocumentInfo | null>(null);
   const [job, setJob] = useState<DocumentJobSnapshot | null>(null);
   const [segments, setSegments] = useState<DocumentSegmentView[]>([]);
+  /** 当前已挂载的分段卡片数上限：控制按需从后端分页拉取的前缀长度。 */
+  const [visibleSegmentLimit, setVisibleSegmentLimit] = useState(SEGMENT_INITIAL_VISIBLE);
   const [viewMode, setViewMode] = useState<ViewMode>("translated");
   const [importing, setImporting] = useState(false);
   const [docError, setDocError] = useState<string | null>(null);
@@ -366,13 +409,21 @@ export function ManualTranslateWindow() {
     });
   });
 
-  // 分段视图：流式查看译文但按 500ms 节流（首次出译文与终态立即拉取），
-  // 避免 20,000 段文档每完成 1 段就全量 IPC 拉取 + setState 触发整页重渲染。
-  // 用请求序号挡住乱序响应：较早发出的请求晚到时不得覆盖更新的分段。
+  // 切换任务或阅读方式时把分段窗口收回首屏大小，避免带着上一个任务的几万段窗口拉取。
+  useEffect(() => {
+    setVisibleSegmentLimit(SEGMENT_INITIAL_VISIBLE);
+  }, [job?.job_id, viewMode]);
+
+  // 分段视图：只拉取当前展示窗口附近的前缀 `[0, windowLimit)`，流式查看译文按 500ms 节流。
+  // 这样数万段文档在翻译过程中每次 IPC 只克隆/序列化已展示的几百段，而不是整份原文+译文。
   useEffect(() => {
     if (!job || !doc) return;
     const terminal = ["completed", "partial", "cancelled", "failed"].includes(job.state);
     if (!terminal && job.done === 0 && job.failed === 0) return;
+
+    const windowLimit = Math.min(job.total, visibleSegmentLimit + SEGMENT_VISIBLE_STEP);
+    // 用户主动点「再显示」后若已加载的分段填不满新窗口，立即补拉而不受节流延迟影响。
+    const needsImmediateFill = segments.length < Math.min(windowLimit, visibleSegmentLimit);
 
     const clearPendingTimer = () => {
       if (segmentRefreshTimer.current !== null) {
@@ -386,7 +437,7 @@ export function ManualTranslateWindow() {
       const req = ++segmentsReq.current;
       lastSegmentFetchAt.current = Date.now();
       lastSegmentFetchDone.current = job.done;
-      void getDocumentSegments(job.job_id)
+      void getDocumentSegments(job.job_id, 0, windowLimit)
         .then((views) => {
           if (req !== segmentsReq.current) return;
           setSegments(views);
@@ -399,13 +450,11 @@ export function ManualTranslateWindow() {
     clearPendingTimer();
     const now = Date.now();
     const isFirstContent = lastSegmentFetchDone.current === 0;
-    const progressStep = job.done - lastSegmentFetchDone.current;
-    if (terminal || isFirstContent || now - lastSegmentFetchAt.current >= SEGMENT_REFRESH_INTERVAL_MS) {
+    if (needsImmediateFill || terminal || isFirstContent || now - lastSegmentFetchAt.current >= SEGMENT_REFRESH_INTERVAL_MS) {
       pull();
     } else {
       const delay = Math.max(10, SEGMENT_REFRESH_INTERVAL_MS - (now - lastSegmentFetchAt.current));
       segmentRefreshTimer.current = setTimeout(() => {
-        // 定时器触发时只拉一次；组件卸载或任务切换由清理函数取消。
         pull();
       }, delay);
     }
@@ -414,7 +463,9 @@ export function ManualTranslateWindow() {
       // 取消可能未落定的旧请求结果写回
       segmentsReq.current += 1;
     };
-  }, [job?.job_id, job?.state, job?.done, job?.failed, doc]);
+    // segments.length 只用于判断用户手动扩窗是否需要立即补拉，不纳入依赖以免拉取后自触发。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [job?.job_id, job?.state, job?.done, job?.failed, doc, visibleSegmentLimit]);
 
   // 打开窗口时恢复未完成任务（窗口隐藏而非销毁，但重开也应能看到）
   useEffect(() => {
@@ -538,23 +589,8 @@ export function ManualTranslateWindow() {
       lastRevision.current = 0;
       segmentsReq.current += 1;
       setSegments([]);
-      setJob({
-        job_id: info.job_id,
-        revision: 1,
-        state: "pending",
-        total: info.total_segments,
-        translatable: info.translatable_segments,
-        done: 0,
-        failed: 0,
-        progress: 0,
-        file_name: info.file_name,
-        target_lang: targetLang,
-        format: info.format,
-        export_extension: info.export_extension,
-        structure_preservation: info.structure_preservation,
-        supports_same_format_export: info.supports_same_format_export,
-        warnings: info.warnings,
-      });
+      setVisibleSegmentLimit(SEGMENT_INITIAL_VISIBLE);
+      setJob(initialDocumentJobSnapshot(info, targetLang));
       await startJob(info.job_id);
       setMode("document");
     } catch (err) {
@@ -590,24 +626,9 @@ export function ManualTranslateWindow() {
         lastRevision.current = 0;
         segmentsReq.current += 1;
         setSegments([]);
+        setVisibleSegmentLimit(SEGMENT_INITIAL_VISIBLE);
         setViewMode("translated");
-        setJob({
-          job_id: info.job_id,
-          revision: 1,
-          state: "pending",
-          total: info.total_segments,
-          translatable: info.translatable_segments,
-          done: 0,
-          failed: 0,
-          progress: 0,
-          file_name: info.file_name,
-          target_lang: targetLang,
-          format: info.format,
-          export_extension: info.export_extension,
-          structure_preservation: info.structure_preservation,
-          supports_same_format_export: info.supports_same_format_export,
-          warnings: info.warnings,
-        });
+        setJob(initialDocumentJobSnapshot(info, targetLang));
         await startJob(info.job_id);
       } catch (err) {
         setDocError(errorText(err));
@@ -991,6 +1012,8 @@ export function ManualTranslateWindow() {
             doc={doc}
             job={job}
             segments={segments}
+            visibleSegmentLimit={visibleSegmentLimit}
+            onVisibleSegmentLimitChange={setVisibleSegmentLimit}
             viewMode={viewMode}
             setViewMode={setViewMode}
             importing={importing}
@@ -1142,6 +1165,8 @@ interface DocumentPanelProps {
   doc: ImportedDocumentInfo | null;
   job: DocumentJobSnapshot | null;
   segments: DocumentSegmentView[];
+  visibleSegmentLimit: number;
+  onVisibleSegmentLimitChange: React.Dispatch<React.SetStateAction<number>>;
   viewMode: ViewMode;
   setViewMode: (m: ViewMode) => void;
   importing: boolean;
@@ -1163,6 +1188,8 @@ function DocumentPanel({
   doc,
   job,
   segments,
+  visibleSegmentLimit,
+  onVisibleSegmentLimitChange: setVisibleSegmentLimit,
   viewMode,
   setViewMode,
   importing,
@@ -1178,14 +1205,8 @@ function DocumentPanel({
   onExport,
   onDiscard,
 }: DocumentPanelProps) {
-  /** 当前挂载的分段卡片数量上限：切换任务或阅读方式时重置，避免 2 万段一次全挂载。 */
-  const [visibleSegmentLimit, setVisibleSegmentLimit] = useState(SEGMENT_INITIAL_VISIBLE);
-  useEffect(() => {
-    setVisibleSegmentLimit(SEGMENT_INITIAL_VISIBLE);
-  }, [job?.job_id, viewMode]);
-
   // 「复制全部」按钮文案与点击时取全量：不在每次 render 拼接 MB 级字符串。
-  // 点击时重新拉一次后端全量分段（本地 IPC 毫秒级），保证复制的是最新译文而非节流前的缓存。
+  // 点击时重新拉一次后端全量分段（显式不传 offset/limit），保证复制的是最新全文而非展示窗口。
   const copyAllLabel =
     viewMode === "source"
       ? "复制全部原文"
@@ -1451,7 +1472,25 @@ function DocumentPanel({
                 style={{ width: `${job.progress}%` }}
               />
             </div>
+            {job.group_count > 1 && (
+              <p className="mt-1.5 text-[11px] tabular-nums text-[var(--text-tertiary)]">
+                {job.state === "pending" ? (
+                  <>
+                    将按 {job.group_count.toLocaleString("en-US")} 组依次翻译（每组最多{" "}
+                    {job.group_size.toLocaleString("en-US")} 段），每段单独请求翻译服务，可在翻译过程中随时暂停或取消
+                  </>
+                ) : (
+                  <>
+                    第 {job.group_index} / {job.group_count} 组 · 本组{" "}
+                    {job.group_processed.toLocaleString("en-US")} /{" "}
+                    {job.group_size.toLocaleString("en-US")} 段已处理
+                  </>
+                )}
+              </p>
+            )}
           </div>
+
+          <DocumentSourceSummaryBlock job={job} />
 
           {/* 任务操作 */}
           <div className="mt-2.5 flex flex-wrap items-center gap-2">
@@ -1506,7 +1545,7 @@ function DocumentPanel({
           )}
           {job.state === "partial" && (
             <p className="mt-2 text-[11px] text-orange-700 dark:text-orange-400">
-              部分段落未翻译成功，导出的译文会标注这些段落
+              部分段落未翻译成功，导出的译文会保留这些段落的原文
             </p>
           )}
         </div>
@@ -1556,7 +1595,7 @@ function DocumentPanel({
               ))}
             </div>
             <span className="text-[11px] tabular-nums text-[var(--text-tertiary)]">
-              {segments.length} 段
+              共 {job.total} 段
             </span>
             <div className="-mr-1 ml-auto">
               {job && (
@@ -1584,6 +1623,7 @@ function DocumentPanel({
             {displayedSegments.map((seg) => {
               const copyText =
                 viewMode === "source" ? seg.source_text : seg.translated_text;
+              const sourceBadge = segmentSourceBadge(seg, job.primary_provider);
               return (
                 <article
                   key={seg.index}
@@ -1591,6 +1631,18 @@ function DocumentPanel({
                 >
                   <div className="flex items-start gap-1.5">
                     <div className="min-w-0 flex-1">
+                      {sourceBadge && (
+                        <span
+                          className={[
+                            "mb-1 inline-flex items-center rounded-full px-2 py-0.5 text-[10.5px] font-medium",
+                            sourceBadge.tone === "cache"
+                              ? "bg-amber-500/10 text-amber-800 dark:text-amber-400"
+                              : "bg-blue-500/10 text-blue-700 dark:text-blue-400",
+                          ].join(" ")}
+                        >
+                          {sourceBadge.text}
+                        </span>
+                      )}
                       {seg.status === "failed" && (
                         <p className="mb-1 text-[10.5px] font-medium text-red-700 dark:text-red-400">
                           此段翻译失败：
@@ -1639,33 +1691,124 @@ function DocumentPanel({
                 </article>
               );
             })}
-          {segments.length > displayedSegments.length && (
+          {segments.length > displayedSegments.length || job.total > displayedSegments.length ? (
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1 pb-2 text-[12px] text-[var(--text-secondary)]">
               <span className="tabular-nums">
-                已显示前 {displayedSegments.length} 段，共 {segments.length} 段
+                已显示前 {displayedSegments.length} 段，共 {job.total} 段
               </span>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
                   className={BTN_SECONDARY}
                   onClick={() =>
-                    setVisibleSegmentLimit((n) => n + SEGMENT_VISIBLE_STEP)
+                    setVisibleSegmentLimit((n) =>
+                      Math.min(job.total, n + SEGMENT_VISIBLE_STEP)
+                    )
                   }
                 >
-                  再显示 {Math.min(SEGMENT_VISIBLE_STEP, segments.length - displayedSegments.length)} 段
+                  再显示{" "}
+                  {Math.min(
+                    SEGMENT_VISIBLE_STEP,
+                    job.total - displayedSegments.length
+                  )}{" "}
+                  段
                 </button>
-                <button
-                  type="button"
-                  className={BTN_SECONDARY}
-                  onClick={() => setVisibleSegmentLimit(segments.length)}
-                >
-                  显示全部
-                </button>
+                {job.total <= SEGMENT_VISIBLE_STEP * 2 && (
+                  <button
+                    type="button"
+                    className={BTN_SECONDARY}
+                    onClick={() => setVisibleSegmentLimit(job.total)}
+                  >
+                    显示全部
+                  </button>
+                )}
               </div>
             </div>
-          )}
+          ) : null}
         </div>
       )}
     </section>
+  );
+}
+
+/** 主力源 / 备用源降级 / 本地缓存回退分布与失败原因聚合。 */
+function DocumentSourceSummaryBlock({ job }: { job: DocumentJobSnapshot }) {
+  const summary = summarizeSegmentSources(job.providers, job.primary_provider);
+  const errorReasons = summarizeErrorReasons(job.error_reasons);
+  const hasAnySource =
+    summary.primaryCount > 0 ||
+    summary.fallbackCount > 0 ||
+    summary.cacheCount > 0 ||
+    summary.noneCount > 0;
+
+  return (
+    <>
+      {hasAnySource && (
+        <div
+          role="group"
+          className="mt-2.5 rounded-lg border border-[var(--border-secondary)] bg-[var(--surface-primary)] px-2.5 py-2 text-[11.5px]"
+          aria-label="翻译来源分布"
+        >
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[var(--text-secondary)]">
+            {summary.primaryCount > 0 && (
+              <span className="tabular-nums">
+                {summary.primaryLabel
+                  ? `主力源（${summary.primaryLabel}） ${summary.primaryCount} 段`
+                  : `在线翻译 ${summary.primaryCount} 段`}
+              </span>
+            )}
+            {summary.fallbackCount > 0 && (
+              <span className="tabular-nums font-medium text-blue-700 dark:text-blue-400">
+                备用源降级 {summary.fallbackCount} 段
+                <span className="ml-1 font-normal text-[var(--text-tertiary)]">
+                  （
+                  {summary.fallbackSources
+                    .map((s) => `${s.label} ${s.count}`)
+                    .join("、")}
+                  ）
+                </span>
+              </span>
+            )}
+            {summary.cacheCount > 0 && (
+              <span className="tabular-nums font-medium text-amber-800 dark:text-amber-400">
+                本地缓存回退 {summary.cacheCount} 段
+              </span>
+            )}
+            {summary.noneCount > 0 && (
+              <span className="tabular-nums text-[var(--text-tertiary)]">
+                无需翻译（原文保留） {summary.noneCount} 段
+              </span>
+            )}
+          </div>
+          {summary.fallbackCount > 0 && (
+            <p className="mt-1 text-[11px] leading-relaxed text-[var(--text-tertiary)]">
+              主力源暂时限流、额度不足或熔断的段落已自动改用备用翻译源完成。
+            </p>
+          )}
+          {summary.cacheCount > 0 && (
+            <p className="mt-1 text-[11px] leading-relaxed text-amber-800 dark:text-amber-400">
+              这些段落的在线翻译源均不可用，已改用此前缓存的译文（可能不是本次最新翻译）。
+            </p>
+          )}
+        </div>
+      )}
+
+      {errorReasons.length > 0 && (
+        <div
+          role="group"
+          className="mt-2 rounded-lg border border-[var(--border-secondary)] bg-[var(--surface-primary)] px-2.5 py-2 text-[11.5px]"
+          aria-label="失败原因统计"
+        >
+          <p className="font-medium text-[var(--text-secondary)]">失败原因</p>
+          <ul className="mt-1 space-y-0.5 text-[var(--text-tertiary)]">
+            {errorReasons.map((r) => (
+              <li key={r.code} className="tabular-nums">
+                {r.label}：{r.count} 段
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </>
   );
 }
