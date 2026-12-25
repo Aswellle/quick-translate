@@ -221,6 +221,17 @@ fn popup_identity(_app: &AppHandle) -> Option<isize> {
 }
 
 impl PopupWatch {
+    /// 测试专用：不启动后台轮询线程的看守实例。
+    #[cfg(test)]
+    pub(crate) fn detached_for_test() -> Arc<Self> {
+        Arc::new(Self {
+            watching: AtomicBool::new(false),
+            baseline: AtomicIsize::new(0),
+            interactive: AtomicBool::new(false),
+            ever_held_foreground: AtomicBool::new(false),
+        })
+    }
+
     pub fn start(app: AppHandle) -> Arc<Self> {
         let watch = Arc::new(Self {
             watching: AtomicBool::new(false),

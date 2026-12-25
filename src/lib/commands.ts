@@ -225,14 +225,16 @@ export async function setConfigBatch(
  */
 /** 手动翻译（计划 Task 09/10）。
  *  `sourceLang` 省略 = 自动检测；显式源语言是 DeepL 术语表生效的前提。
- *  `force` = 用户已确认敏感内容拦截提示后放行（后端过滤仍先执行）。 */
+ *  `force` = 用户已确认敏感内容拦截提示后放行（后端过滤仍先执行）。
+ *  `noHistory` = 本次不写入历史与缓存、不覆盖「上一次翻译」，离线回退仅只读查缓存。 */
 export async function translateText(
   text: string,
   targetLang?: string,
   sourceLang?: string,
-  force?: boolean
+  force?: boolean,
+  noHistory?: boolean
 ): Promise<TranslationResult> {
-  return invoke("translate_text", { text, targetLang, sourceLang, force });
+  return invoke("translate_text", { text, targetLang, sourceLang, force, noHistory });
 }
 
 // ---- 历史 Commands ----

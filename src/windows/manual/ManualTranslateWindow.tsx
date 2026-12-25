@@ -326,6 +326,10 @@ export function ManualTranslateWindow() {
   // 敏感内容拦截待确认；ref 固定「用户看到并同意放行的那一版文本」
   const [pendingSensitive, setPendingSensitive] = useState(false);
   const pendingSensitiveText = useRef<string | null>(null);
+  // 「不存历史」开关仅驻留当前窗口内存（默认关闭，不写配置、重启/重开后恢复默认），
+  // 避免用户忘记自己开过全局隐私模式。
+  const [noHistory, setNoHistory] = useState(false);
+  const [lastResultEphemeral, setLastResultEphemeral] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   /** 文本翻译 / 长文本建任务的请求代数：文本或语言变更后，迟到的旧响应一律丢弃。 */
   const textReq = useRef(0);
@@ -527,10 +531,12 @@ export function ManualTranslateWindow() {
           text.trim(),
           targetLang,
           sourceLang === "auto" ? undefined : sourceLang,
-          force || undefined
+          force || undefined,
+          noHistory || undefined
         );
         if (req !== textReq.current) return;
         setResult(r);
+        setLastResultEphemeral(noHistory);
         setPendingSensitive(false);
         pendingSensitiveText.current = null;
       } catch (err) {
@@ -544,11 +550,12 @@ export function ManualTranslateWindow() {
           setError(errorText(err));
         }
         setResult(null);
+        setLastResultEphemeral(false);
       } finally {
         if (req === textReq.current) setBusy(false);
       }
     },
-    [text, targetLang, sourceLang, busy]
+    [text, targetLang, sourceLang, noHistory, busy]
   );
 
   /** 启动任务；命中敏感门时改为弹确认，而不是报错。 */
@@ -748,6 +755,7 @@ export function ManualTranslateWindow() {
     invalidateTextWork();
     setText("");
     setResult(null);
+    setLastResultEphemeral(false);
     setError(null);
     pendingSensitiveText.current = null;
     setPendingSensitive(false);
@@ -997,6 +1005,11 @@ export function ManualTranslateWindow() {
                       超出部分未翻译
                     </span>
                   )}
+                  {lastResultEphemeral && (
+                    <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-md bg-emerald-500/10 text-emerald-700 dark:text-emerald-400">
+                      未写入历史与缓存
+                    </span>
+                  )}
                   <div className="-mr-1 ml-auto">
                     <CopyButton text={result.translated_text} label="复制译文" />
                   </div>
@@ -1066,6 +1079,24 @@ export function ManualTranslateWindow() {
             <span className="ml-1">
               {overLimit ? "分段翻译长文本" : "快速翻译"}
             </span>
+          </span>
+          <label
+            className="ml-auto inline-flex items-center gap-1.5 text-[11.5px] text-[var(--text-secondary)] cursor-pointer select-none min-h-[24px]"
+            title="开启后不写入历史记录与本地缓存，也不更新「重新翻译上一次」；离线时仍可只读使用已有缓存。仅本次会话有效，重启后恢复默认关闭。"
+          >
+            <input
+              type="checkbox"
+              checked={noHistory}
+              onChange={(e) => setNoHistory(e.target.checked)}
+              aria-describedby="workspace-no-history-hint"
+              className="w-3.5 h-3.5 accent-[var(--accent-fill)] cursor-pointer"
+            />
+            <span className={noHistory ? "font-medium text-[var(--text-primary)]" : ""}>
+              不存历史
+            </span>
+          </label>
+          <span id="workspace-no-history-hint" className="sr-only">
+            开启后不写入历史记录与本地缓存，也不更新重新翻译上一次的记录；仅本次会话有效。超长文本转为文稿分段翻译时本就不写入历史。
           </span>
         </footer>
       )}

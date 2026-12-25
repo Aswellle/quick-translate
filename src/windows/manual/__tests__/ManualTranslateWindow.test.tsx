@@ -163,9 +163,52 @@ describe("ManualTranslateWindow", () => {
     });
 
     expect(mockedTranslate).toHaveBeenCalledTimes(1);
-    expect(mockedTranslate).toHaveBeenCalledWith("hello", "zh", undefined, undefined);
+    expect(mockedTranslate).toHaveBeenCalledWith("hello", "zh", undefined, undefined, undefined);
     expect(container.textContent).toContain("你好");
     expect(container.textContent).toContain("DeepL");
+    expect(container.textContent).not.toContain("未写入历史与缓存");
+  });
+
+  it("开启「不存历史」后翻译请求携带 noHistory=true 并显示徽标，关闭后恢复默认", async () => {
+    mockedTranslate.mockResolvedValue({
+      source_text: "secret",
+      translated_text: "秘密",
+      detected_source_lang: "en",
+      target_lang: "zh",
+      provider: "deepl",
+      duration_ms: 80,
+      truncated: false,
+    });
+    render();
+    const checkbox = container.querySelector<HTMLInputElement>(
+      'footer input[type="checkbox"]'
+    )!;
+    expect(checkbox, "底部必须有「不存历史」勾选框").toBeTruthy();
+    expect(checkbox.checked).toBe(false);
+
+    act(() => {
+      checkbox.click();
+    });
+    expect(checkbox.checked).toBe(true);
+    expect(checkbox.getAttribute("aria-describedby")).toBe("workspace-no-history-hint");
+
+    setInput(container, "secret");
+    await act(async () => {
+      submitButton(container).click();
+    });
+    expect(mockedTranslate).toHaveBeenLastCalledWith("secret", "zh", undefined, undefined, true);
+    expect(container.textContent).toContain("未写入历史与缓存");
+
+    // 关闭开关后再次翻译：不再传 noHistory，也不贴「未写入」徽标
+    act(() => {
+      checkbox.click();
+    });
+    setInput(container, "normal");
+    await act(async () => {
+      submitButton(container).click();
+    });
+    expect(mockedTranslate).toHaveBeenLastCalledWith("normal", "zh", undefined, undefined, undefined);
+    expect(container.textContent).not.toContain("未写入历史与缓存");
   });
 
   it("选择显式源语言后随翻译请求下发", async () => {
@@ -184,7 +227,7 @@ describe("ManualTranslateWindow", () => {
     await act(async () => {
       submitButton(container).click();
     });
-    expect(mockedTranslate).toHaveBeenCalledWith("hello", "zh", "en", undefined);
+    expect(mockedTranslate).toHaveBeenCalledWith("hello", "zh", "en", undefined, undefined);
   });
 
   it("空文本不发起请求", async () => {
@@ -229,7 +272,7 @@ describe("ManualTranslateWindow", () => {
     await act(async () => {
       submitButton(container).click();
     });
-    expect(mockedTranslate).toHaveBeenCalledWith("hello", "ja", undefined, undefined);
+    expect(mockedTranslate).toHaveBeenCalledWith("hello", "ja", undefined, undefined, undefined);
   });
 
   /** 长文本不再被截断或禁用：改走文稿分段任务。 */
@@ -335,7 +378,7 @@ describe("ManualTranslateWindow", () => {
     await act(async () => {
       confirm!.click();
     });
-    expect(mockedTranslate).toHaveBeenLastCalledWith("token", "zh", undefined, true);
+    expect(mockedTranslate).toHaveBeenLastCalledWith("token", "zh", undefined, true, undefined);
   });
 
   it("过时的文稿进度事件被丢弃", async () => {
@@ -527,7 +570,7 @@ describe("ManualTranslateWindow", () => {
     await act(async () => {
       submitButton(container).click();
     });
-    expect(mockedTranslate).toHaveBeenLastCalledWith("new", "zh", undefined, undefined);
+    expect(mockedTranslate).toHaveBeenLastCalledWith("new", "zh", undefined, undefined, undefined);
     expect(container.textContent).toContain("新结果");
   });
 
