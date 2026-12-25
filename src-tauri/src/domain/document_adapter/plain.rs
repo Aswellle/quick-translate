@@ -1,8 +1,7 @@
-// 纯文本与 RTF 适配器。
-// TXT 直接按字节锚点写回段落；RTF 本轮仅提供文本提取导出（.txt），
-// 不伪装成 RTF 结构保留。
+// 纯文本（TXT）适配器：按字节锚点写回段落，保留原编码与换行风格。
+// RTF 等其它格式由各自的结构保留适配器处理。
 
-use crate::domain::document_import::{import_document, DocFormat};
+use crate::domain::document_import::DocFormat;
 
 use super::patch::{apply_spans, single_line, unit_id};
 use super::text_encoding::{decode_text_preserve, encode_text_preserve};
@@ -76,49 +75,12 @@ fn build_units(text: &str, part: &str, prefix: &str) -> Vec<TextUnit> {
     units
 }
 
-impl PlainAdapter {
-    fn is_rtf(file_name: &str) -> bool {
-        super::extension_of(file_name) == "rtf"
-    }
-}
-
 impl DocumentAdapter for PlainAdapter {
     fn format(&self) -> DocFormat {
         DocFormat::PlainText
     }
 
-    fn analyze(&self, source: &[u8], file_name: &str) -> Result<AdapterAnalysis, AdapterError> {
-        let is_rtf = Self::is_rtf(file_name);
-        if is_rtf {
-            let imported = import_document(source, file_name)?;
-            // 让 RTF 走独立分支：用 PlainAdapter 处理时以 format PlainText 注册会
-            // 与 TXT 混淆，因此这里通过特殊的导出扩展名和锚点 part 区分。
-            let units = build_units(&imported.text, "extracted", "rtf");
-            let mut caps = base_capabilities(
-                "rtf-text",
-                DocFormat::PlainText,
-                StructurePreservation::TextOnly,
-                false,
-                true,
-                "txt",
-                "text/plain",
-            );
-            caps.notes
-                .push("RTF 当前仅提取纯文本导出为 .txt，不保留原版式".to_string());
-            return Ok(AdapterAnalysis {
-                capabilities: caps,
-                parts: vec![PackagePartSummary {
-                    path: String::new(),
-                    size: source.len() as u64,
-                    role: "rtf_text_extract".to_string(),
-                }],
-                warnings: vec![super::DocumentWarning::new(
-                    "rtf_text_only",
-                    "RTF 仅支持提取文本导出为 .txt，不保留原版式",
-                )],
-                units,
-            });
-        }
+    fn analyze(&self, source: &[u8], _file_name: &str) -> Result<AdapterAnalysis, AdapterError> {
         let (decoded, encoding) = decode_text_preserve(source)?;
         let units = build_units(&decoded, "", "txt");
         let mut caps = base_capabilities(
@@ -150,47 +112,6 @@ impl DocumentAdapter for PlainAdapter {
         units: &[TextUnit],
         translations: &[Option<String>],
     ) -> Result<ExportArtifact, AdapterError> {
-        let is_rtf = manifest.adapter_id == "rtf-text";
-        if is_rtf {
-            let imported = import_document(source, "dummy.rtf")?;
-            let mut spans = Vec::new();
-            let mut replacements = Vec::new();
-            for (unit, translation) in units.iter().zip(translations.iter()) {
-                let Some(translated) = translation else {
-                    continue;
-                };
-                let TextAnchor::TextSpans {
-                    spans: unit_spans, ..
-                } = &unit.anchor
-                else {
-                    return Err(AdapterError::InvalidAnchor("RTF 锚点类型错误".to_string()));
-                };
-                let span = unit_spans
-                    .first()
-                    .ok_or_else(|| AdapterError::InvalidAnchor("RTF 锚点为空".to_string()))?;
-                spans.push(span.clone());
-                replacements.push(single_line(translated));
-            }
-            let merged = apply_spans(&imported.text, &spans, &replacements, "rtf")?;
-            let mut bytes = merged.into_bytes();
-            if bytes.is_empty() {
-                bytes.push(b'\n');
-            }
-            return Ok(ExportArtifact {
-                extension: "txt".to_string(),
-                mime_type: "text/plain".to_string(),
-                bytes,
-                structure_preservation: StructurePreservation::TextOnly,
-                warnings: manifest.warnings.clone(),
-                stats: ExportStats {
-                    total_units: units.len(),
-                    translated_units: 0,
-                    retained_units: 0,
-                    failed_units: 0,
-                    bytes: 0,
-                },
-            });
-        }
         let (decoded, encoding) = decode_text_preserve(source)?;
         let mut spans = Vec::new();
         let mut replacements = Vec::new();
@@ -240,18 +161,9 @@ impl DocumentAdapter for PlainAdapter {
     fn validate_rebuild(
         &self,
         source: &[u8],
-        manifest: &DocumentManifest,
+        _manifest: &DocumentManifest,
         rebuilt: &[u8],
     ) -> Result<(), AdapterError> {
-        if manifest.adapter_id == "rtf-text" {
-            let _ = import_document(source, "dummy.rtf")?;
-            if std::str::from_utf8(rebuilt).is_err() {
-                return Err(AdapterError::ExportFailed(
-                    "RTF 文本导出不是有效 UTF-8".to_string(),
-                ));
-            }
-            return Ok(());
-        }
         let (_, orig_enc) = decode_text_preserve(source)?;
         let (text, new_enc) = decode_text_preserve(rebuilt)?;
         if orig_enc.label() != new_enc.label() {
@@ -266,15 +178,11 @@ impl DocumentAdapter for PlainAdapter {
     }
 
     fn export_extension(&self, source_name: &str) -> Option<String> {
-        if Self::is_rtf(source_name) {
+        let ext = super::extension_of(source_name);
+        if ext.is_empty() {
             Some("txt".to_string())
         } else {
-            let ext = super::extension_of(source_name);
-            if ext.is_empty() {
-                Some("txt".to_string())
-            } else {
-                Some(ext)
-            }
+            Some(ext)
         }
     }
 }

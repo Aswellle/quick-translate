@@ -568,7 +568,7 @@ export interface ImportedDocumentInfo {
   total_segments: number;
   translatable_segments: number;
   total_chars: number;
-  /** 是否只能导出纯文本（RTF 等纯文本回退） */
+  /** 是否只能导出纯文本（不保留原格式的文档类型） */
   lossy: boolean;
   /** 后端控制的导出扩展名（不含点） */
   export_extension: string;

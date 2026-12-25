@@ -595,20 +595,20 @@ describe("ManualTranslateWindow 文稿面板", () => {
   });
 
   it("纯文本回退格式与版式风险在导出前可见，且跳过段数单独展示", async () => {
-    mockedPick.mockResolvedValue("C:/docs/note.rtf");
+    mockedPick.mockResolvedValue("C:/docs/note.txt");
     mockedImport.mockResolvedValue({
       ...INFO,
-      job_id: "job-rtf",
-      file_name: "note.rtf",
-      format: "rtf",
+      job_id: "job-txt",
+      file_name: "note.txt",
+      format: "txt",
       export_extension: "txt",
       structure_preservation: "text_only",
       supports_same_format_export: false,
       lossy: true,
       warnings: [
         {
-          code: "rtf_text_only",
-          message: "RTF 仅支持提取文本导出为 .txt，不保留原版式",
+          code: "plain_text_only",
+          message: "仅导出纯文本（.TXT），不保留原版式",
         },
       ],
     });
@@ -618,17 +618,15 @@ describe("ManualTranslateWindow 文稿面板", () => {
     await flush();
 
     expect(container.textContent).toContain("仅纯文本");
-    expect(container.textContent).toContain("RTF 当前仅导出纯文本（.TXT），不保留原版式");
+    expect(container.textContent).toContain("仅导出纯文本（.TXT），不保留原版式");
     expect(container.textContent).toContain("纯文本导出");
     expect(container.textContent).toContain("已知版式风险");
-    expect(container.textContent).toContain(
-      "RTF 仅支持提取文本导出为 .txt，不保留原版式"
-    );
+    expect(container.textContent).toContain("仅导出纯文本（.TXT），不保留原版式");
     expect(container.textContent).toContain("导出为 TXT");
 
     emitProgress(
       snap({
-        job_id: "job-rtf",
+        job_id: "job-txt",
         revision: 2,
         state: "running",
         total: 5,
@@ -639,6 +637,39 @@ describe("ManualTranslateWindow 文稿面板", () => {
     );
     await flush();
     expect(container.textContent).toContain("1 段跳过");
+  });
+
+  it("RTF 文档展示结构保留导出而非纯文本回退", async () => {
+    mockedPick.mockResolvedValue("C:/docs/note.rtf");
+    mockedImport.mockResolvedValue({
+      ...INFO,
+      job_id: "job-rtf",
+      file_name: "note.rtf",
+      format: "rtf",
+      export_extension: "rtf",
+      structure_preservation: "structure_preserved",
+      supports_same_format_export: true,
+      lossy: false,
+      warnings: [
+        {
+          code: "rtf_reflow",
+          message: "保留 RTF 字体、样式、表格与分页控制；译文长度变化可能引起换行与分页变化",
+        },
+      ],
+    });
+    render();
+    openDocumentTab();
+    clickByText(container, "选择文件…");
+    await flush();
+
+    expect(container.textContent).toContain("保留结构");
+    expect(container.textContent).toContain(
+      "保留 RTF 字体、颜色、样式、表格与页眉页脚；译文长度变化可能造成换行/分页变化"
+    );
+    expect(container.textContent).toContain("输出 RTF");
+    expect(container.textContent).toContain("导出为 RTF");
+    expect(container.textContent).not.toContain("仅纯文本");
+    expect(container.textContent).not.toContain("纯文本导出");
   });
 
   it("拖放文件：悬停显示落点提示，松开即导入并切到文稿模式", async () => {

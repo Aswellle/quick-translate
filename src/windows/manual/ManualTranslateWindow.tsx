@@ -131,6 +131,13 @@ function preservationSummary(
         detail: "保留原编码与换行风格；仅翻译段落文本",
       };
     }
+    if (format === "rtf") {
+      return {
+        badge: "保留结构",
+        detail:
+          "保留 RTF 字体、颜色、样式、表格与页眉页脚；译文长度变化可能造成换行/分页变化",
+      };
+    }
     return {
       badge: "保留结构",
       detail: "保留文档结构与样式；译文长度变化可能造成换行/分页变化",
@@ -140,12 +147,6 @@ function preservationSummary(
     return {
       badge: "保留主要结构",
       detail: "保留主要结构与样式；译文长度变化可能造成局部换行或缩放",
-    };
-  }
-  if (format === "rtf") {
-    return {
-      badge: "仅纯文本",
-      detail: "RTF 当前仅导出纯文本（.TXT），不保留原版式",
     };
   }
   return {

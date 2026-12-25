@@ -23,6 +23,7 @@ mod patch;
 mod pdf;
 mod plain;
 mod pptx;
+mod rtf;
 mod text_encoding;
 mod xlsx;
 mod xml_patch;
@@ -311,7 +312,7 @@ impl std::fmt::Display for AdapterError {
         match self {
             Self::UnsupportedFormat(ext) => write!(
                 f,
-                "不支持保留原格式的文档类型：.{}（支持 txt/md/html/docx/odt/pptx/xlsx/epub/pdf）",
+                "不支持保留原格式的文档类型：.{}（支持 txt/md/html/docx/odt/pptx/xlsx/epub/rtf/pdf）",
                 ext
             ),
             Self::TooLarge { bytes } => write!(
@@ -637,7 +638,8 @@ impl StructuredDocument {
 
 fn adapter_for(format: DocFormat) -> Option<&'static dyn DocumentAdapter> {
     Some(match format {
-        DocFormat::PlainText | DocFormat::Rtf => &plain::PLAIN_ADAPTER,
+        DocFormat::PlainText => &plain::PLAIN_ADAPTER,
+        DocFormat::Rtf => &rtf::RTF_ADAPTER,
         DocFormat::Markdown => &markdown::MARKDOWN_ADAPTER,
         DocFormat::Html => &html::HTML_ADAPTER,
         DocFormat::Docx => &docx::DOCX_ADAPTER,
@@ -823,7 +825,22 @@ fn format_parts(format: DocFormat) -> (&'static [&'static str], &'static [&'stat
             &["数字原生文本对象（页面、图形与资源保留）"],
             &["扫描图像", "注释与链接", "书签", "表单", "矢量图形"],
         ),
-        DocFormat::Rtf => (&[], &["仅提取纯文本，不保留 RTF 结构"]),
+        DocFormat::Rtf => (
+            &[
+                "正文段落与行内文字",
+                "表格单元格文字",
+                "页眉与页脚文字",
+                "超链接与域的显示文字",
+            ],
+            &[
+                "字体表/颜色表/样式表",
+                "图片与嵌入对象",
+                "域代码指令",
+                "批注与书签",
+                "列表自动编号",
+                "文档信息与自定义属性",
+            ],
+        ),
     }
 }
 
