@@ -539,8 +539,16 @@ pub async fn export_document_to_file(
     }
 
     let contents = handle.render_export().await?;
-    // 纯文本任务（文本模式）沿用文本导出实现
-    crate::commands::history::write_export_file(&app, &state, file_name, contents).await
+    // 纯文本任务（文本模式）沿用文本导出实现；文件名同样按后端确定的
+    // 导出扩展名规范化（文本任务为 txt），不信任前端传入的扩展名。
+    let ext = snapshot
+        .export_extension
+        .clone()
+        .unwrap_or_else(|| "txt".to_string());
+    let safe_name = structured_export_file_name(&file_name, &ext)?;
+    let source_path = handle.source_path().await;
+    crate::commands::history::write_export_file(&app, &state, safe_name, contents, source_path)
+        .await
 }
 
 /// 根据后端确定的导出扩展名规范化纯文件名；前端传入的扩展名不可信。
@@ -718,6 +726,12 @@ mod tests {
         assert_eq!(
             structured_export_file_name("report", "docx").unwrap(),
             "report.docx"
+        );
+        // 纯文本回退（文本模式任务）同样以后端扩展名为准：前端传入什么
+        // 扩展名都不会改变落盘类型。
+        assert_eq!(
+            structured_export_file_name("笔记-译文.md", "txt").unwrap(),
+            "笔记-译文.txt"
         );
         assert!(structured_export_file_name("../evil.txt", "md").is_err());
     }

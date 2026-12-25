@@ -113,12 +113,42 @@ pub async fn export_history(state: State<'_, AppState>) -> Result<String, AppErr
 /// 让一次异常调用把磁盘写满）
 const EXPORT_MAX_BYTES: usize = 64 * 1024 * 1024;
 
+/// 历史导出允许的扩展名（与 `export_history_to_file` 的入参约定一致）。
+const HISTORY_EXPORT_EXTENSIONS: &[&str] = &["json", "md", "html"];
+
+/// 文本（历史 / 纯文本文稿）导出允许的扩展名，与保存对话框过滤器一致。
+const TEXT_EXPORT_EXTENSIONS: &[&str] = &["json", "md", "html", "txt"];
+
+/// 提取 `file_name` 的小写扩展名并校验白名单。
+///
+/// 扩展名决定落盘文件类型：后端只接受白名单内的扩展名，内容与扩展名
+/// 不会静默错配，也不会降级成其它扩展名。
+fn export_extension_for(file_name: &str, allowed: &[&str]) -> Result<String, AppError> {
+    let ext = std::path::Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext.is_empty() || !allowed.contains(&ext.as_str()) {
+        return Err(AppError::DocumentExportFailed(format!(
+            "不支持的导出文件名: {}",
+            file_name
+        )));
+    }
+    Ok(ext)
+}
+
 /// 把历史导出内容写入文件。
 ///
 /// 路径解析（`export_dir` 配置，问题反馈 2026-10-29）：
 /// - 已设置 → 直接写 `export_dir/<file_name>`，不再弹框；同名文件已存在时
 ///   在扩展名前插入时间戳，绝不静默覆盖已有导出；
 /// - 未设置（默认）→ 弹原生保存对话框，预填 `file_name`，用户取消返回 None。
+///
+/// 写盘与结构保留文档导出共用同一防线：同目录临时文件 + flush + sync +
+/// 原子 rename，失败清理临时文件并返回 `DocumentExportFailed`；对话框返回
+/// 的路径强制规范为 `file_name` 的扩展名，不会出现内容是 Markdown、文件名
+/// 却是 `.txt` 的错配。
 ///
 /// 返回 `Some(最终写入路径)` 供前端 toast 展示；`None` = 用户取消了对话框。
 #[tauri::command]
@@ -128,33 +158,31 @@ pub async fn export_history_to_file(
     file_name: String,
     contents: String,
 ) -> Result<Option<String>, AppError> {
-    let lower = file_name.to_lowercase();
-    if !lower.ends_with(".json") && !lower.ends_with(".md") && !lower.ends_with(".html") {
-        return Err(AppError::ConfigError(format!(
-            "不支持的导出文件名: {}",
-            file_name
-        )));
-    }
-    write_export_file(&app, &state, file_name, contents).await
+    export_extension_for(&file_name, HISTORY_EXPORT_EXTENSIONS)?;
+    write_export_file(&app, &state, file_name, contents, None).await
 }
 
 /// 导出写文件的唯一实现（历史与文稿共用）。
 ///
-/// 路径防线只有这一份：大小上限 → 纯文件名 → 目录内落点校验 → 同名
-/// 自动加时间戳 → 绝不覆盖。任何新的导出命令都必须走这里，否则防线
-/// 会在第二处悄悄漏掉。
+/// 路径防线只有这一份：大小上限 → 纯文件名 → 扩展名白名单 → 目录内落点
+/// 校验 → 不覆盖源文件 → 同名自动加时间戳 → 原子写。任何新的导出命令都
+/// 必须走这里，否则防线会在第二处悄悄漏掉。
 pub(crate) async fn write_export_file(
     app: &tauri::AppHandle,
     state: &AppState,
     file_name: String,
     contents: String,
+    source_path: Option<std::path::PathBuf>,
 ) -> Result<Option<String>, AppError> {
     use tauri_plugin_dialog::DialogExt;
 
     if contents.len() > EXPORT_MAX_BYTES {
-        return Err(AppError::ConfigError("导出内容超出大小上限".to_string()));
+        return Err(AppError::DocumentExportFailed(
+            "导出内容超出大小上限".to_string(),
+        ));
     }
     ensure_plain_file_name(&file_name)?;
+    let export_ext = export_extension_for(&file_name, TEXT_EXPORT_EXTENSIONS)?;
 
     let export_dir = state
         .config
@@ -170,17 +198,28 @@ pub(crate) async fn write_export_file(
         let dialog = app
             .dialog()
             .file()
-            .add_filter("导出文件", &["json", "md", "html", "txt"])
+            .add_filter("导出文件", &[export_ext.as_str()])
             .set_file_name(&file_name);
         let picked = tauri::async_runtime::spawn_blocking(move || dialog.blocking_save_file())
             .await
-            .map_err(|e| AppError::ConfigError(format!("保存对话框任务失败: {}", e)))?;
-        match picked {
+            .map_err(|e| AppError::DocumentExportFailed(format!("保存对话框任务失败: {}", e)))?;
+        let picked_path = match picked {
             Some(path) => path
                 .into_path()
-                .map_err(|e| AppError::ConfigError(format!("无法解析所选路径: {}", e)))?,
+                .map_err(|e| AppError::DocumentExportFailed(format!("无法解析所选路径: {}", e)))?,
             None => return Ok(None),
+        };
+        // 扩展名由后端强制：用户手输无扩展名或其它扩展名时改写为该导出
+        // 格式的扩展名，绝不静默写出「内容与扩展名不符」的文件。
+        let picked_path = with_expected_extension(picked_path, &export_ext);
+        if let Some(src) = &source_path {
+            if same_path(&picked_path, src) {
+                return Err(AppError::DocumentExportFailed(
+                    "不能覆盖源文件，请选择其它保存位置".to_string(),
+                ));
+            }
         }
+        dedupe_path(picked_path)
     } else {
         let target = std::path::Path::new(&export_dir).join(&file_name);
         // join 的语义会被 file_name 翻转：绝对路径整体替换基路径、`..`
@@ -188,24 +227,34 @@ pub(crate) async fn write_export_file(
         // 这里再断言一次落点确实在导出目录之内 —— 写入面的边界必须由
         // 接收方自己兜住，而不是信任调用方。
         if !target.starts_with(&export_dir) {
-            return Err(AppError::ConfigError("导出路径越出保存目录".to_string()));
+            return Err(AppError::DocumentExportFailed(
+                "导出路径越出保存目录".to_string(),
+            ));
         }
-        dedupe_path(target)
+        let target = dedupe_path(target);
+        if let Some(src) = &source_path {
+            if same_path(&target, src) {
+                return Err(AppError::DocumentExportFailed(
+                    "不能覆盖源文件，请更换导出文件名或导出目录".to_string(),
+                ));
+            }
+        }
+        target
     };
 
     let bytes_len = contents.len();
     let write_target = target.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        std::fs::write(&write_target, contents.as_bytes())
+        atomic_write_file(&write_target, contents.as_bytes())
     })
     .await
-    .map_err(|e| AppError::ConfigError(format!("写入导出文件任务失败: {}", e)))?
-    .map_err(|e| AppError::ConfigError(format!("写入导出文件失败: {}", e)))?;
+    .map_err(|e| AppError::DocumentExportFailed(format!("导出写入任务失败: {}", e)))??;
 
     let written = target.to_string_lossy().to_string();
     tracing::info!(
         event = "export_written",
         bytes = bytes_len,
+        extension = export_ext.as_str(),
         "[export] 已导出文件"
     );
     Ok(Some(written))
@@ -574,6 +623,68 @@ mod tests {
             with_expected_extension(std::path::PathBuf::from("report.DOCX"), "docx"),
             std::path::PathBuf::from("report.DOCX")
         );
+    }
+
+    // ── 扩展名白名单：导出文件类型不会被静默转换 ────────────────────────
+
+    #[test]
+    fn export_extension_whitelist_guards_file_type() {
+        assert_eq!(
+            export_extension_for("report.json", HISTORY_EXPORT_EXTENSIONS).unwrap(),
+            "json"
+        );
+        assert_eq!(
+            export_extension_for("report.MD", HISTORY_EXPORT_EXTENSIONS).unwrap(),
+            "md"
+        );
+        assert_eq!(
+            export_extension_for("report.html", HISTORY_EXPORT_EXTENSIONS).unwrap(),
+            "html"
+        );
+        // 历史导出不接受 .txt；纯文本文稿导出允许
+        assert!(matches!(
+            export_extension_for("report.txt", HISTORY_EXPORT_EXTENSIONS).unwrap_err(),
+            AppError::DocumentExportFailed(_)
+        ));
+        assert_eq!(
+            export_extension_for("note.txt", TEXT_EXPORT_EXTENSIONS).unwrap(),
+            "txt"
+        );
+        for bad in ["report", "report.exe", "report.md.exe", ".md", "report."] {
+            let err = export_extension_for(bad, TEXT_EXPORT_EXTENSIONS).unwrap_err();
+            assert!(
+                matches!(err, AppError::DocumentExportFailed(_)),
+                "{bad} 应被拒绝: {err:?}"
+            );
+        }
+    }
+
+    /// 写盘失败不破坏上一份成功导出：目标保持旧内容、不产生半截文件、
+    /// 不遗留临时文件。
+    #[test]
+    fn atomic_write_failure_keeps_previous_export_intact() {
+        let dir = std::env::temp_dir().join(format!("qt-atomic-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("report.md");
+        std::fs::write(&target, b"old export").unwrap();
+        let err = atomic_write_with(&target, |temp| {
+            std::fs::write(temp, b"partial")?;
+            Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+        })
+        .unwrap_err();
+        assert!(matches!(err, AppError::DocumentExportFailed(_)));
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"old export",
+            "失败的导出不得破坏上一份文件"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".qt-export-"))
+            .collect();
+        assert!(leftovers.is_empty(), "失败导出不应遗留临时文件");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
