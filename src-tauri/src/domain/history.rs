@@ -1350,4 +1350,62 @@ mod tests {
         assert_eq!(s.daily.len(), 3, "两端各自的本地日都应包含在内");
         assert_eq!(s.daily.iter().map(|d| d.count).sum::<u64>(), 2);
     }
+
+    /// 存储写满（真实 `SQLITE_FULL`，错误码 13）：插入超大正文需要新页，
+    /// 在 `PRAGMA max_page_count` 限制下必须返回结构化数据库错误——
+    /// 错误信息不得泄漏正文、既有记录不受影响、库保持完整、释放后可恢复。
+    #[tokio::test]
+    async fn insert_under_storage_full_fails_without_leaking_text_or_losing_rows() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::infra::database::run_migrations(&conn).unwrap();
+        let shared = Arc::new(Mutex::new(conn));
+        let repo = HistoryRepository::new(crate::infra::database::Db::available(shared.clone()));
+
+        let base = record_at(crate::types::now_unix_ms());
+        repo.insert(&base).await.unwrap();
+
+        {
+            let conn = shared.lock().await;
+            let pages: i64 = conn
+                .query_row("PRAGMA page_count", [], |r| r.get(0))
+                .unwrap();
+            conn.execute_batch(&format!("PRAGMA max_page_count = {}", pages))
+                .unwrap();
+        }
+
+        let mut big = record_at(crate::types::now_unix_ms());
+        big.source_text = format!("SECRET_SOURCE_SHOULD_NOT_LEAK_{}", "A".repeat(256 * 1024));
+        big.translated_text = "B".repeat(256 * 1024);
+        let err = repo.insert(&big).await.unwrap_err();
+        assert_eq!(err.error_code(), "DATABASE_ERROR");
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("SECRET_SOURCE_SHOULD_NOT_LEAK") && !msg.contains("AAAA"),
+            "错误信息不得包含待写入的正文: {msg}"
+        );
+
+        let rows = repo.query(&HistoryQuery::default()).await.unwrap();
+        assert!(rows.iter().any(|r| r.id == base.id), "既有记录不得丢失");
+        assert!(
+            !rows.iter().any(|r| r.id == big.id),
+            "写入失败的记录不得出现"
+        );
+
+        {
+            let conn = shared.lock().await;
+            let integrity: String = conn
+                .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(integrity, "ok");
+            conn.execute_batch("PRAGMA max_page_count = 100000;")
+                .unwrap();
+        }
+        let recovered = record_at(crate::types::now_unix_ms());
+        repo.insert(&recovered).await.unwrap();
+        let rows = repo.query(&HistoryQuery::default()).await.unwrap();
+        assert!(
+            rows.iter().any(|r| r.id == recovered.id),
+            "释放空间后写入应恢复"
+        );
+    }
 }

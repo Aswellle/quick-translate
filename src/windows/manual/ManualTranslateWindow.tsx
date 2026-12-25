@@ -194,10 +194,17 @@ function errorCode(err: unknown): string {
 /** 错误码 → 用户可读文案。
  *
  *  `DOCUMENT_IMPORT_FAILED` 的 message 由后端 ImportError 构造（格式不支持、
- *  文件过大、扫描件无文本层等，不含文档内容），比通用文案更能指明原因。 */
+ *  文件过大、扫描件无文本层等，不含文档内容），比通用文案更能指明原因。
+ *  `DOCUMENT_EXPORT_FAILED` 同理：磁盘空间不足、目录权限、不能覆盖源文件等
+ *  具体原因由后端给出（同样不含文档内容与绝对路径），通用文案只在
+ *  message 缺失时兜底。 */
 function errorText(err: unknown): string {
   const code = errorCode(err);
-  if (code === "DOCUMENT_IMPORT_FAILED" && typeof err === "object" && err) {
+  if (
+    (code === "DOCUMENT_IMPORT_FAILED" || code === "DOCUMENT_EXPORT_FAILED") &&
+    typeof err === "object" &&
+    err
+  ) {
     const message = (err as AppError).message;
     if (typeof message === "string" && message.trim().length > 0) {
       return message;

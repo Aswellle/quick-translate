@@ -431,4 +431,170 @@ mod tests {
         );
         assert!(StructuredDocument::analyze(&dtd, "bad.epub").is_err());
     }
+
+    /// 含脚本、固定布局声明与媒体覆盖的 EPUB 3：只翻译 spine 正文，
+    /// 脚本/SMIL/音频/OPF/NCX/导航逐字节保持原样，并给出保留告警。
+    #[test]
+    fn epub_scripted_fixed_layout_media_overlay_stay_intact() {
+        fn read_zip_entry(bytes: &[u8], name: &str) -> Vec<u8> {
+            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+            let mut out = Vec::new();
+            std::io::Read::read_to_end(&mut archive.by_name(name).unwrap(), &mut out).unwrap();
+            out
+        }
+
+        let container = r#"<?xml version="1.0" encoding="UTF-8"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
+        let opf = r##"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bid">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf" xmlns:media="http://www.idpf.org/2007/opf">
+<dc:identifier id="bid">urn:uuid:11112222-3333-4444-5555-666677778888</dc:identifier>
+<dc:title>Complex</dc:title><dc:language>en</dc:language><meta property="dcterms:modified">2026-12-25T00:00:00Z</meta><meta property="rendition:layout">pre-paginated</meta><meta property="rendition:orientation">landscape</meta><meta property="media:duration">10s</meta><meta property="media:duration" refines="#mo1">10s</meta></metadata>
+<manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/><item id="s1" href="script.js" media-type="application/javascript"/><item id="mo1" href="mo.smil" media-type="application/smil+xml"/><item id="a1" href="audio.mp3" media-type="audio/mpeg"/><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml" properties="scripted" media-overlay="mo1"/><item id="c2" href="c2.xhtml" media-type="application/xhtml+xml"/></manifest>
+<spine toc="ncx"><itemref idref="c1"/><itemref idref="c2"/></spine>
+</package>"##;
+        let ncx = br#"<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><head/><docTitle><text>Complex</text></docTitle><navMap><navPoint id="n1" playOrder="1"><navLabel><text>Chapter One</text></navLabel><content src="c1.xhtml"/></navPoint></navMap></ncx>"#;
+        let nav = br#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Nav</title></head><body><nav epub:type="toc" id="toc"><ol><li><a href="c1.xhtml">Chapter One</a></li></ol></nav></body></html>"#;
+        let c1 = br#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Chapter One</title><meta name="viewport" content="width=1200, height=800"/><script type="text/javascript" src="script.js"></script></head>
+<body><h1>Chapter One Heading</h1><p id="para1">First paragraph &amp; entity.</p></body></html>"#;
+        let c2 = br#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Chapter Two</title><meta name="viewport" content="width=1200, height=800"/></head><body><h1>Chapter Two Heading</h1><p>Second chapter body.</p></body></html>"#;
+        let script_js = b"document.addEventListener('DOMContentLoaded', function() {});\n";
+        let smil = br#"<?xml version="1.0"?><smil xmlns="http://www.w3.org/ns/SMIL" xmlns:epub="http://www.idpf.org/2007/ops" version="3.0"><body><par id="p1"><text src="c1.xhtml#para1"/><audio src="audio.mp3" clipBegin="0s" clipEnd="5s"/></par></body></smil>"#;
+        let audio: &[u8] = &[0xFF, 0xFB, 0x90, 0x00, 0, 0, 0, 0];
+
+        let bytes = build_epub(
+            &[
+                ("META-INF/container.xml", container.as_bytes()),
+                ("OEBPS/content.opf", opf.as_bytes()),
+                ("OEBPS/nav.xhtml", nav),
+                ("OEBPS/toc.ncx", ncx),
+                ("OEBPS/c1.xhtml", c1),
+                ("OEBPS/c2.xhtml", c2),
+                ("OEBPS/script.js", script_js),
+                ("OEBPS/mo.smil", smil),
+                ("OEBPS/audio.mp3", audio),
+            ],
+            &[],
+        );
+
+        let doc = StructuredDocument::analyze(&bytes, "complex.epub").unwrap();
+        let codes: Vec<_> = doc
+            .manifest
+            .warnings
+            .iter()
+            .map(|w| w.code.as_str())
+            .collect();
+        assert!(
+            codes.contains(&"epub_scripts_preserved"),
+            "声明 scripted 的 EPUB 必须给出脚本保留告警: {codes:?}"
+        );
+        assert!(codes.contains(&"epub_preserved_resources"));
+        let texts: Vec<_> = doc.units.iter().map(|u| u.source_text.as_str()).collect();
+        assert!(texts.contains(&"Chapter One Heading"));
+        assert!(texts.contains(&"First paragraph & entity."));
+        assert!(texts.contains(&"Second chapter body."));
+        assert!(
+            !texts.iter().any(|t| t.contains("DOMContentLoaded")),
+            "脚本内容不得进入翻译单元"
+        );
+        assert!(!texts.iter().any(|t| t.contains("audio.mp3")));
+
+        let results: Vec<_> = doc
+            .units
+            .iter()
+            .map(|u| UnitResult::done(u, format!("译{}", u.source_text)))
+            .collect();
+        let artifact = doc.rebuild(&results).unwrap();
+
+        // 非 spine 资源与 OPF/NCX/导航逐字节不变
+        assert_eq!(
+            read_zip_entry(&artifact.bytes, "OEBPS/script.js"),
+            script_js
+        );
+        assert_eq!(read_zip_entry(&artifact.bytes, "OEBPS/mo.smil"), smil);
+        assert_eq!(read_zip_entry(&artifact.bytes, "OEBPS/audio.mp3"), audio);
+        assert_eq!(
+            read_zip_entry(&artifact.bytes, "OEBPS/content.opf"),
+            opf.as_bytes()
+        );
+        assert_eq!(read_zip_entry(&artifact.bytes, "OEBPS/toc.ncx"), ncx);
+        assert_eq!(read_zip_entry(&artifact.bytes, "OEBPS/nav.xhtml"), nav);
+        // XHTML 只替换文本节点：script 标签与固定布局 viewport 元数据保持
+        let c1_out = String::from_utf8(read_zip_entry(&artifact.bytes, "OEBPS/c1.xhtml")).unwrap();
+        assert!(c1_out.contains("译Chapter One Heading"));
+        assert!(c1_out.contains(r#"<script type="text/javascript" src="script.js"></script>"#));
+        assert!(c1_out.contains(r#"content="width=1200, height=800""#));
+
+        let parsed = StructuredDocument::analyze(&artifact.bytes, "out.epub").unwrap();
+        let codes: Vec<_> = parsed
+            .manifest
+            .warnings
+            .iter()
+            .map(|w| w.code.as_str())
+            .collect();
+        assert!(codes.contains(&"epub_scripts_preserved"));
+        assert!(parsed
+            .units
+            .iter()
+            .any(|u| u.source_text == "译Chapter One Heading"));
+    }
+
+    /// 基础 EPUB 2（spine `toc` 指向 NCX、无 nav 文档）：正文照常翻译，
+    /// NCX 目录保持原样且不进入翻译单元。
+    #[test]
+    fn epub2_with_ncx_is_analyzed_and_rebuilt_without_nav() {
+        let container = r#"<?xml version="1.0"?><container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
+        let opf = r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="bid">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="bid">urn:uuid:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee</dc:identifier><dc:title>Old Book</dc:title><dc:language>en</dc:language></metadata>
+<manifest><item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>
+<spine toc="ncx"><itemref idref="c1"/></spine>
+</package>"#;
+        let ncx = br#"<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><head/><docTitle><text>Old Book</text></docTitle><navMap><navPoint id="n1" playOrder="1"><navLabel><text>Chapter One</text></navLabel><content src="ch1.xhtml"/></navPoint></navMap></ncx>"#;
+        let ch1 = br#"<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>Chapter One</title></head><body><h1>Old Chapter</h1><p>Legacy EPUB 2 body.</p></body></html>"#;
+        let bytes = build_epub(
+            &[
+                ("META-INF/container.xml", container.as_bytes()),
+                ("OEBPS/content.opf", opf.as_bytes()),
+                ("OEBPS/toc.ncx", ncx),
+                ("OEBPS/ch1.xhtml", ch1),
+            ],
+            &[],
+        );
+        let doc = StructuredDocument::analyze(&bytes, "old.epub").unwrap();
+        let codes: Vec<_> = doc
+            .manifest
+            .warnings
+            .iter()
+            .map(|w| w.code.as_str())
+            .collect();
+        assert!(codes.contains(&"epub_preserved_resources"));
+        assert!(!codes.contains(&"epub_scripts_preserved"));
+        let texts: Vec<_> = doc.units.iter().map(|u| u.source_text.as_str()).collect();
+        assert!(texts.contains(&"Old Chapter"));
+        assert!(texts.contains(&"Legacy EPUB 2 body."));
+        assert!(
+            !texts.iter().any(|t| t.contains("Chapter One")),
+            "NCX 目录文字与 head 标题不参与翻译"
+        );
+
+        let results: Vec<_> = doc
+            .units
+            .iter()
+            .map(|u| UnitResult::done(u, format!("译{}", u.source_text)))
+            .collect();
+        let artifact = doc.rebuild(&results).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&artifact.bytes)).unwrap();
+        let mut ncx_out = Vec::new();
+        std::io::Read::read_to_end(&mut archive.by_name("OEBPS/toc.ncx").unwrap(), &mut ncx_out)
+            .unwrap();
+        assert_eq!(ncx_out, ncx);
+        drop(archive);
+        let parsed = StructuredDocument::analyze(&artifact.bytes, "out.epub").unwrap();
+        assert!(parsed
+            .units
+            .iter()
+            .any(|u| u.source_text == "译Old Chapter"));
+    }
 }

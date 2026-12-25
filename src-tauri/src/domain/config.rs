@@ -823,6 +823,123 @@ mod batch_tests {
         svc.set("target_lang", "ja").await.unwrap();
         assert_eq!(svc.get("target_lang").as_deref(), Some("ja"));
     }
+
+    /// 存储写满（真实 `SQLITE_FULL`，错误码 13）：用 SQLite 官方页数上限
+    /// `PRAGMA max_page_count` 在内存库上触发原生写满错误，不依赖真实磁盘。
+    ///
+    /// 契约：单值凭据写入与批量事务失败都必须返回错误并保持「内存缓存与
+    /// 磁盘一致、既有凭据不丢失、错误信息不泄漏提交内容」，释放空间后可恢复。
+    #[tokio::test]
+    async fn storage_full_rolls_back_credential_and_batch_without_losing_data() {
+        let dir = std::env::temp_dir().join(format!("qt_cfg_full_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::infra::crypto::init_per_install_secret(&dir).unwrap();
+
+        let conn = Connection::open_in_memory().unwrap();
+        crate::infra::database::run_migrations(&conn).unwrap();
+        let shared = std::sync::Arc::new(tokio::sync::Mutex::new(conn));
+        let db = Db::available(shared.clone());
+        let mut svc = ConfigService {
+            db: db.clone(),
+            cache: AppConfig::default(),
+            credential_recovery_keys: Vec::new(),
+        };
+        svc.set("deepl_api_key", "KEEP-ME-SECRET-KEY-9876")
+            .await
+            .unwrap();
+        svc.set("target_lang", "zh").await.unwrap();
+
+        // 把页数上限压到当前页数：任何需要新页的写入都会得到 SQLITE_FULL。
+        {
+            let conn = shared.lock().await;
+            let pages: i64 = conn
+                .query_row("PRAGMA page_count", [], |r| r.get(0))
+                .unwrap();
+            conn.execute_batch(&format!("PRAGMA max_page_count = {}", pages))
+                .unwrap();
+        }
+
+        // 1) 单值凭据写入：512KB 明文加密后远超当前库剩余页 → 必然失败。
+        let huge_key = format!("NEW-KEY-SHOULD-ROLLBACK-{}", "Q".repeat(512 * 1024));
+        let err = svc.set("deepl_api_key", &huge_key).await.unwrap_err();
+        assert_eq!(err.error_code(), "DATABASE_ERROR");
+        assert!(!err.to_string().contains("NEW-KEY-SHOULD-ROLLBACK"));
+        assert!(!err.to_string().contains("QQQQ"));
+        assert_eq!(
+            svc.get_credential("deepl_api_key"),
+            "KEEP-ME-SECRET-KEY-9876"
+        );
+        {
+            let conn = shared.lock().await;
+            let raw: String = conn
+                .query_row(
+                    "SELECT value FROM app_config WHERE key = 'deepl_api_key'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                crate::infra::crypto::decrypt(&raw).unwrap(),
+                "KEEP-ME-SECRET-KEY-9876"
+            );
+        }
+
+        // 2) 批量事务：小项先写、超大项触发 SQLITE_FULL → 整批回滚，
+        //    内存缓存与数据库都不得出现半提交状态。
+        let err = svc
+            .set_batch(vec![
+                ("target_lang".to_string(), "fr".to_string()),
+                ("youdao_vocab_id".to_string(), "V".repeat(512 * 1024)),
+            ])
+            .await
+            .unwrap_err();
+        assert_eq!(err.error_code(), "DATABASE_ERROR");
+        assert_eq!(svc.get("target_lang").as_deref(), Some("zh"));
+        {
+            let conn = shared.lock().await;
+            let raw: String = conn
+                .query_row(
+                    "SELECT value FROM app_config WHERE key = 'target_lang'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(decode(&raw), "zh");
+        }
+
+        // 3) 写满期间库仍保持完整；释放空间后恢复常写入。
+        {
+            let conn = shared.lock().await;
+            let integrity: String = conn
+                .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(integrity, "ok");
+            conn.execute_batch("PRAGMA max_page_count = 100000;")
+                .unwrap();
+        }
+        svc.set("deepl_api_key", "NEW-KEY-AFTER-RECOVERY")
+            .await
+            .unwrap();
+        assert_eq!(
+            svc.get_credential("deepl_api_key"),
+            "NEW-KEY-AFTER-RECOVERY"
+        );
+        {
+            let conn = shared.lock().await;
+            let raw: String = conn
+                .query_row(
+                    "SELECT value FROM app_config WHERE key = 'deepl_api_key'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                crate::infra::crypto::decrypt(&raw).unwrap(),
+                "NEW-KEY-AFTER-RECOVERY"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRoot, type Root } from "react-dom/client";
 import { act } from "react";
 import { ManualTranslateWindow } from "../ManualTranslateWindow";
+import { ToastManager } from "@/components/ToastManager";
 import { useConfigStore } from "@/stores/configStore";
 import type {
   DocumentJobSnapshot,
@@ -505,6 +506,59 @@ describe("ManualTranslateWindow 文稿面板", () => {
     clickByText(container, "导出 PDF");
     await flush();
     expect(mockedExport).toHaveBeenCalledWith("job-pdf", "paper-译文.pdf");
+  });
+
+  it("导出失败展示后端给出的具体原因（如磁盘空间不足），而不是笼统兜底文案", async () => {
+    mockedPick.mockResolvedValue("C:/docs/paper.pdf");
+    mockedImport.mockResolvedValue({
+      ...INFO,
+      job_id: "job-export-fail",
+      file_name: "paper.pdf",
+      format: "pdf",
+      page_count: 2,
+      total_segments: 3,
+      translatable_segments: 3,
+      export_extension: "pdf",
+      structure_preservation: "partial",
+    });
+    mockedExport.mockRejectedValue({
+      code: "DOCUMENT_EXPORT_FAILED",
+      message: "写入导出文件失败（请检查磁盘空间与目录权限）: 磁盘空间不足",
+    });
+    // ToastManager 挂载在窗口根节点（App.tsx）；测试中一并渲染才能看到 toast。
+    act(() => {
+      root.render(
+        <>
+          <ManualTranslateWindow />
+          <ToastManager />
+        </>
+      );
+    });
+    openDocumentTab();
+    clickByText(container, "选择文件…");
+    await flush();
+
+    emitProgress(
+      snap({
+        job_id: "job-export-fail",
+        revision: 2,
+        state: "completed",
+        total: 3,
+        translatable: 3,
+        done: 3,
+        progress: 100,
+        format: "pdf",
+        export_extension: "pdf",
+      })
+    );
+    await flush();
+    clickByText(container, "导出 PDF");
+    await flush();
+
+    expect(container.textContent).toContain("请检查磁盘空间与目录权限");
+    expect(container.textContent).not.toContain(
+      "无法导出文档，请确认原文件未被占用且字体/格式受支持"
+    );
   });
 
   it("纯文本回退格式与版式风险在导出前可见，且跳过段数单独展示", async () => {

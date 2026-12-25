@@ -484,7 +484,7 @@ fn available_pdf_memory_headroom() -> Option<u64> {
     None
 }
 
-fn check_pdf_memory_budget(source: &[u8]) -> Result<(), AdapterError> {
+pub(crate) fn check_pdf_memory_budget(source: &[u8]) -> Result<(), AdapterError> {
     check_pdf_memory_budget_with(source, available_pdf_memory_headroom(), None)
 }
 
@@ -520,6 +520,10 @@ fn load_pdf(source: &[u8]) -> Result<Document, AdapterError> {
         ));
     }
     check_pdf_memory_budget(source)?;
+    // catch_unwind 只在 unwind 构建（debug / 测试）里能兜住第三方解析器对
+    // 畸形输入的 panic；release 配置为 panic = "abort"，无法捕获。该路径在
+    // release 下的防线是上面的内存预算预检与有界流解压（bounded_stream_bytes），
+    // 以及 lopdf 自身返回的结构化错误。
     let loaded = catch_unwind(AssertUnwindSafe(|| Document::load_mem(source)));
     match loaded {
         Ok(Ok(doc)) => Ok(doc),

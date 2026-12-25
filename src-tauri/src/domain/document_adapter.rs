@@ -342,6 +342,17 @@ impl From<ImportError> for AdapterError {
     }
 }
 
+/// 纯文本 PDF 导入路径（`document_import::extract_pdf_text`）在调用
+/// `pdf-extract` 前复用同一套对象图内存预算预检，防止低内存下解析大对象
+/// PDF 触发分配失败 abort。返回面向用户的纯错误文案（不带重复前缀）。
+pub(crate) fn check_pdf_import_memory_budget(source: &[u8]) -> Result<(), String> {
+    match pdf::check_pdf_memory_budget(source) {
+        Ok(()) => Ok(()),
+        Err(AdapterError::ParseFailed(msg)) => Err(msg),
+        Err(other) => Err(other.to_string()),
+    }
+}
+
 /// 格式适配器接口。
 pub trait DocumentAdapter: Send + Sync {
     fn format(&self) -> DocFormat;
@@ -703,12 +714,19 @@ fn format_parts(format: DocFormat) -> (&'static [&'static str], &'static [&'stat
             ],
         ),
         DocFormat::Docx => (
-            &["正文段落", "表格", "列表", "超链接文字", "页眉页脚"],
             &[
-                "域代码",
-                "修订删除内容",
-                "批注与脚注",
-                "内容控件占位",
+                "正文段落",
+                "表格",
+                "列表",
+                "超链接文字",
+                "页眉页脚",
+                "脚注与尾注",
+                "批注与批注回复",
+            ],
+            &[
+                "域代码与页码/序号域结果",
+                "修订删除/移出内容",
+                "内容控件占位提示",
                 "文本框/图形",
                 "样式与图片",
             ],
@@ -718,13 +736,20 @@ fn format_parts(format: DocFormat) -> (&'static [&'static str], &'static [&'stat
             &["批注", "修订记录", "图片", "样式与嵌入对象"],
         ),
         DocFormat::Pptx => (
-            &["幻灯片形状文本", "表格文本"],
             &[
-                "母版/版式/主题",
+                "幻灯片形状文本",
+                "表格文本",
+                "演讲者备注",
+                "母版/版式非占位固定文字",
+                "传统与现代批注及回复",
+                "SmartArt 文字",
+            ],
+            &[
+                "母版占位提示文字与主题",
+                "页码/日期等域文本",
                 "几何与动画",
-                "图片",
-                "备注",
-                "图表/SmartArt",
+                "图片与媒体",
+                "图表文字",
             ],
         ),
         DocFormat::Xlsx => (

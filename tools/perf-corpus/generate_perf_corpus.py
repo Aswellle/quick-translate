@@ -8,6 +8,7 @@ import os
 import pathlib
 import random
 import zipfile
+import zlib
 
 import sys
 
@@ -158,6 +159,83 @@ def make_near_20k_pdf():
     print(f"{path.name}: {path.stat().st_size:,} bytes, expected units={n_pages * lines_per_page}")
 
 
+def make_near_32mb_scan_mixed_pdf():
+    # Near-32MB mixed scan+text PDF: 2 text pages (80 lines each) + 5 scanned-like
+    # image pages (1650x1300 RGB pseudo-random noise, FlateDecode level 0 so the
+    # file is ~31 MB, just under the 32 MiB import limit). Random noise models a
+    # high-resolution scan that does not compress; text pages keep real translatable
+    # units so analyze/rebuild/reanalyze exercise the whole pipeline.
+    lines_per_page = 80
+    n_text_pages = 2
+    img_w, img_h = 1650, 1300
+    n_images = 5
+    next_id = 4  # 1 catalog, 2 pages root, 3 font
+    page_ids = []
+    body_objs = []
+
+    def add_page(resources: bytes, content: bytes):
+        nonlocal next_id
+        page_id = next_id
+        content_id = next_id + 1
+        next_id += 2
+        page_ids.append(page_id)
+        body_objs.append((
+            page_id,
+            f"{page_id} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources {resources.decode('latin-1')} /Contents {content_id} 0 R >>\nendobj\n".encode("latin-1"),
+        ))
+        body_objs.append((
+            content_id,
+            f"{content_id} 0 obj\n<< /Length {len(content)} >>\nstream\n".encode("latin-1") + content + b"\nendstream\nendobj\n",
+        ))
+
+    for p in range(n_text_pages):
+        ops = ["BT /F1 10 Tf"]
+        for j in range(lines_per_page):
+            line = f"ScanPage{p:02d}L{j:02d} " + sentence(10)
+            line = line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+            ops.append(f"1 0 0 1 36 {760 - j * 9} Tm ({line}) Tj")
+        ops.append("ET")
+        add_page(b"<< /Font << /F1 3 0 R >> >>", "\n".join(ops).encode("latin-1"))
+
+    for _ in range(n_images):
+        img_id = next_id
+        next_id += 1
+        pixels = rng.randbytes(img_w * img_h * 3)
+        stream = zlib.compress(pixels, 0)
+        del pixels
+        body_objs.append((
+            img_id,
+            (
+                f"{img_id} 0 obj\n<< /Type /XObject /Subtype /Image /Width {img_w} /Height {img_h} "
+                f"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length {len(stream)} >>\nstream\n"
+            ).encode("latin-1") + stream + b"\nendstream\nendobj\n",
+        ))
+        draw = b"q 612 0 0 792 0 0 cm /Im1 Do Q"
+        add_page(f"<< /XObject << /Im1 {img_id} 0 R >> >>".encode("latin-1"), draw)
+
+    all_objs = [
+        (1, b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"),
+        (2, f"2 0 obj\n<< /Type /Pages /Kids [{' '.join(f'{pid} 0 R' for pid in page_ids)}] /Count {len(page_ids)} >>\nendobj\n".encode("latin-1")),
+        (3, b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n"),
+    ] + body_objs
+
+    buf = bytearray(b"%PDF-1.4\n")
+    offsets = {}
+    for obj_id, data in all_objs:
+        offsets[obj_id] = len(buf)
+        buf.extend(data)
+    xref_pos = len(buf)
+    max_obj = max(offsets)
+    buf.extend(f"xref\n0 {max_obj + 1}\n0000000000 65535 f \n".encode("latin-1"))
+    for i in range(1, max_obj + 1):
+        buf.extend(f"{offsets[i]:010d} 00000 n \n".encode("latin-1"))
+    buf.extend(f"trailer\n<< /Size {max_obj + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("latin-1"))
+    assert len(buf) < 32 * 1024 * 1024, f"sample must stay under 32 MiB, got {len(buf)}"
+    path = OUT / "near_32mb_scan_mixed.pdf"
+    path.write_bytes(buf)
+    print(f"{path.name}: {path.stat().st_size:,} bytes, expected units={n_text_pages * lines_per_page}")
+
+
 def make_30mb_txt():
     # Plain TXT cannot have uncompressed media, so ~30 MB of text necessarily hits 2M char limit first.
     # Verify that boundary explicitly: 30 MB text file -> hits 2M char limit cleanly.
@@ -177,6 +255,7 @@ if __name__ == "__main__":
     make_over_segments_and_chars()
     make_near_20k_pdf()
     make_30mb_txt()
+    make_near_32mb_scan_mixed_pdf()
     # Ensure >2M chars sample exceeds 2,100,000 characters regardless of word choice
     txt = (OUT / "reject_over_2m_chars.txt").read_text(encoding="utf-8")
     if len(txt) <= 2_100_000:
