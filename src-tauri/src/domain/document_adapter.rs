@@ -751,13 +751,14 @@ fn format_parts(format: DocFormat) -> (&'static [&'static str], &'static [&'stat
                 "母版/版式非占位固定文字",
                 "传统与现代批注及回复",
                 "SmartArt 文字",
+                "图表文字（标题/系列/分类）",
             ],
             &[
                 "母版占位提示文字与主题",
                 "页码/日期等域文本",
                 "几何与动画",
                 "图片与媒体",
-                "图表文字",
+                "图表内嵌数据表与数值",
             ],
         ),
         DocFormat::Xlsx => (
