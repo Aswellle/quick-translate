@@ -1,7 +1,8 @@
 // PPTX 适配器：按演示文稿关系顺序读取幻灯片 XML，仅写回 <a:t> 文本节点。
-// 除幻灯片外，还翻译演讲者备注正文、母版/版式非占位固定文字、传统/现代批注
-// 与 SmartArt 数据模型文字；主题、形状几何、动画、关系、媒体、批注作者列表
-// 与 SmartArt 绘制缓存等其余部件原样保留。
+// 除幻灯片外，还翻译演讲者备注正文、母版/版式非占位固定文字、传统/现代批注、
+// SmartArt 数据模型文字与图表文字（c:rich 富文本与字符串缓存 c:strCache/c:strLit 的 c:v）；
+// 主题、形状几何、动画、关系、媒体、批注作者列表、SmartArt 绘制缓存与图表内嵌
+// 数据工作簿/公式引用/数值缓存等其余部件原样保留。
 
 use std::collections::{HashMap, HashSet};
 
@@ -41,6 +42,7 @@ enum PptPartKind {
     MasterOrLayout,
     Comment,
     SmartArt,
+    Chart,
 }
 
 #[derive(Default)]
@@ -74,6 +76,17 @@ struct SlideExtractor<'a> {
     dgm_t_depth: usize,
     xml_depth: usize,
     comment_items: Vec<CommentItem>,
+    /// 图表 `<c:rich>` 富文本块深度（0 = 不在富文本块内）。
+    chart_rich_depth: usize,
+    /// 图表字符串缓存块（`c:strCache`/`c:multiLvlStrCache`/`c:strLit`）深度。
+    chart_str_cache_depth: usize,
+    /// 图表系列名块 `<c:tx>` 深度（仅用于覆盖 `<c:tx><c:v>` 字面量系列名）。
+    chart_tx_depth: usize,
+    /// 当前收集中的 `<c:v>` 文本块深度（`c:pt/c:v` 或 `c:tx/c:v`），用于配对 End。
+    chart_v_depth: usize,
+    /// `<c:v>` 内聚合的解码文本与片段（处理实体或分段文本事件）。
+    chart_v_text: String,
+    chart_v_spans: Vec<RawSpan>,
 }
 
 impl<'a> SlideExtractor<'a> {
@@ -91,6 +104,12 @@ impl<'a> SlideExtractor<'a> {
             dgm_t_depth: 0,
             xml_depth: 0,
             comment_items: Vec::new(),
+            chart_rich_depth: 0,
+            chart_str_cache_depth: 0,
+            chart_tx_depth: 0,
+            chart_v_depth: 0,
+            chart_v_text: String::new(),
+            chart_v_spans: Vec::new(),
         }
     }
 
@@ -105,7 +124,7 @@ impl<'a> SlideExtractor<'a> {
                 .sp_stack
                 .last()
                 .is_some_and(|sp| !sp.has_ph && sp.in_tx_body),
-            PptPartKind::Comment | PptPartKind::SmartArt => false,
+            PptPartKind::Comment | PptPartKind::SmartArt | PptPartKind::Chart => false,
         }
     }
 
@@ -249,6 +268,7 @@ impl<'a> SlideExtractor<'a> {
                         }
                         self.handle_drawingml_common(local, self_closing);
                     }
+                    PptPartKind::Chart => self.on_chart_start(local, self_closing),
                 }
             }
             XmlEvent::End { local, .. } => {
@@ -306,6 +326,7 @@ impl<'a> SlideExtractor<'a> {
                             self.end_drawingml_common(local);
                         }
                     }
+                    PptPartKind::Chart => self.on_chart_end(local),
                 }
             }
             XmlEvent::Text { start, end, raw } => {
@@ -314,6 +335,7 @@ impl<'a> SlideExtractor<'a> {
                 }
                 match self.kind {
                     PptPartKind::SmartArt if self.dgm_t_depth == 0 => return Ok(()),
+                    PptPartKind::Chart => self.collect_chart_text(start, end, raw)?,
                     _ => self.collect_t_text(start, end, raw)?,
                 }
             }
@@ -477,6 +499,134 @@ impl<'a> SlideExtractor<'a> {
             _ => {}
         }
     }
+
+    fn on_chart_start(&mut self, local: String, self_closing: bool) {
+        // 不翻译图表缓存中的公式引用（c:f）或数字缓存（c:numCache/c:numLit），
+        // 也不修改 c:formatCode。
+        if !self_closing {
+            match local.as_str() {
+                "rich" => self.chart_rich_depth += 1,
+                "strCache" | "multiLvlStrCache" | "strLit" => self.chart_str_cache_depth += 1,
+                "tx" => self.chart_tx_depth += 1,
+                _ => {}
+            }
+        }
+        if self.chart_rich_depth > 0 {
+            if local == "p" {
+                if !self_closing {
+                    self.paras.push(ParaBuilder {
+                        table: false,
+                        ..Default::default()
+                    });
+                }
+                return;
+            }
+            self.handle_drawingml_common(local, self_closing);
+            return;
+        }
+        if self.chart_v_depth > 0 {
+            if local == "v" && !self_closing {
+                self.chart_v_depth += 1;
+            }
+            return;
+        }
+        // 只采集字符串缓存/字面量或系列名（c:tx）里的 <c:v>；数值缓存 c:numCache
+        // 中的科学计数法（如 "1.2E-5"）含字母 E，不能被误当文本翻译。
+        if local == "v"
+            && !self_closing
+            && (self.chart_str_cache_depth > 0 || self.chart_tx_depth > 0)
+        {
+            self.chart_v_depth = 1;
+            self.chart_v_text.clear();
+            self.chart_v_spans.clear();
+        }
+    }
+
+    fn on_chart_end(&mut self, local: String) {
+        if self.chart_rich_depth > 0 {
+            match local.as_str() {
+                "rich" => {
+                    self.chart_rich_depth -= 1;
+                    return;
+                }
+                "p" => {
+                    if let Some(mut para) = self.paras.pop() {
+                        self.flush_para(&mut para);
+                    }
+                    return;
+                }
+                _ => {
+                    self.end_drawingml_common(local);
+                    return;
+                }
+            }
+        }
+        if local == "v" && self.chart_v_depth > 0 {
+            self.chart_v_depth -= 1;
+            if self.chart_v_depth == 0 {
+                self.flush_chart_v();
+            }
+            return;
+        }
+        match local.as_str() {
+            "strCache" | "multiLvlStrCache" | "strLit" if self.chart_str_cache_depth > 0 => {
+                self.chart_str_cache_depth -= 1;
+            }
+            "tx" if self.chart_tx_depth > 0 => {
+                self.chart_tx_depth -= 1;
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_chart_text(
+        &mut self,
+        start: usize,
+        end: usize,
+        raw: &str,
+    ) -> Result<(), AdapterError> {
+        if self.chart_rich_depth > 0 {
+            self.collect_t_text(start, end, raw)?;
+        } else if self.chart_v_depth > 0 {
+            self.chart_v_text.push_str(&decode_xml_entities(raw)?);
+            self.chart_v_spans.push(RawSpan {
+                start,
+                end,
+                raw: raw.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn flush_chart_v(&mut self) {
+        let text = std::mem::take(&mut self.chart_v_text);
+        let spans = std::mem::take(&mut self.chart_v_spans);
+        let trimmed = split_ws(&text);
+        // 只翻译含字母的文本缓存（系列名、分类名、自定义标签）；纯数字/日期/
+        // 编号轴刻度或空字符串保持原样，避免把坐标轴数值改成中文/乱格式。
+        if trimmed.text.is_empty() || spans.is_empty() {
+            return;
+        }
+        if !trimmed.text.chars().any(|c| c.is_alphabetic()) {
+            return;
+        }
+        // 典型的纯数值格式标签（如 "1,234"、"12.5%"、"2026-01-01"）上面已被
+        // is_alphabetic 排除；纯 CJK/拉丁分类名与系列名均含字母。
+        let id = unit_id("pptx-chart", self.part, self.units.len());
+        self.units.push(TextUnit::new(
+            id,
+            self.units.len(),
+            TextRole::Shape,
+            self.part,
+            trimmed.text,
+            trimmed.leading,
+            trimmed.trailing,
+            TextAnchor::TextSpans {
+                part: self.part.to_string(),
+                spans,
+            },
+        ));
+    }
 }
 
 fn trailing_number(name: &str) -> Option<u32> {
@@ -606,6 +756,18 @@ fn classify_related_part(path: &str) -> Option<PptPartKind> {
     None
 }
 
+/// 图表数据与显示 XML：`ppt/charts/chart<N>.xml`（或 Strict 常见同位置命名），
+/// 排除 `chartStyle*.xml`、`chartColors*.xml`、`colors*.xml`、`style*.xml`。
+fn is_chart_part(path: &str) -> bool {
+    if !path.starts_with("ppt/charts/") || path.contains("/_rels/") || !path.ends_with(".xml") {
+        return false;
+    }
+    let file = path.rsplit('/').next().unwrap_or(path);
+    file.strip_prefix("chart")
+        .and_then(|rest| rest.strip_suffix(".xml"))
+        .is_some_and(|digits| !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()))
+}
+
 fn sorted_part_names(names: Vec<String>) -> Vec<String> {
     let mut numbered: Vec<(u32, String)> = names
         .into_iter()
@@ -720,6 +882,19 @@ fn discover_pptx_parts(
         }
     }
 
+    // 5) 图表：ppt/charts/chart*.xml（仅含数字编号的图表部件）。
+    let mut charts: Vec<String> = existing
+        .iter()
+        .filter(|name| !seen.contains(**name) && is_chart_part(name))
+        .map(|s| (*s).to_string())
+        .collect();
+    charts = sorted_part_names(charts);
+    for path in charts {
+        if seen.insert(path.clone()) {
+            discovered.push((path, PptPartKind::Chart));
+        }
+    }
+
     Ok(discovered)
 }
 
@@ -776,6 +951,12 @@ impl DocumentAdapter for PptxAdapter {
                 "SmartArt 文字已按数据模型翻译；其 drawing 缓存绘制副本保持原样，PowerPoint 打开时会自动刷新，个别预览工具在刷新前可能仍显示缓存旧文字",
             ));
         }
+        if discovered.iter().any(|(_, k)| *k == PptPartKind::Chart) {
+            warnings.push(DocumentWarning::new(
+                "pptx_chart_cache_preserved",
+                "图表标题、系列名与分类标签已按图表缓存文字翻译；内嵌数据表与公式引用保持原样，在 PowerPoint 中执行「编辑数据」后标签可能按数据表刷新",
+            ));
+        }
         if has_vba {
             warnings.push(DocumentWarning::new(
                 "pptx_macros_preserved",
@@ -784,7 +965,7 @@ impl DocumentAdapter for PptxAdapter {
         }
         warnings.push(DocumentWarning::new(
             "pptx_layout_reflow",
-            "翻译幻灯片形状与表格文字、演讲者备注、母版与版式非占位固定文字、批注及 SmartArt 文字；主题、几何、动画、媒体、母版占位提示与图表保持原样，译文过长可能溢出文本框或备注页",
+            "翻译幻灯片形状与表格文字、演讲者备注、母版与版式非占位固定文字、批注、SmartArt 文字及图表文字；主题、几何、动画、媒体、母版占位提示与图表内嵌数据表保持原样，译文过长可能溢出文本框或备注页",
         ));
         let mut caps = base_capabilities(
             "pptx",
@@ -802,13 +983,14 @@ impl DocumentAdapter for PptxAdapter {
             "母版/版式非占位固定文字".to_string(),
             "传统与现代批注及回复".to_string(),
             "SmartArt 文字".to_string(),
+            "图表文字（标题/系列/分类）".to_string(),
         ];
         caps.skipped_parts = vec![
             "母版占位提示文字与主题".to_string(),
             "页码/日期等域文本".to_string(),
             "几何与动画".to_string(),
             "图片与媒体".to_string(),
-            "图表文字".to_string(),
+            "图表内嵌数据表与数值".to_string(),
         ];
         Ok(AdapterAnalysis {
             capabilities: caps,
@@ -1314,5 +1496,116 @@ mod tests {
         assert!(slide_out.contains("严格幻灯片"));
         let reanalyzed = StructuredDocument::analyze(&artifact.bytes, "out.pptx").unwrap();
         assert_eq!(reanalyzed.units[0].source_text, "严格幻灯片");
+    }
+
+    #[test]
+    fn pptx_translates_chart_text_and_preserves_formulas_numbers_and_workbook() {
+        let slide = r#"<p:sld xmlns:p="p" xmlns:a="a" xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree><p:graphicFrame><a:graphic><a:graphicData><c:chart r:id="rId5"/></a:graphicData></a:graphic></p:graphicFrame></p:spTree></p:cSld></p:sld>"#;
+        let chart = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<c:chart>
+<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Quarterly Revenue</a:t></a:r></a:p><a:p><a:r><a:t>Annual Summary</a:t></a:r></a:p></c:rich></c:tx></c:title>
+<c:plotArea><c:barChart><c:ser>
+<c:tx><c:strRef><c:f>Sheet1!$B$1</c:f><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>Alpha Series</c:v></c:pt></c:strCache></c:strRef></c:tx>
+<c:cat><c:strRef><c:f>Sheet1!$A$2:$A$3</c:f><c:strCache><c:ptCount val="2"/><c:pt idx="0"><c:v>North Region</c:v></c:pt><c:pt idx="1"><c:v>South Region</c:v></c:pt></c:strCache></c:strRef></c:cat>
+<c:val><c:numRef><c:f>Sheet1!$B$2:$B$3</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val="3"/><c:pt idx="0"><c:v>10</c:v></c:pt><c:pt idx="1"><c:v>20</c:v></c:pt><c:pt idx="2"><c:v>1.2E-5</c:v></c:pt></c:numCache></c:numRef></c:val>
+</c:ser></c:barChart></c:plotArea>
+<c:legend><c:legendPos val="r"/></c:legend>
+</c:chart>
+<c:externalData r:id="rId1"><c:autoUpdate val="0"/></c:externalData>
+</c:chartSpace>"#;
+        let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart1.xml"/></Relationships>"#;
+        let style_part = b"<cs:chartStyle xmlns:cs=\"http://schemas.microsoft.com/office/drawing/2012/chartStyle\"></cs:chartStyle>";
+        let workbook = b"PK-fake-xlsx-bytes-kept-byte-identical";
+        let bytes = build_pptx(
+            &[("ppt/slides/slide1.xml", slide)],
+            &[
+                ("ppt/slides/_rels/slide1.xml.rels", rels.as_bytes()),
+                ("ppt/charts/chart1.xml", chart.as_bytes()),
+                ("ppt/charts/chartStyle1.xml", style_part),
+                ("ppt/embeddings/Microsoft_Excel_Worksheet1.xlsx", workbook),
+            ],
+        );
+        let doc = StructuredDocument::analyze(&bytes, "chart.pptx").unwrap();
+        let texts: Vec<_> = doc.units.iter().map(|u| u.source_text.as_str()).collect();
+        assert!(texts.contains(&"Quarterly Revenue"), "{texts:?}");
+        assert!(texts.contains(&"Annual Summary"));
+        assert!(texts.contains(&"Alpha Series"));
+        assert!(texts.contains(&"North Region"));
+        assert!(texts.contains(&"South Region"));
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.contains("Sheet1") || *t == "10" || *t == "20" || *t == "1.2E-5"),
+            "公式与数值缓存不得进入翻译单元：{texts:?}"
+        );
+        assert!(doc
+            .manifest
+            .warnings
+            .iter()
+            .any(|w| w.code == "pptx_chart_cache_preserved"));
+
+        let results: Vec<_> = doc
+            .units
+            .iter()
+            .map(|u| UnitResult::done(u, format!("[译] {}", u.source_text)))
+            .collect();
+        let artifact = doc.rebuild(&results).unwrap();
+        let c_out = String::from_utf8(read_part(&artifact.bytes, "ppt/charts/chart1.xml")).unwrap();
+        assert!(c_out.contains("[译] Quarterly Revenue"), "{c_out}");
+        assert!(c_out.contains("[译] Alpha Series"));
+        assert!(c_out.contains("[译] North Region"));
+        assert!(c_out.contains("<c:f>Sheet1!$B$1</c:f>"));
+        assert!(c_out.contains("<c:f>Sheet1!$B$2:$B$3</c:f>"));
+        assert!(c_out.contains("<c:v>10</c:v>") && c_out.contains("<c:v>20</c:v>"));
+        assert!(c_out.contains("<c:v>1.2E-5</c:v>"));
+        assert!(c_out.contains("<c:formatCode>General</c:formatCode>"));
+        assert_eq!(
+            read_part(
+                &artifact.bytes,
+                "ppt/embeddings/Microsoft_Excel_Worksheet1.xlsx"
+            ),
+            workbook
+        );
+        assert_eq!(
+            read_part(&artifact.bytes, "ppt/charts/chartStyle1.xml"),
+            style_part
+        );
+
+        let re = StructuredDocument::analyze(&artifact.bytes, "out.pptx").unwrap();
+        assert_eq!(re.units.len(), doc.units.len());
+        assert!(re
+            .units
+            .iter()
+            .any(|u| u.source_text == "[译] Alpha Series"));
+    }
+
+    #[test]
+    fn pptx_chart_strlit_and_custom_dlbls_translate_numeric_categories_skip() {
+        let chart = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+<c:chart><c:plotArea><c:pieChart><c:ser>
+<c:cat><c:strLit><c:pt idx="0"><c:v>春季</c:v></c:pt><c:pt idx="1"><c:v>2026</c:v></c:pt></c:strLit></c:cat>
+<c:dLbls><c:dLbl><c:idx val="0"/><c:tx><c:rich><a:bodyPr/><a:p><a:r><a:t>Custom label</a:t></a:r></a:p></c:rich></c:tx></c:dLbl></c:dLbls>
+</c:ser></c:pieChart></c:plotArea></c:chart></c:chartSpace>"#;
+        let slide = r#"<p:sld xmlns:p="p" xmlns:a="a"><p:cSld><p:spTree/></p:cSld></p:sld>"#;
+        let bytes = build_pptx(
+            &[("ppt/slides/slide1.xml", slide)],
+            &[("ppt/charts/chart2.xml", chart.as_bytes())],
+        );
+        let doc = StructuredDocument::analyze(&bytes, "pie.pptx").unwrap();
+        let texts: Vec<_> = doc.units.iter().map(|u| u.source_text.as_str()).collect();
+        assert!(texts.contains(&"春季"));
+        assert!(!texts.contains(&"2026"), "纯数字标签不翻译：{texts:?}");
+        assert!(texts.contains(&"Custom label"));
+        let results: Vec<_> = doc
+            .units
+            .iter()
+            .map(|u| UnitResult::done(u, format!("译{}", u.source_text)))
+            .collect();
+        let artifact = doc.rebuild(&results).unwrap();
+        let out = String::from_utf8(read_part(&artifact.bytes, "ppt/charts/chart2.xml")).unwrap();
+        assert!(out.contains("<c:v>译春季</c:v>"));
+        assert!(out.contains("<c:v>2026</c:v>"));
+        assert!(out.contains("译Custom label"));
     }
 }

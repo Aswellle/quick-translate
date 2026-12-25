@@ -1,6 +1,8 @@
 // ODT 适配器：在 content.xml 与 styles.xml 的页眉/页脚中，按 <text:p>/<text:h>
-// 段落聚合文本节点并写回。段落、标题、列表、表格、链接的 XML 标记与
-// 样式/图片/嵌入对象等其它 zip 条目原样保留。
+// 段落聚合文本节点并写回。除正文、表格、列表、链接、页眉页脚外，也翻译
+// 脚注/尾注正文（<text:note-body>）与批注正文（<office:annotation>），插入修订
+// 文字位于正文流中随段落翻译；脚注/尾注编号、批注作者/日期、删除修订的历史原文
+// 与样式/图片/嵌入对象等保持原样。
 
 use std::collections::{HashMap, HashSet};
 
@@ -28,8 +30,6 @@ const CONTENT_PART: &str = "content.xml";
 const STYLES_PART: &str = "styles.xml";
 
 const SKIP_ELEMENTS: &[&str] = &[
-    "note",
-    "annotation",
     "tracked-changes",
     "deletion",
     "index-body",
@@ -45,6 +45,10 @@ const SKIP_ELEMENTS: &[&str] = &[
     "sequence-decl",
 ];
 
+/// 批注（<office:annotation>）内部的作者/日期/姓名首字母元数据标签，仅当处于
+/// 批注内时跳过，避免修改作者与批注时间戳。
+const ANNOTATION_META_ELEMENTS: &[&str] = &["creator", "date", "initials", "creator-initials"];
+
 #[derive(Default)]
 struct ParaBuilder {
     spans: Vec<RawSpan>,
@@ -55,6 +59,10 @@ struct ParaBuilder {
     link: bool,
     header: bool,
     footer: bool,
+    note: bool,
+    /// 段落创建时所在的批注嵌套深度；文本事件只归入深度一致的段落，避免把
+    /// 嵌在外层 <text:p> 里的批注编号/元数据混进正文段落。
+    annotation_depth: usize,
 }
 
 struct OdtExtractor<'a> {
@@ -63,6 +71,10 @@ struct OdtExtractor<'a> {
     units: Vec<TextUnit>,
     warnings: Vec<DocumentWarning>,
     skip_depth: usize,
+    note_body_depth: usize,
+    note_citation_depth: usize,
+    annotation_depth: usize,
+    annotation_meta_depth: usize,
     table_depth: usize,
     list_depth: usize,
     link_depth: usize,
@@ -70,7 +82,7 @@ struct OdtExtractor<'a> {
     footer_depth: usize,
     paras: Vec<ParaBuilder>,
     dropped_frames: usize,
-    dropped_annotations: usize,
+    dropped_tracked_changes: usize,
 }
 
 impl<'a> OdtExtractor<'a> {
@@ -81,6 +93,10 @@ impl<'a> OdtExtractor<'a> {
             units: Vec::new(),
             warnings: Vec::new(),
             skip_depth: 0,
+            note_body_depth: 0,
+            note_citation_depth: 0,
+            annotation_depth: 0,
+            annotation_meta_depth: 0,
             table_depth: 0,
             list_depth: 0,
             link_depth: 0,
@@ -88,7 +104,7 @@ impl<'a> OdtExtractor<'a> {
             footer_depth: 0,
             paras: Vec::new(),
             dropped_frames: 0,
-            dropped_annotations: 0,
+            dropped_tracked_changes: 0,
         }
     }
 
@@ -146,8 +162,8 @@ impl<'a> OdtExtractor<'a> {
                 if SKIP_ELEMENTS.contains(&local.as_str()) {
                     if local == "frame" || local == "drawing" {
                         self.dropped_frames += 1;
-                    } else {
-                        self.dropped_annotations += 1;
+                    } else if local == "tracked-changes" || local == "deletion" {
+                        self.dropped_tracked_changes += 1;
                     }
                     if !self_closing {
                         self.skip_depth += 1;
@@ -155,6 +171,23 @@ impl<'a> OdtExtractor<'a> {
                     return Ok(());
                 }
                 if self.skip_depth > 0 {
+                    return Ok(());
+                }
+                if !self_closing {
+                    match local.as_str() {
+                        "note-body" => self.note_body_depth += 1,
+                        "note-citation" => self.note_citation_depth += 1,
+                        "annotation" => self.annotation_depth += 1,
+                        _ => {}
+                    }
+                }
+                if self.annotation_depth > 0 && ANNOTATION_META_ELEMENTS.contains(&local.as_str()) {
+                    if !self_closing {
+                        self.annotation_meta_depth += 1;
+                    }
+                    return Ok(());
+                }
+                if self.annotation_meta_depth > 0 {
                     return Ok(());
                 }
                 let is_para = local == "p" || local == "h";
@@ -170,12 +203,15 @@ impl<'a> OdtExtractor<'a> {
                                 link: self.link_depth > 0,
                                 header: self.header_depth > 0,
                                 footer: self.footer_depth > 0,
+                                note: self.note_body_depth > 0,
+                                annotation_depth: self.annotation_depth,
                                 ..Default::default()
                             });
                         } else {
                             // 用占位空段落维持 p/h 的栈深度，避免嵌套错位。
                             self.paras.push(ParaBuilder {
                                 heading: false,
+                                annotation_depth: self.annotation_depth,
                                 ..Default::default()
                             });
                         }
@@ -226,6 +262,8 @@ impl<'a> OdtExtractor<'a> {
                             link: para.link,
                             header: para.header,
                             footer: para.footer,
+                            note: para.note,
+                            annotation_depth: para.annotation_depth,
                             ..Default::default()
                         };
                         Self::flush_para(&mut self.units, self.part, para);
@@ -250,6 +288,12 @@ impl<'a> OdtExtractor<'a> {
                 if self.skip_depth > 0 {
                     return Ok(());
                 }
+                if self.annotation_meta_depth > 0 {
+                    if ANNOTATION_META_ELEMENTS.contains(&local.as_str()) {
+                        self.annotation_meta_depth -= 1;
+                    }
+                    return Ok(());
+                }
                 let is_para = local == "p" || local == "h";
                 if is_para {
                     if let Some(mut para) = self.paras.pop() {
@@ -258,6 +302,15 @@ impl<'a> OdtExtractor<'a> {
                     return Ok(());
                 }
                 match local.as_str() {
+                    "note-body" => {
+                        self.note_body_depth = self.note_body_depth.saturating_sub(1);
+                    }
+                    "note-citation" => {
+                        self.note_citation_depth = self.note_citation_depth.saturating_sub(1);
+                    }
+                    "annotation" => {
+                        self.annotation_depth = self.annotation_depth.saturating_sub(1);
+                    }
                     "table" => self.table_depth = self.table_depth.saturating_sub(1),
                     "list" | "list-item" | "list-header" => {
                         self.list_depth = self.list_depth.saturating_sub(1)
@@ -273,12 +326,22 @@ impl<'a> OdtExtractor<'a> {
                 }
             }
             XmlEvent::Text { start, end, raw } => {
-                if self.skip_depth > 0 {
+                if self.skip_depth > 0
+                    || self.note_citation_depth > 0
+                    || self.annotation_meta_depth > 0
+                {
                     return Ok(());
                 }
                 let Some(para) = self.paras.last_mut() else {
                     return Ok(());
                 };
+                // 外层 <text:p> 中嵌入的脚注正文、批注正文（或反之）不混入当前段落；
+                // 脚注编号（note-citation）与批注元数据上面已跳过。
+                if para.annotation_depth != self.annotation_depth
+                    || (self.note_body_depth > 0) != para.note
+                {
+                    return Ok(());
+                }
                 if self.styles_part && self.header_depth == 0 && self.footer_depth == 0 {
                     return Ok(());
                 }
@@ -310,10 +373,10 @@ fn extract_part(
             "文本框、图形与嵌入对象中的内容保持原样，不参与翻译",
         ));
     }
-    if extractor.dropped_annotations > 0 {
+    if extractor.dropped_tracked_changes > 0 {
         warnings.push(DocumentWarning::new(
-            "odt_annotations_preserved",
-            "批注、脚注与修订记录保持原样，不参与翻译",
+            "odt_tracked_changes_preserved",
+            "修订插入文字随正文翻译；修订删除的历史原文与修订记录元数据保持原样，不参与翻译",
         ));
     }
     Ok((extractor.units, warnings))
@@ -504,7 +567,17 @@ mod tests {
         assert!(texts.contains(&"Link text"));
         assert!(texts.contains(&"Header"));
         assert!(texts.contains(&"Footer"));
-        assert!(!texts.iter().any(|t| *t == "Note"));
+        assert!(texts.contains(&"Note"), "脚注正文应参与翻译：{texts:?}");
+        assert!(
+            texts.contains(&"Before"),
+            "脚注正文不得混入外层正文段落：{texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.contains("Before") && t.contains("Note")),
+            "外层正文与脚注应拆分为独立单元：{texts:?}"
+        );
         let results: Vec<_> = doc
             .units
             .iter()
@@ -541,5 +614,128 @@ mod tests {
             zip.finish().unwrap();
         }
         assert!(StructuredDocument::analyze(&buf, "bad.odt").is_err());
+    }
+
+    fn part_bytes(bytes: &[u8], name: &str) -> Vec<u8> {
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut out = Vec::new();
+        std::io::Read::read_to_end(
+            &mut archive.by_name(name).expect("part should exist"),
+            &mut out,
+        )
+        .unwrap();
+        out
+    }
+
+    #[test]
+    fn odt_translates_footnote_endnote_and_comment_bodies_preserving_citations_and_metadata() {
+        let content = r#"<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0"><office:body><office:text>
+<text:p>Intro sentence<text:note text:id="ftn1" text:note-class="footnote"><text:note-citation>1</text:note-citation><text:note-body><text:p>Footnote first para</text:p><text:p>Footnote second para</text:p></text:note-body></text:note> middle<text:note text:id="end1" text:note-class="endnote"><text:note-citation>iv</text:note-citation><text:note-body><text:p>Endnote body text</text:p></text:note-body></text:note> tail.</text:p>
+<text:p>With comment<office:annotation office:name="__Anno_1" dc:creator="Alice Reviewer" dc:date="2026-01-02T03:04:05"><meta:creator-initials>AR</meta:creator-initials><text:p>Comment paragraph one</text:p><text:p>Comment paragraph two</text:p></office:annotation> end.</text:p>
+</office:text></office:body></office:document-content>"#;
+        let bytes = build_odt(&[
+            ("content.xml", content),
+            ("Pictures/keep.png", "PNG-BYTES"),
+            ("settings.xml", "<office:document-settings/>"),
+        ]);
+        let doc = StructuredDocument::analyze(&bytes, "notes.odt").unwrap();
+        let texts: Vec<&str> = doc.units.iter().map(|u| u.source_text.as_str()).collect();
+        for expected in [
+            "Intro sentence middle tail.",
+            "Footnote first para",
+            "Footnote second para",
+            "Endnote body text",
+            "With comment end.",
+            "Comment paragraph one",
+            "Comment paragraph two",
+        ] {
+            assert!(texts.contains(&expected), "缺少单元 {expected}：{texts:?}");
+        }
+        for forbidden in ["1", "iv", "Alice Reviewer", "2026-01-02T03:04:05", "AR"] {
+            assert!(
+                !texts.contains(&forbidden),
+                "编号或批注元数据不得进入翻译单元：{forbidden} in {texts:?}"
+            );
+        }
+
+        let results: Vec<_> = doc
+            .units
+            .iter()
+            .map(|u| UnitResult::done(u, format!("[译] {}", u.source_text)))
+            .collect();
+        let artifact = doc.rebuild(&results).unwrap();
+        assert_eq!(
+            part_bytes(&artifact.bytes, "Pictures/keep.png"),
+            b"PNG-BYTES".to_vec()
+        );
+        assert_eq!(
+            part_bytes(&artifact.bytes, "settings.xml"),
+            b"<office:document-settings/>".to_vec()
+        );
+        let out_xml = String::from_utf8(part_bytes(&artifact.bytes, "content.xml")).unwrap();
+        assert!(out_xml.contains("<text:note-citation>1</text:note-citation>"));
+        assert!(out_xml.contains("<text:note-citation>iv</text:note-citation>"));
+        assert!(out_xml.contains("dc:creator=\"Alice Reviewer\""));
+        assert!(out_xml.contains("<text:note-body><text:p>[译] Footnote first para</text:p>"));
+        assert!(out_xml.contains("dc:date=\"2026-01-02T03:04:05\""));
+
+        let re = StructuredDocument::analyze(&artifact.bytes, "out.odt").unwrap();
+        assert_eq!(re.units.len(), doc.units.len());
+        assert!(re
+            .units
+            .iter()
+            .any(|u| u.source_text == "[译] Comment paragraph one"));
+        assert!(re
+            .units
+            .iter()
+            .any(|u| u.source_text == "[译] Footnote second para"));
+    }
+
+    #[test]
+    fn odt_translates_inserted_revisions_and_preserves_deletions_with_warning() {
+        let content = r#"<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:xml="http://www.w3.org/XML/1998/namespace"><office:body><office:text>
+<text:tracked-changes><text:changed-region xml:id="r1"><text:insertion><office:change-info><dc:creator>Rev Author</dc:creator><dc:date>2026-03-01T08:00:00</dc:date></office:change-info></text:insertion></text:changed-region><text:changed-region xml:id="r2"><text:deletion><office:change-info><dc:creator>Rev Author</dc:creator><dc:date>2026-03-01T08:01:00</dc:date></office:change-info><text:p text:style-name="Standard">Deleted historical words</text:p></text:deletion></text:changed-region></text:tracked-changes>
+<text:p>Start <text:change-start text:change-id="r1"/>inserted phrase here<text:change-end text:change-id="r1"/> middle <text:change text:change-id="r2"/> tail.</text:p>
+<text:change-start text:change-id="r1"/><text:p>Inline inserted paragraph</text:p><text:change-end text:change-id="r1"/>
+</office:text></office:body></office:document-content>"#;
+        let bytes = build_odt(&[("content.xml", content)]);
+        let doc = StructuredDocument::analyze(&bytes, "rev.odt").unwrap();
+        assert!(doc
+            .manifest
+            .warnings
+            .iter()
+            .any(|w| w.code == "odt_tracked_changes_preserved"));
+        let texts: Vec<&str> = doc.units.iter().map(|u| u.source_text.as_str()).collect();
+        assert!(
+            texts.iter().any(|t| t.contains("inserted phrase here")),
+            "{texts:?}"
+        );
+        assert!(
+            texts.contains(&"Inline inserted paragraph"),
+            "插入修订块内段落应翻译：{texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("Deleted historical words")),
+            "删除修订历史原文不得翻译：{texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("Rev Author")),
+            "修订作者不得进入翻译单元：{texts:?}"
+        );
+
+        let results: Vec<_> = doc
+            .units
+            .iter()
+            .map(|u| UnitResult::done(u, format!("[译] {}", u.source_text)))
+            .collect();
+        let artifact = doc.rebuild(&results).unwrap();
+        let out_xml = String::from_utf8(part_bytes(&artifact.bytes, "content.xml")).unwrap();
+        assert!(out_xml.contains("<text:deletion>"));
+        assert!(out_xml.contains(">Deleted historical words</text:p>"));
+        assert!(out_xml.contains("<dc:creator>Rev Author</dc:creator>"));
+        assert!(out_xml.contains("<text:change-start text:change-id="));
+
+        let re = StructuredDocument::analyze(&artifact.bytes, "rev-out.odt").unwrap();
+        assert_eq!(re.units.len(), doc.units.len());
     }
 }
