@@ -29,6 +29,7 @@ python tools/perf-corpus/generate_perf_corpus.py [输出目录]
 | `reject_over_20k_units.docx` | 20,050 段（> 20,000 单元上限） | analyze 阶段明确报错并提示拆分 |
 | `reject_over_2m_chars.txt` | ~2.12M 字符、4,166 段 | analyze 阶段按字符上限明确拒绝 |
 | `text_30mb_over_2m_chars.txt` | 30 MB 纯文本（45,459 段） | analyze 阶段按 20,000 段上限明确拒绝 |
+| `near_32mb_scan_mixed.pdf` | ~31 MB：2 页文本（160 行）+ 5 页 1650×1300 RGB 扫描式图像（每页 ~6.4 MB 图像流） | analyze 提取文本页、保留图像流；rebuild 与重分析通过（接近 32 MiB 上限的混合扫描件） |
 
 ## 配套测量工具
 
