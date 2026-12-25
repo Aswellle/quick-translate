@@ -719,4 +719,77 @@ mod tests {
             "从故障恢复必须记录恢复时刻"
         );
     }
+
+    /// 真实 SQLITE_FULL（磁盘写满）故障：用 `PRAGMA max_page_count` 把
+    /// 内存库页数上限压到当前页数，超大正文写入必然触发原生写满错误。
+    /// 历史写入失败时存储状态必须上报 Degraded + 稳定错误码；释放空间后
+    /// 的下一个任务要能写入成功并把状态带回 Healthy。
+    #[tokio::test]
+    async fn storage_full_reports_degraded_then_recovers() {
+        let db = migrated_db();
+        let history = Arc::new(HistoryRepository::new(
+            crate::infra::database::Db::available(db.clone()),
+        ));
+        let cache = Arc::new(TranslationCache::new(
+            crate::infra::database::Db::available(db.clone()),
+        ));
+        let runtime = test_runtime();
+
+        {
+            let conn = db.try_lock().unwrap();
+            let pages: i64 = conn
+                .query_row("PRAGMA page_count", [], |r| r.get(0))
+                .unwrap();
+            conn.execute_batch(&format!("PRAGMA max_page_count = {}", pages))
+                .unwrap();
+        }
+
+        // 256K 字符的多字节正文远超当前库剩余空闲页 → 历史与缓存写入都失败
+        let mut big = job("full");
+        big.record.source_text = "源".repeat(256 * 1024);
+        big.record.translated_text = "译".repeat(256 * 1024);
+        big.cache_entry.source_text = "缓存源".repeat(64 * 1024);
+        big.cache_entry.translated_text = "缓存译".repeat(64 * 1024);
+        assert!(
+            !process(&history, &cache, &runtime, big).await,
+            "SQLITE_FULL 下历史写入失败必须返回 false"
+        );
+
+        let storage = runtime.snapshot().storage;
+        assert_eq!(
+            storage.state,
+            ComponentState::Degraded,
+            "写盘失败必须上报存储降级"
+        );
+        assert_eq!(
+            storage.last_error_code.as_deref(),
+            Some("HISTORY_WRITE_FAILED")
+        );
+
+        // 写满期间数据库仍完整，失败记录未落库；释放空间后恢复。
+        {
+            let conn = db.try_lock().unwrap();
+            let integrity: String = conn
+                .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(integrity, "ok");
+            conn.execute_batch("PRAGMA max_page_count = 100000;")
+                .unwrap();
+        }
+
+        assert!(
+            process(&history, &cache, &runtime, job("recovered")).await,
+            "释放空间后写入应成功"
+        );
+        let storage = runtime.snapshot().storage;
+        assert_eq!(storage.state, ComponentState::Healthy, "恢复后必须回到健康");
+        assert!(storage.last_recovery_at_ms.is_some());
+
+        let rows = history.query(&HistoryQuery::default()).await.unwrap();
+        assert!(rows.iter().any(|r| r.source_text == "recovered"));
+        assert!(
+            !rows.iter().any(|r| r.source_text.starts_with("源源")),
+            "写满期间失败的超大记录不得残留"
+        );
+    }
 }
