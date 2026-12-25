@@ -10,6 +10,7 @@
 // 暂停可续传、失败段可单独重试」。把文稿塞进 coordinator 会让两种语义
 // 互相污染，因此文稿任务有独立的任务身份与代际。
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -545,11 +546,18 @@ pub struct DocumentJob {
     /// 导入源文件路径（仅用于导出时防止覆盖源文件；不向前端回传）。
     pub source_path: Option<std::path::PathBuf>,
     // ── 增量计数缓存：避免每次快照/next_pending_index 全表 O(N) 扫描 ──
-    // 大文档上限 20,000 段，若每次快照遍历全部段，单段 3 次事件会使调度总成本
+    // 大文档可达数万段，若每次快照遍历全部段，单段事件会使调度总成本
     // 变成 O(N²)（2 万段实测 release 纯状态机耗时 >3s）。
     translatable_count: usize,
     done_count: usize,
     failed_count: usize,
+    /// 已完成（Done）分段按实际来源计数（如 `deepl` / `cache` / `none`）。
+    /// 成功段永不重译，只会单调增加，不会漂移。
+    provider_counts: BTreeMap<String, usize>,
+    /// 当前失败段按错误码计数（仅 Failed 段；成功或重试重置时同步扣减）。
+    error_counts: BTreeMap<String, usize>,
+    /// 本次任务参照的主力翻译源 id（用于把结果归入「主力源 / 备用源 / 本地缓存 / 无需翻译」）。
+    primary_provider: Option<String>,
     /// 单调推进的待办游标，配合 `pending_rescan` 在取消/重试后回扫一次。
     pending_cursor: usize,
     pending_rescan: bool,
@@ -584,6 +592,9 @@ impl DocumentJob {
             translatable_count,
             done_count: 0,
             failed_count: 0,
+            provider_counts: BTreeMap::new(),
+            error_counts: BTreeMap::new(),
+            primary_provider: None,
             pending_cursor: 0,
             pending_rescan: false,
             cached_warnings: Vec::new(),
@@ -633,6 +644,73 @@ impl DocumentJob {
     /// 失败段数。
     pub fn failed_segments(&self) -> usize {
         self.failed_count
+    }
+
+    /// 记录本次任务的主力翻译源（用于快照归类）。
+    pub fn set_primary_provider(&mut self, provider: Option<String>) {
+        self.primary_provider = provider;
+    }
+
+    /// 当前参照的主力翻译源。
+    pub fn primary_provider(&self) -> Option<&str> {
+        self.primary_provider.as_deref()
+    }
+
+    fn bump_provider_count(&mut self, provider: &str, delta: isize) {
+        if delta >= 0 {
+            *self
+                .provider_counts
+                .entry(provider.to_string())
+                .or_insert(0) += delta as usize;
+        } else if let Some(entry) = self.provider_counts.get_mut(provider) {
+            *entry = entry.saturating_sub((-delta) as usize);
+            if *entry == 0 {
+                self.provider_counts.remove(provider);
+            }
+        }
+    }
+
+    fn bump_error_count(&mut self, code: &str, delta: isize) {
+        if delta >= 0 {
+            *self.error_counts.entry(code.to_string()).or_insert(0) += delta as usize;
+        } else if let Some(entry) = self.error_counts.get_mut(code) {
+            *entry = entry.saturating_sub((-delta) as usize);
+            if *entry == 0 {
+                self.error_counts.remove(code);
+            }
+        }
+    }
+
+    /// 各翻译来源的完成段数（按段数降序、同数按名称升序，稳定可测）。
+    pub fn provider_distribution(&self) -> Vec<ProviderCount> {
+        let mut items: Vec<ProviderCount> = self
+            .provider_counts
+            .iter()
+            .map(|(provider, count)| ProviderCount {
+                provider: provider.clone(),
+                count: *count,
+            })
+            .collect();
+        items.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| a.provider.cmp(&b.provider))
+        });
+        items
+    }
+
+    /// 失败原因聚合计数（按段数降序、同数按错误码升序）。
+    pub fn error_distribution(&self) -> Vec<SegmentErrorCount> {
+        let mut items: Vec<SegmentErrorCount> = self
+            .error_counts
+            .iter()
+            .map(|(code, count)| SegmentErrorCount {
+                code: code.clone(),
+                count: *count,
+            })
+            .collect();
+        items.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.code.cmp(&b.code)));
+        items
     }
 
     /// 进度百分比（0..=100）。分母只算可翻译段，Preserve 段不计入分母。
@@ -690,6 +768,7 @@ impl DocumentJob {
             .iter()
             .filter(|s| s.status == SegmentStatus::Failed)
             .count();
+        self.error_counts.clear();
         self.pending_rescan = true;
     }
 
@@ -743,15 +822,21 @@ impl DocumentJob {
             return false;
         }
         let was_failed = seg.status == SegmentStatus::Failed;
+        let prev_error = seg.error_code.clone();
         seg.status = SegmentStatus::Done;
         seg.translated_text = Some(translated);
         seg.error_code = None;
         seg.provider = provider;
         if seg.spec.kind == SegmentKind::Translate {
             self.done_count += 1;
+            let bucket = seg.provider.clone().unwrap_or_default();
+            self.bump_provider_count(&bucket, 1);
         }
         if was_failed {
             self.failed_count = self.failed_count.saturating_sub(1);
+            if let Some(code) = prev_error {
+                self.bump_error_count(&code, -1);
+            }
         }
         self.bump_revision();
         true
@@ -765,11 +850,19 @@ impl DocumentJob {
         if seg.status.counts_as_done() {
             return false;
         }
-        let was_failed = seg.status == SegmentStatus::Failed;
+        let prev_error = seg.error_code.clone();
         seg.status = SegmentStatus::Failed;
-        seg.error_code = Some(code);
-        if !was_failed {
-            self.failed_count += 1;
+        seg.error_code = Some(code.clone());
+        match prev_error {
+            Some(prev) if prev != code => {
+                self.bump_error_count(&prev, -1);
+                self.bump_error_count(&code, 1);
+            }
+            Some(_) => {}
+            None => {
+                self.failed_count += 1;
+                self.bump_error_count(&code, 1);
+            }
         }
         self.bump_revision();
         true
@@ -961,8 +1054,25 @@ impl DocumentJob {
                 .map(|s| s.manifest.capabilities.supports_same_format_export)
                 .unwrap_or(false),
             warnings: self.cached_warnings.clone(),
+            primary_provider: self.primary_provider.clone(),
+            providers: self.provider_distribution(),
+            error_reasons: self.error_distribution(),
         }
     }
+}
+
+/// 单个翻译来源的已完成段数（`provider` 为 `"cache"` 表示本地缓存回退，`"none"` 表示无需翻译）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProviderCount {
+    pub provider: String,
+    pub count: usize,
+}
+
+/// 单个失败原因（`AppError::error_code`）的段数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SegmentErrorCount {
+    pub code: String,
+    pub count: usize,
 }
 
 /// 下发给前端的任务进度快照。
@@ -987,6 +1097,12 @@ pub struct JobSnapshot {
     pub supports_same_format_export: bool,
     /// 导入时确定的已知版式限制提示。
     pub warnings: Vec<crate::domain::document_adapter::DocumentWarning>,
+    /// 本次任务参照的主力翻译源 id（未运行过为 None）。
+    pub primary_provider: Option<String>,
+    /// 已完成段按来源分布（增量维护，桶数不超过翻译源数量级，快照为 O(1)）。
+    pub providers: Vec<ProviderCount>,
+    /// 失败段按错误码聚合（不含原文）。
+    pub error_reasons: Vec<SegmentErrorCount>,
 }
 
 #[cfg(test)]
@@ -1490,5 +1606,113 @@ mod tests {
         job.mark_running();
         job.settle();
         assert_eq!(job.state, JobState::Completed);
+    }
+
+    #[test]
+    fn provider_and_error_distributions_track_lifecycle_without_drift() {
+        let mut job = sample_job();
+        job.set_primary_provider(Some("deepl".to_string()));
+        job.mark_running();
+
+        assert!(job.mark_segment_done(0, "甲".into(), Some("deepl".into())));
+        assert!(job.mark_segment_done(1, "乙".into(), Some("cache".into())));
+        assert!(job.mark_segment_failed(2, "TIMEOUT".into()));
+
+        let snap = job.snapshot();
+        assert_eq!(snap.primary_provider.as_deref(), Some("deepl"));
+        assert_eq!(
+            snap.providers,
+            vec![
+                ProviderCount {
+                    provider: "cache".into(),
+                    count: 1,
+                },
+                ProviderCount {
+                    provider: "deepl".into(),
+                    count: 1,
+                },
+            ]
+        );
+        assert_eq!(
+            snap.error_reasons,
+            vec![SegmentErrorCount {
+                code: "TIMEOUT".into(),
+                count: 1,
+            }]
+        );
+
+        // 成功段不可重译或重复失败：provider 与 error 计数均不变
+        assert!(!job.mark_segment_done(0, "覆盖".into(), Some("baidu".into())));
+        assert!(!job.mark_segment_failed(0, "TIMEOUT".into()));
+        assert_eq!(job.snapshot().providers.len(), 2);
+
+        // 同一失败段重复标记不同错误码：失败总数仍为 1，原因桶替换
+        assert!(job.mark_segment_failed(2, "NETWORK_ERROR".into()));
+        let snap = job.snapshot();
+        assert_eq!(snap.failed, 1);
+        assert_eq!(
+            snap.error_reasons,
+            vec![SegmentErrorCount {
+                code: "NETWORK_ERROR".into(),
+                count: 1,
+            }]
+        );
+
+        // retry_failed 重置失败段后：error_reasons 清空，重试成功后计入新 provider
+        job.recount_after_retry_reset();
+        for seg in job.segments.iter_mut() {
+            if seg.status == SegmentStatus::Failed {
+                seg.status = SegmentStatus::Pending;
+                seg.error_code = None;
+                seg.provider = None;
+            }
+        }
+        assert!(job.snapshot().error_reasons.is_empty());
+        job.mark_segment_done(2, "丙".into(), Some("tencent".into()));
+        let snap = job.snapshot();
+        assert_eq!(
+            snap.providers,
+            vec![
+                ProviderCount {
+                    provider: "cache".into(),
+                    count: 1,
+                },
+                ProviderCount {
+                    provider: "deepl".into(),
+                    count: 1,
+                },
+                ProviderCount {
+                    provider: "tencent".into(),
+                    count: 1,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn mark_done_from_failed_moves_error_bucket_to_provider_bucket() {
+        let specs = (0..2)
+            .map(|i| SegmentSpec {
+                kind: SegmentKind::Translate,
+                text: format!("段{i}"),
+            })
+            .collect();
+        let mut job = DocumentJob::new("j".into(), "a.txt".into(), "en".into(), None, specs);
+        assert!(job.mark_segment_failed(0, "RATE_LIMIT".into()));
+        assert_eq!(job.failed_segments(), 1);
+        assert_eq!(job.snapshot().error_reasons[0].count, 1);
+
+        // 直接进入 mark_segment_done（如测试或恢复路径）：须同时扣减 failed 与 error_counts
+        assert!(job.mark_segment_done(0, "ok".into(), Some("none".into())));
+        let snap = job.snapshot();
+        assert_eq!(snap.failed, 0);
+        assert!(snap.error_reasons.is_empty());
+        assert_eq!(
+            snap.providers,
+            vec![ProviderCount {
+                provider: "none".into(),
+                count: 1,
+            }]
+        );
     }
 }

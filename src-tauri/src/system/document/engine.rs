@@ -67,6 +67,10 @@ impl EngineSegmentTranslator {
 
 #[async_trait::async_trait]
 impl SegmentTranslator for EngineSegmentTranslator {
+    async fn primary_provider(&self) -> Option<String> {
+        Some(self.state.translator.active_provider_id().await)
+    }
+
     async fn translate_segment(
         &self,
         text: &str,
@@ -107,6 +111,14 @@ impl SegmentTranslator for EngineSegmentTranslator {
                 translated: result.translated_text,
                 provider: Some(result.provider),
             }),
+            Err(AppError::SameLanguage { .. }) => {
+                // 与剪贴板路径一致：原文已是目标语言属于正常结果而非失败，
+                // 原样保留并标记 provider="none"（前端显示「无需翻译」）。
+                Ok(SegmentOutcome {
+                    translated: text.to_string(),
+                    provider: Some("none".to_string()),
+                })
+            }
             Err(e) => {
                 // 离线缓存回退：只对 AllProvidersFailed 生效（与两条既有路径一致）
                 if should_fall_back_to_cache(&e) {

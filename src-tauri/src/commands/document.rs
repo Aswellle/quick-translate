@@ -449,6 +449,7 @@ pub struct SegmentViewDto {
     pub source_text: String,
     pub translated_text: Option<String>,
     pub error_code: Option<String>,
+    pub provider: Option<String>,
 }
 
 /// 取分段视图。
@@ -480,6 +481,7 @@ pub async fn get_document_segments(
             source_text: v.source_text,
             translated_text: v.translated_text,
             error_code: v.error_code,
+            provider: v.provider,
         })
         .collect())
 }

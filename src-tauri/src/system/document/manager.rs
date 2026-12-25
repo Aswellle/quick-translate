@@ -43,6 +43,12 @@ pub trait SegmentTranslator: Send + Sync {
         target_lang: &str,
         source_lang: Option<&str>,
     ) -> Result<SegmentOutcome, AppError>;
+
+    /// 当前配置的主力翻译源 id（用于把非主力源的成功结果标为降级）。
+    /// 测试替身默认返回 None（快照不归主力/降级，按 provider 原值展示）。
+    async fn primary_provider(&self) -> Option<String> {
+        None
+    }
 }
 
 /// 文稿任务对外事件。
@@ -150,6 +156,7 @@ impl JobHandle {
                 source_text: seg.spec.text.clone(),
                 translated_text: seg.translated_text.clone(),
                 error_code: seg.error_code.clone(),
+                provider: seg.provider.clone(),
             })
             .collect()
     }
@@ -232,6 +239,7 @@ pub struct SegmentView {
     pub source_text: String,
     pub translated_text: Option<String>,
     pub error_code: Option<String>,
+    pub provider: Option<String>,
 }
 
 fn status_name(s: SegmentStatus) -> String {
@@ -478,6 +486,7 @@ impl DocumentJobManager {
 
             // 写回结果
             {
+                let primary_provider = translator.primary_provider().await;
                 let mut rt = handle.runtime.lock().await;
                 // 取消后到达的结果必须丢弃（不写入、不推进进度）
                 if rt.cancel.is_cancelled() {
@@ -486,6 +495,9 @@ impl DocumentJobManager {
                     drop(rt);
                     self.emit(JobEvent::Finished(snap));
                     return;
+                }
+                if primary_provider.is_some() {
+                    rt.job.set_primary_provider(primary_provider);
                 }
                 match outcome {
                     Ok(SegmentOutcome {
@@ -522,6 +534,7 @@ impl DocumentJobManager {
                 if seg.status == SegmentStatus::Failed {
                     seg.status = SegmentStatus::Pending;
                     seg.error_code = None;
+                    seg.provider = None;
                     any = true;
                 }
             }
@@ -1110,5 +1123,114 @@ mod tests {
         assert!(mgr.remove(&id).await);
         assert!(mgr.get(&id).await.is_none());
         assert!(!mgr.remove(&id).await);
+    }
+
+    #[tokio::test]
+    async fn snapshots_and_segment_views_expose_source_and_fallback_distribution() {
+        struct MixedTranslator {
+            calls: AtomicUsize,
+            fail_third_once: AtomicBool,
+            primary: Option<String>,
+        }
+        #[async_trait::async_trait]
+        impl SegmentTranslator for MixedTranslator {
+            async fn primary_provider(&self) -> Option<String> {
+                self.primary.clone()
+            }
+
+            async fn translate_segment(
+                &self,
+                text: &str,
+                _target_lang: &str,
+                _source_lang: Option<&str>,
+            ) -> Result<SegmentOutcome, AppError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if text == "段0" {
+                    Ok(SegmentOutcome {
+                        translated: format!("D:{}", text),
+                        provider: Some("deepl".to_string()),
+                    })
+                } else if text == "段1" {
+                    Ok(SegmentOutcome {
+                        translated: format!("G:{}", text),
+                        provider: Some("google".to_string()),
+                    })
+                } else if text == "段2" {
+                    Ok(SegmentOutcome {
+                        translated: format!("C:{}", text),
+                        provider: Some("cache".to_string()),
+                    })
+                } else if text == "段3" {
+                    if self.fail_third_once.swap(false, Ordering::SeqCst) {
+                        Err(AppError::Timeout { timeout_secs: 3 })
+                    } else {
+                        Ok(SegmentOutcome {
+                            translated: text.to_string(),
+                            provider: Some("none".to_string()),
+                        })
+                    }
+                } else {
+                    Ok(SegmentOutcome {
+                        translated: format!("D:{}", text),
+                        provider: Some("deepl".to_string()),
+                    })
+                }
+            }
+        }
+
+        let (sink, _events) = collect_sink();
+        let mgr = DocumentJobManager::new(sink);
+        let handle = mgr.register(job_with(5)).await;
+        let translator = Arc::new(MixedTranslator {
+            calls: AtomicUsize::new(0),
+            fail_third_once: AtomicBool::new(true),
+            primary: Some("deepl".to_string()),
+        });
+
+        mgr.run_job(handle.clone(), translator.clone()).await;
+        let snap = handle.snapshot().await;
+        assert_eq!(snap.state, JobState::Partial);
+        assert_eq!(snap.primary_provider.as_deref(), Some("deepl"));
+        assert_eq!(snap.done, 4);
+        assert_eq!(snap.failed, 1);
+        assert!(snap
+            .providers
+            .iter()
+            .any(|p| p.provider == "cache" && p.count == 1));
+        assert!(snap
+            .providers
+            .iter()
+            .any(|p| p.provider == "google" && p.count == 1));
+        assert!(snap
+            .providers
+            .iter()
+            .any(|p| p.provider == "deepl" && p.count == 2));
+        assert_eq!(snap.error_reasons.len(), 1);
+        assert_eq!(snap.error_reasons[0].code, "TIMEOUT");
+        assert_eq!(snap.error_reasons[0].count, 1);
+
+        let views = handle.segment_views().await;
+        assert_eq!(views[0].provider.as_deref(), Some("deepl"));
+        assert_eq!(views[1].provider.as_deref(), Some("google"));
+        assert_eq!(views[2].provider.as_deref(), Some("cache"));
+        assert_eq!(views[3].provider, None);
+        assert_eq!(views[3].status, "failed");
+        assert_eq!(views[4].status, "done");
+
+        // 重试失败段后按无需翻译（原文保留）成功，分布同步迁移
+        assert!(mgr.retry_failed(&handle).await);
+        mgr.run_job(handle.clone(), translator).await;
+        let after = handle.snapshot().await;
+        assert_eq!(after.state, JobState::Completed);
+        assert_eq!(after.failed, 0);
+        assert!(after.error_reasons.is_empty());
+        assert!(after
+            .providers
+            .iter()
+            .any(|p| p.provider == "none" && p.count == 1));
+        assert!(after
+            .providers
+            .iter()
+            .any(|p| p.provider == "deepl" && p.count == 2));
     }
 }

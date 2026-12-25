@@ -731,6 +731,11 @@ impl TranslationEngine {
         Ok(())
     }
 
+    /// 当前配置的主力翻译源 id（文稿任务据此区分主力源与降级备用源）。
+    pub async fn active_provider_id(&self) -> String {
+        self.active_provider_id.read().await.clone()
+    }
+
     pub async fn list_providers(&self) -> Vec<ProviderInfo> {
         self.providers
             .read()
