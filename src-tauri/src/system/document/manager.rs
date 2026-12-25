@@ -1233,4 +1233,166 @@ mod tests {
             .iter()
             .any(|p| p.provider == "deepl" && p.count == 2));
     }
+
+    #[tokio::test]
+    async fn long_docx_above_twenty_thousand_units_runs_in_groups_and_exports_once() {
+        use crate::domain::document_adapter::StructuredDocument;
+        use std::io::{Read, Write};
+
+        // 构造 25,000 个段落的真实 DOCX（对应 NIST 级别数百页文档规模）。
+        let mut xml = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+        );
+        for i in 0..25_000 {
+            xml.push_str(&format!(
+                "<w:p><w:r><w:t>Source paragraph {i:05}</w:t></w:r></w:p>"
+            ));
+        }
+        xml.push_str("</w:body></w:document>");
+
+        let mut buf = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("[Content_Types].xml", opts).unwrap();
+            zip.write_all(b"<Types/>").unwrap();
+            zip.start_file("word/document.xml", opts).unwrap();
+            zip.write_all(xml.as_bytes()).unwrap();
+            zip.finish().unwrap();
+        }
+
+        let structured = std::sync::Arc::new(
+            StructuredDocument::analyze(&buf, "long.docx").expect("25,000 单元必须可分析"),
+        );
+        assert_eq!(structured.units.len(), 25_000);
+        let specs: Vec<crate::domain::document::SegmentSpec> = structured
+            .units
+            .iter()
+            .map(|u| crate::domain::document::SegmentSpec {
+                kind: crate::domain::document::SegmentKind::Translate,
+                text: u.source_text.clone(),
+            })
+            .collect();
+        let job = DocumentJob::new_structured(
+            "long-docx".to_string(),
+            "long.docx".to_string(),
+            "zh".to_string(),
+            None,
+            specs,
+            structured,
+            None,
+        );
+
+        let (sink, _events) = collect_sink();
+        let mgr = DocumentJobManager::new(sink);
+
+        struct GroupAwareTranslator {
+            calls: AtomicUsize,
+            pause_at: usize,
+            handle: tokio::sync::OnceCell<Arc<JobHandle>>,
+        }
+        #[async_trait::async_trait]
+        impl SegmentTranslator for GroupAwareTranslator {
+            async fn primary_provider(&self) -> Option<String> {
+                Some("deepl".to_string())
+            }
+
+            async fn translate_segment(
+                &self,
+                text: &str,
+                _t: &str,
+                _s: Option<&str>,
+            ) -> Result<SegmentOutcome, AppError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                // 第 2 组（下标 2000..）前 40 段走备用源降级、随后 30 段走缓存回退
+                let provider = if (2_000..2_040).contains(&n) {
+                    "google"
+                } else if (2_040..2_070).contains(&n) {
+                    "cache"
+                } else {
+                    "deepl"
+                };
+                // 在第 2 组内请求一次暂停：暂停在当前段边界生效
+                if n + 1 == self.pause_at {
+                    if let Some(h) = self.handle.get() {
+                        h.pause().await;
+                    }
+                }
+                tokio::task::yield_now().await;
+                Ok(SegmentOutcome {
+                    translated: format!("[译]{text}"),
+                    provider: Some(provider.to_string()),
+                })
+            }
+        }
+
+        let handle = mgr.register(job).await;
+        let translator = Arc::new(GroupAwareTranslator {
+            calls: AtomicUsize::new(0),
+            pause_at: 2_100,
+            handle: {
+                let c = tokio::sync::OnceCell::new();
+                let _ = c.set(handle.clone());
+                c
+            },
+        });
+
+        mgr.run_job(handle.clone(), translator.clone()).await;
+        let paused = handle.snapshot().await;
+        assert_eq!(paused.state, JobState::Paused, "第 2 组内应触发暂停");
+        assert_eq!(paused.group_index, 2, "当前组应停留在第 2 组");
+        assert_eq!(paused.group_count, 13, "25,000 段按 2,000 段/组应为 13 组");
+        assert_eq!(
+            paused.done, 2_100,
+            "已完成的段包含第 1 组 2000 段与第 2 组 100 段"
+        );
+
+        // 恢复并跑完剩余分段
+        assert!(handle.resume().await);
+        mgr.run_job(handle.clone(), translator).await;
+
+        let finished = handle.snapshot().await;
+        assert_eq!(finished.state, JobState::Completed);
+        assert_eq!(finished.done, 25_000);
+        assert_eq!(finished.progress, 100);
+        assert!(finished
+            .providers
+            .iter()
+            .any(|p| p.provider == "google" && p.count == 40));
+        assert!(finished
+            .providers
+            .iter()
+            .any(|p| p.provider == "cache" && p.count == 30));
+        assert!(finished
+            .providers
+            .iter()
+            .any(|p| p.provider == "deepl" && p.count == 24_930));
+
+        // 一次性按锚点重建并自校验：首尾段以及降级/缓存段全部写回
+        let artifact = handle
+            .build_structured_export()
+            .await
+            .expect("structured job")
+            .expect("export artifact");
+        assert_eq!(artifact.stats.translated_units, 25_000);
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&artifact.bytes)).unwrap();
+        let mut rebuilt_xml = String::new();
+        archive
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut rebuilt_xml)
+            .unwrap();
+        assert!(rebuilt_xml.contains("[译]Source paragraph 00000"));
+        assert!(rebuilt_xml.contains("[译]Source paragraph 02020"));
+        assert!(rebuilt_xml.contains("[译]Source paragraph 02050"));
+        assert!(rebuilt_xml.contains("[译]Source paragraph 24999"));
+        // 对导出结果重新分析，25,000 个单元仍全部有效且顺序未变
+        let reanalyzed =
+            StructuredDocument::analyze(&artifact.bytes, "out.docx").expect("导出后可重分析");
+        assert_eq!(reanalyzed.units.len(), 25_000);
+        assert_eq!(
+            reanalyzed.units[24_999].source_text,
+            "[译]Source paragraph 24999"
+        );
+    }
 }
