@@ -91,6 +91,13 @@ pub enum TextAnchor {
     /// 单个文件或容器条目内的一个或多个原始文本片段。
     /// 重建时译文写入第一个片段，其余片段清空（用于聚合同一段落内的多个 run）。
     TextSpans { part: String, spans: Vec<RawSpan> },
+    /// 同一文本在文档中存在的多份等价副本（如 OOXML `mc:AlternateContent`
+    /// 的 Choice 与 Fallback 分支中的文本框）。每一组 spans 是一个副本；
+    /// 重建时把同一份译文写回每一组的首个片段，其余片段清空，保证双分支一致。
+    MultiSpans {
+        part: String,
+        groups: Vec<Vec<RawSpan>>,
+    },
     /// PDF 文本对象锚点（由 PDF 适配器解释）。同一行的多个文本显示
     /// 操作聚合成一个单元：译文写入第一个操作，其余操作清空。
     Pdf {
@@ -722,12 +729,13 @@ fn format_parts(format: DocFormat) -> (&'static [&'static str], &'static [&'stat
                 "页眉页脚",
                 "脚注与尾注",
                 "批注与批注回复",
+                "文本框文字",
             ],
             &[
                 "域代码与页码/序号域结果",
                 "修订删除/移出内容",
                 "内容控件占位提示",
-                "文本框/图形",
+                "纯图形/嵌入对象（非文本框）",
                 "样式与图片",
             ],
         ),

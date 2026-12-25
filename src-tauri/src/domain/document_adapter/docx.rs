@@ -1,6 +1,8 @@
-// DOCX 适配器：只修改 word/document.xml、页眉/页脚、脚注/尾注与批注 XML 中的 <w:t> 文本。
-// 段落内多个 run 的 <w:t> 合并为一个翻译单元，译文写入首个 <w:t>，
-// 其余 <w:t> 清空；未修改的 OOXML 部件、关系、样式、图片、批注扩展元数据原样保留。
+// DOCX 适配器：修改 word/document.xml、页眉/页脚、脚注/尾注、批注 XML 以及文本框
+// （<w:txbxContent>）中的 <w:t> 文本。段落内多个 run 的 <w:t> 合并为一个翻译单元，
+// 译文写入首个 <w:t>，其余 <w:t> 清空；mc:AlternateContent 中 Choice 与 Fallback
+// 的等价文本框副本共用同一译文；未修改的 OOXML 部件、关系、样式、图片、图形几何
+// 与批注扩展元数据原样保留。
 
 use std::collections::{HashMap, HashSet};
 
@@ -25,11 +27,6 @@ const MAIN_PART: &str = "word/document.xml";
 
 const SKIP_ELEMENTS: &[&str] = &[
     "delText",
-    "txbxContent",
-    "drawing",
-    "pict",
-    "object",
-    "AlternateContent",
     "docPart",
     "del",
     "moveFrom",
@@ -39,6 +36,9 @@ const SKIP_ELEMENTS: &[&str] = &[
     "footnoteReference",
     "endnoteReference",
 ];
+
+/// 绘图/图形容器：其中的非文本框子树仍忽略，但包裹的 <w:txbxContent> 参与翻译。
+const DRAWING_CONTAINERS: &[&str] = &["drawing", "pict", "object"];
 
 // 结果随页码、章节号、序号或时间自动变化的域：域结果 <w:t> 不送入翻译，
 // 避免把目录页码或页眉页码数字改写、或与相邻标题拼成一个翻译单元。
@@ -127,6 +127,24 @@ struct SdtFrame {
     in_pr: bool,
 }
 
+struct ParaFrame {
+    para: ParaBuilder,
+    in_textbox: bool,
+}
+
+struct TextBoxFrame {
+    prev_ignored: usize,
+    start_para: usize,
+}
+
+#[derive(Default)]
+struct AcFrame {
+    /// mc:Choice 分支内文本框单元的区间（[start, end)）。
+    choice_range: Option<(usize, usize)>,
+    branch: u8,
+    branch_start_unit: usize,
+}
+
 struct DocxExtractor<'a> {
     part: &'a str,
     header: bool,
@@ -144,8 +162,11 @@ struct DocxExtractor<'a> {
     placeholder_controls: usize,
     table_depth: usize,
     link_depth: usize,
-    paras: Vec<ParaBuilder>,
-    dropped_text_boxes: usize,
+    paras: Vec<ParaFrame>,
+    /// 位于绘图/图形容器内、但不属于 txbxContent 子树的元素嵌套深度。
+    ignored_elems: usize,
+    txbx_stack: Vec<TextBoxFrame>,
+    ac_stack: Vec<AcFrame>,
     field_codes: usize,
     deleted: usize,
 }
@@ -170,14 +191,25 @@ impl<'a> DocxExtractor<'a> {
             table_depth: 0,
             link_depth: 0,
             paras: Vec::new(),
-            dropped_text_boxes: 0,
+            ignored_elems: 0,
+            txbx_stack: Vec::new(),
+            ac_stack: Vec::new(),
             field_codes: 0,
             deleted: 0,
         }
     }
 
     fn paragraph_allowed(&self) -> bool {
-        self.mode != PartMode::Comments || self.comment_depth > 0
+        (self.mode != PartMode::Comments || self.comment_depth > 0)
+            && self.skip_depth == 0
+            && self.ignored_elems == 0
+            && (self.ac_stack.is_empty() || !self.txbx_stack.is_empty())
+    }
+
+    fn split_plain_para(&mut self) {
+        if self.ignored_elems == 0 {
+            self.split_current_para();
+        }
     }
 
     /// 当前位置是否处于不翻译的域区域（域代码区、页码/序号类域结果区、
@@ -204,33 +236,35 @@ impl<'a> DocxExtractor<'a> {
     /// 在域结果或换页/制表边界切分当前段落聚合，避免被跳过的数字结果把前后
     /// 两段文字拼成一个翻译单元。保留原段落的角色属性。
     fn split_current_para(&mut self) {
-        if self
-            .paras
-            .last()
-            .map(|p| p.spans.is_empty())
-            .unwrap_or(true)
-        {
+        let Some(cur) = self.paras.last() else {
+            return;
+        };
+        if cur.para.spans.is_empty() {
             return;
         }
-        let (heading, list, table, link) = {
-            let cur = self.paras.last().unwrap();
-            (cur.heading, cur.list, cur.table, cur.link)
-        };
-        if let Some(mut para) = self.paras.pop() {
-            Self::flush_para(
-                &mut self.units,
-                self.part,
-                self.header,
-                self.footer,
-                &mut para,
-            );
-        }
-        self.paras.push(ParaBuilder {
-            heading,
-            list,
-            table,
-            link,
-            ..Default::default()
+        let heading = cur.para.heading;
+        let list = cur.para.list;
+        let table = cur.para.table;
+        let link = cur.para.link;
+        let in_textbox = cur.in_textbox;
+        let mut popped = self.paras.pop().unwrap().para;
+        Self::flush_para(
+            &mut self.units,
+            self.part,
+            self.header,
+            self.footer,
+            &mut popped,
+            in_textbox,
+        );
+        self.paras.push(ParaFrame {
+            para: ParaBuilder {
+                heading,
+                list,
+                table,
+                link,
+                ..Default::default()
+            },
+            in_textbox,
         });
     }
 
@@ -273,6 +307,7 @@ impl<'a> DocxExtractor<'a> {
         header: bool,
         footer: bool,
         para: &mut ParaBuilder,
+        in_textbox: bool,
     ) {
         if para.spans.is_empty() {
             para.text.clear();
@@ -284,7 +319,9 @@ impl<'a> DocxExtractor<'a> {
             para.text.clear();
             return;
         }
-        let role = if para.heading {
+        let role = if in_textbox {
+            TextRole::Shape
+        } else if para.heading {
             TextRole::Heading
         } else if para.link {
             TextRole::Link
@@ -418,12 +455,41 @@ impl<'a> DocxExtractor<'a> {
                     }
                 }
 
+                // mc:AlternateContent：跟踪 Choice / Fallback 双分支，仅翻译其
+                // 文本框（txbxContent）文字，非文本框内容保持忽略。
+                if local == "AlternateContent" {
+                    if !self_closing {
+                        self.split_plain_para();
+                        self.ac_stack.push(AcFrame {
+                            branch_start_unit: self.units.len(),
+                            ..Default::default()
+                        });
+                    }
+                    return Ok(());
+                }
+                if local == "Choice" && !self_closing {
+                    if let Some(ac) = self.ac_stack.last_mut() {
+                        if ac.branch == 0 {
+                            ac.branch = 1;
+                            ac.branch_start_unit = self.units.len();
+                        }
+                    }
+                    return Ok(());
+                }
+                if local == "Fallback" && !self_closing {
+                    if let Some(ac) = self.ac_stack.last_mut() {
+                        if ac.branch == 1 {
+                            ac.choice_range = Some((ac.branch_start_unit, self.units.len()));
+                            ac.branch = 2;
+                            ac.branch_start_unit = self.units.len();
+                        }
+                    }
+                    return Ok(());
+                }
+
                 if SKIP_ELEMENTS.contains(&local.as_str()) {
                     if local == "delText" || local == "del" {
                         self.deleted += 1;
-                    }
-                    if local == "txbxContent" {
-                        self.dropped_text_boxes += 1;
                     }
                     if !self_closing {
                         self.skip_depth += 1;
@@ -431,6 +497,30 @@ impl<'a> DocxExtractor<'a> {
                     return Ok(());
                 }
                 if self.skip_depth > 0 {
+                    return Ok(());
+                }
+                if local == "txbxContent" {
+                    self.split_plain_para();
+                    if !self_closing {
+                        let prev_ignored = self.ignored_elems;
+                        self.txbx_stack.push(TextBoxFrame {
+                            prev_ignored,
+                            start_para: self.paras.len(),
+                        });
+                        self.ignored_elems = 0;
+                    }
+                    return Ok(());
+                }
+                if DRAWING_CONTAINERS.contains(&local.as_str()) {
+                    if !self_closing {
+                        self.ignored_elems = self.ignored_elems.saturating_add(1);
+                    }
+                    return Ok(());
+                }
+                if self.ignored_elems > 0 {
+                    if !self_closing {
+                        self.ignored_elems += 1;
+                    }
                     return Ok(());
                 }
                 // w:ins 与 w:moveTo 显式不在跳过列表中：修订插入和移入的正文
@@ -460,27 +550,30 @@ impl<'a> DocxExtractor<'a> {
                         frame.after_tab = false;
                     }
                     if !self_closing && self.paragraph_allowed() {
-                        self.paras.push(ParaBuilder {
-                            table: self.table_depth > 0,
-                            ..Default::default()
+                        self.paras.push(ParaFrame {
+                            para: ParaBuilder {
+                                table: self.table_depth > 0,
+                                ..Default::default()
+                            },
+                            in_textbox: !self.txbx_stack.is_empty(),
                         });
                     }
                     return Ok(());
                 }
                 match local.as_str() {
                     "pStyle" => {
-                        if let Some(para) = self.paras.last_mut() {
+                        if let Some(frame) = self.paras.last_mut() {
                             if let Some(v) = attr_value(&attrs, "val") {
                                 let lower = v.to_ascii_lowercase();
                                 if lower.starts_with("heading") || lower == "title" {
-                                    para.heading = true;
+                                    frame.para.heading = true;
                                 }
                             }
                         }
                     }
                     "numPr" => {
-                        if let Some(para) = self.paras.last_mut() {
-                            para.list = true;
+                        if let Some(frame) = self.paras.last_mut() {
+                            frame.para.list = true;
                         }
                     }
                     "tbl" => {
@@ -489,8 +582,8 @@ impl<'a> DocxExtractor<'a> {
                         }
                     }
                     "hyperlink" => {
-                        if let Some(para) = self.paras.last_mut() {
-                            para.link = true;
+                        if let Some(frame) = self.paras.last_mut() {
+                            frame.para.link = true;
                         }
                         if !self_closing {
                             self.link_depth += 1;
@@ -498,8 +591,8 @@ impl<'a> DocxExtractor<'a> {
                     }
                     "t" => {
                         if !self_closing && !self.field_text_suppressed() {
-                            if let Some(para) = self.paras.last_mut() {
-                                para.in_t = true;
+                            if let Some(frame) = self.paras.last_mut() {
+                                frame.para.in_t = true;
                             }
                         }
                     }
@@ -519,13 +612,13 @@ impl<'a> DocxExtractor<'a> {
                         }
                         // 段落内的换行/制表符保留原标签，在此切分翻译单元，
                         // 避免把译文整体挪到换行符之前。
-                        if let Some(para) = self.paras.last_mut() {
-                            if !para.spans.is_empty() {
+                        if let Some(frame) = self.paras.last_mut() {
+                            if !frame.para.spans.is_empty() {
                                 let mut fresh = ParaBuilder {
-                                    heading: para.heading,
-                                    list: para.list,
-                                    table: para.table,
-                                    link: para.link,
+                                    heading: frame.para.heading,
+                                    list: frame.para.list,
+                                    table: frame.para.table,
+                                    link: frame.para.link,
                                     ..Default::default()
                                 };
                                 Self::flush_para(
@@ -533,13 +626,10 @@ impl<'a> DocxExtractor<'a> {
                                     self.part,
                                     self.header,
                                     self.footer,
-                                    para,
+                                    &mut frame.para,
+                                    frame.in_textbox,
                                 );
-                                std::mem::swap(para, &mut fresh);
-                                para.heading = fresh.heading;
-                                para.list = fresh.list;
-                                para.table = fresh.table;
-                                para.link = fresh.link;
+                                std::mem::swap(&mut frame.para, &mut fresh);
                             }
                         }
                     }
@@ -581,6 +671,37 @@ impl<'a> DocxExtractor<'a> {
                 if self.skip_depth > 0 {
                     return Ok(());
                 }
+                if local == "txbxContent" {
+                    self.close_textbox();
+                    self.split_plain_para();
+                    return Ok(());
+                }
+                if local == "AlternateContent" {
+                    if let Some(ac) = self.ac_stack.pop() {
+                        let fallback_range = if ac.branch == 2 {
+                            Some((ac.branch_start_unit, self.units.len()))
+                        } else {
+                            None
+                        };
+                        self.merge_alternate_content_textboxes(ac.choice_range, fallback_range);
+                    }
+                    self.split_plain_para();
+                    return Ok(());
+                }
+                if local == "Choice" || local == "Fallback" {
+                    return Ok(());
+                }
+                if DRAWING_CONTAINERS.contains(&local.as_str()) {
+                    if self.ignored_elems > 0 {
+                        self.ignored_elems -= 1;
+                    }
+                    self.split_plain_para();
+                    return Ok(());
+                }
+                if self.ignored_elems > 0 {
+                    self.ignored_elems -= 1;
+                    return Ok(());
+                }
                 if local == "fldSimple" {
                     if let Some(pos) = self.field_stack.iter().rposition(|f| f.simple) {
                         self.field_stack.truncate(pos);
@@ -589,21 +710,22 @@ impl<'a> DocxExtractor<'a> {
                     return Ok(());
                 }
                 if local == "p" {
-                    if let Some(mut para) = self.paras.pop() {
+                    if let Some(mut frame) = self.paras.pop() {
                         Self::flush_para(
                             &mut self.units,
                             self.part,
                             self.header,
                             self.footer,
-                            &mut para,
+                            &mut frame.para,
+                            frame.in_textbox,
                         );
                     }
                     return Ok(());
                 }
                 match local.as_str() {
                     "t" => {
-                        if let Some(para) = self.paras.last_mut() {
-                            para.in_t = false;
+                        if let Some(frame) = self.paras.last_mut() {
+                            frame.para.in_t = false;
                         }
                     }
                     "tbl" => {
@@ -632,23 +754,101 @@ impl<'a> DocxExtractor<'a> {
                 if self.skip_depth > 0 || self.field_text_suppressed() {
                     return Ok(());
                 }
-                let in_t = self.paras.last().map(|p| p.in_t).unwrap_or(false);
+                let in_t = self.paras.last().map(|f| f.para.in_t).unwrap_or(false);
                 if !in_t {
                     return Ok(());
                 }
                 let decoded = decode_xml_entities(raw)?;
-                if let Some(para) = self.paras.last_mut() {
-                    para.spans.push(RawSpan {
+                if let Some(frame) = self.paras.last_mut() {
+                    frame.para.spans.push(RawSpan {
                         start,
                         end,
                         raw: raw.to_string(),
                     });
-                    para.text.push_str(&decoded);
+                    frame.para.text.push_str(&decoded);
                 }
             }
             XmlEvent::CData { .. } => {}
         }
         Ok(())
+    }
+
+    fn close_textbox(&mut self) {
+        let Some(tb) = self.txbx_stack.pop() else {
+            return;
+        };
+        while self.paras.len() > tb.start_para {
+            if let Some(mut frame) = self.paras.pop() {
+                Self::flush_para(
+                    &mut self.units,
+                    self.part,
+                    self.header,
+                    self.footer,
+                    &mut frame.para,
+                    true,
+                );
+            }
+        }
+        self.ignored_elems = tb.prev_ignored;
+    }
+
+    /// 把同一 mc:AlternateContent 下 Choice 与 Fallback 的等价文本框单元合并为
+    /// MultiSpans 单元（同一份译文写回两份副本）。区间内的单元只会来自文本框
+    /// 段落（非文本框内容在 paragraph_allowed / ignored_elems 中被排除）。
+    /// 仅当两份副本单元数相同且对应原文完全一致时按序合并，否则各自独立翻译。
+    fn merge_alternate_content_textboxes(
+        &mut self,
+        choice: Option<(usize, usize)>,
+        fallback: Option<(usize, usize)>,
+    ) {
+        let (Some((cs, ce)), Some((fs, fe))) = (choice, fallback) else {
+            return;
+        };
+        if cs >= ce || ce > fs || fs >= fe || fe > self.units.len() {
+            return;
+        }
+        let choice_items = self.units[cs..ce].to_vec();
+        let fallback_items = self.units[fs..fe].to_vec();
+        if choice_items.is_empty() || choice_items.len() != fallback_items.len() {
+            return;
+        }
+        for (cu, fu) in choice_items.iter().zip(fallback_items.iter()) {
+            let both_spans = matches!(
+                (&cu.anchor, &fu.anchor),
+                (TextAnchor::TextSpans { .. }, TextAnchor::TextSpans { .. })
+            );
+            if !both_spans
+                || cu.source_text != fu.source_text
+                || cu.leading_ws != fu.leading_ws
+                || cu.trailing_ws != fu.trailing_ws
+            {
+                return;
+            }
+        }
+        let mut merged = Vec::with_capacity(choice_items.len());
+        for (cu, fu) in choice_items.iter().zip(fallback_items.iter()) {
+            let TextAnchor::TextSpans { spans: c_spans, .. } = &cu.anchor else {
+                continue;
+            };
+            let TextAnchor::TextSpans { spans: f_spans, .. } = &fu.anchor else {
+                continue;
+            };
+            merged.push(TextUnit::new(
+                cu.id.clone(),
+                cs + merged.len(),
+                cu.role.clone(),
+                &cu.part,
+                cu.source_text.clone(),
+                cu.leading_ws.clone(),
+                cu.trailing_ws.clone(),
+                TextAnchor::MultiSpans {
+                    part: cu.part.clone(),
+                    groups: vec![c_spans.clone(), f_spans.clone()],
+                },
+            ));
+        }
+        self.units.truncate(cs);
+        self.units.extend(merged);
     }
 }
 
@@ -712,12 +912,6 @@ fn extract_part(
     let mut extractor = DocxExtractor::new(part, header, footer, mode);
     scan_xml(xml, |event| extractor.on_event(event))?;
     let mut warnings = extractor.warnings;
-    if extractor.dropped_text_boxes > 0 {
-        warnings.push(DocumentWarning::new(
-            "docx_textbox_preserved",
-            "文本框/图形中的文字保持原样，不参与翻译",
-        ));
-    }
     if extractor.field_codes > 0 {
         warnings.push(DocumentWarning::new(
             "docx_fields_preserved",
@@ -782,12 +976,13 @@ impl DocumentAdapter for DocxAdapter {
             "页眉页脚".to_string(),
             "脚注与尾注".to_string(),
             "批注与批注回复".to_string(),
+            "文本框文字".to_string(),
         ];
         caps.skipped_parts = vec![
             "域代码与页码/序号域结果".to_string(),
             "修订删除/移出内容".to_string(),
             "内容控件占位提示".to_string(),
-            "文本框/图形".to_string(),
+            "纯图形/嵌入对象（非文本框）".to_string(),
             "样式与图片".to_string(),
         ];
         if parts.iter().any(|p| p.path.ends_with("vbaProject.bin")) {
@@ -798,7 +993,7 @@ impl DocumentAdapter for DocxAdapter {
         }
         warnings.push(DocumentWarning::new(
             "docx_reflow",
-            "译文长度变化可能引起换行与分页变化；复杂桌面排版请用 Office 打开核对",
+            "译文长度变化可能引起换行与分页变化；文本框内的长译文也可能超出文本框尺寸，请用 Office 打开核对",
         ));
         Ok(AdapterAnalysis {
             capabilities: caps,
@@ -882,23 +1077,57 @@ pub(super) fn group_patches(
         let Some(translated) = translation else {
             continue;
         };
-        let TextAnchor::TextSpans { part, spans } = &unit.anchor else {
-            return Err(AdapterError::InvalidAnchor(
-                "XML 文本单元锚点类型错误".to_string(),
-            ));
-        };
-        if spans.is_empty() {
-            return Err(AdapterError::InvalidAnchor(format!(
-                "单元 {} 缺少文本片段",
-                unit.id
-            )));
-        }
         let escaped = escape_xml_text(&single_line(translated));
-        let mut repls = vec![String::new(); spans.len()];
-        repls[0] = format!("{}{}{}", unit.leading_ws, escaped, unit.trailing_ws);
-        let entry = per_part.entry(part.clone()).or_default();
-        entry.0.extend(spans.iter().cloned());
-        entry.1.extend(repls);
+        match &unit.anchor {
+            TextAnchor::TextSpans { part, spans } => {
+                if spans.is_empty() {
+                    return Err(AdapterError::InvalidAnchor(format!(
+                        "单元 {} 缺少文本片段",
+                        unit.id
+                    )));
+                }
+                let mut repls = vec![String::new(); spans.len()];
+                repls[0] = format!("{}{}{}", unit.leading_ws, escaped, unit.trailing_ws);
+                let entry = per_part.entry(part.clone()).or_default();
+                entry.0.extend(spans.iter().cloned());
+                entry.1.extend(repls);
+            }
+            TextAnchor::MultiSpans { part, groups } => {
+                if groups.is_empty() || groups.iter().any(|g| g.is_empty()) {
+                    return Err(AdapterError::InvalidAnchor(format!(
+                        "单元 {} 的副本片段组为空",
+                        unit.id
+                    )));
+                }
+                let entry = per_part.entry(part.clone()).or_default();
+                for group in groups {
+                    let mut repls = vec![String::new(); group.len()];
+                    repls[0] = format!("{}{}{}", unit.leading_ws, escaped, unit.trailing_ws);
+                    entry.0.extend(group.iter().cloned());
+                    entry.1.extend(repls);
+                }
+            }
+            _ => {
+                return Err(AdapterError::InvalidAnchor(
+                    "XML 文本单元锚点类型错误".to_string(),
+                ));
+            }
+        }
+    }
+    // 文本框副本（AlternateContent Choice/Fallback）在 XML 字节位置与提取顺序
+    // 不完全一致；各单元 span 互不重叠，按起始字节升序排序后统一应用。
+    for (spans, repls) in per_part.values_mut() {
+        let mut pairs: Vec<(usize, RawSpan, String)> = std::mem::take(spans)
+            .into_iter()
+            .zip(std::mem::take(repls))
+            .enumerate()
+            .map(|(i, (s, r))| (i, s, r))
+            .collect();
+        pairs.sort_by_key(|(seq, s, _)| (s.start, *seq));
+        for (_, s, r) in pairs {
+            spans.push(s);
+            repls.push(r);
+        }
     }
     Ok(per_part)
 }
@@ -1302,5 +1531,158 @@ mod tests {
         assert!(out_xml.contains("严格文本"));
         let reanalyzed = StructuredDocument::analyze(&artifact.bytes, "out.docx").unwrap();
         assert_eq!(reanalyzed.units[0].source_text, "严格文本");
+    }
+
+    #[test]
+    fn docx_translates_vml_and_drawingml_textboxes_and_keeps_geometry() {
+        let document = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+<w:body>
+<w:p><w:r><w:t>Before box</w:t></w:r></w:p>
+<w:p><w:r><w:pict><v:shape id="s1" style="position:absolute;width:200pt;height:60pt"><v:textbox><w:txbxContent>
+<w:p><w:r><w:t>VML box </w:t></w:r><w:r><w:t>paragraph one.</w:t></w:r></w:p>
+<w:p><w:r><w:t>Second line in box</w:t></w:r></w:p>
+</w:txbxContent></v:textbox></v:shape></w:pict></w:r></w:p>
+<w:p><w:r><w:t>After box</w:t></w:r></w:p>
+<w:p><w:drawing><wp:inline><a:graphic><a:graphicData><wps:wsp><wps:txbx><w:txbxContent><w:p><w:r><w:t>DrawingML inline box</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:p>
+</w:body></w:document>"#;
+        let bytes = build_docx(&[("word/document.xml", document.as_bytes())]);
+        let doc = StructuredDocument::analyze(&bytes, "boxes.docx").unwrap();
+        let texts: Vec<_> = doc.units.iter().map(|u| u.source_text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Before box",
+                "VML box paragraph one.",
+                "Second line in box",
+                "After box",
+                "DrawingML inline box",
+            ]
+        );
+        assert!(
+            !doc.manifest
+                .warnings
+                .iter()
+                .any(|w| w.code == "docx_textbox_preserved"),
+            "文本框已翻译后不应再报 docx_textbox_preserved"
+        );
+        assert!(doc
+            .manifest
+            .capabilities
+            .supported_parts
+            .iter()
+            .any(|p| p == "文本框文字"));
+
+        let results: Vec<_> = doc
+            .units
+            .iter()
+            .map(|u| UnitResult::done(u, format!("译{}", u.source_text)))
+            .collect();
+        let artifact = doc.rebuild(&results).unwrap();
+        let mut archive =
+            zip::ZipArchive::new(std::io::Cursor::new(artifact.bytes.as_slice())).unwrap();
+        let mut xml = String::new();
+        std::io::Read::read_to_string(&mut archive.by_name("word/document.xml").unwrap(), &mut xml)
+            .unwrap();
+        assert!(xml.contains("译VML box paragraph one."));
+        assert!(xml.contains("译Second line in box"));
+        assert!(xml.contains("译DrawingML inline box"));
+        assert!(xml.contains("译Before box") && xml.contains("译After box"));
+        assert!(xml.contains(r#"style="position:absolute;width:200pt;height:60pt""#));
+        assert!(xml.contains("<w:t>译VML box paragraph one.</w:t>"));
+
+        let re = StructuredDocument::analyze(&artifact.bytes, "out.docx").unwrap();
+        assert_eq!(re.units.len(), doc.units.len());
+    }
+
+    #[test]
+    fn docx_alternate_content_choice_and_fallback_share_one_translation() {
+        let document = r##"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+<w:body>
+<w:p><w:r><w:t>Lead paragraph</w:t></w:r><mc:AlternateContent>
+<mc:Choice Requires="wps"><w:drawing><wps:wsp><wps:txbx><w:txbxContent><w:p><w:r><w:t>Box alpha title</w:t></w:r></w:p><w:p><w:r><w:t>Box alpha body</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></w:drawing></mc:Choice>
+<mc:Fallback><w:pict><v:shape id="s1"><v:textbox><w:txbxContent><w:p><w:r><w:t>Box alpha title</w:t></w:r></w:p><w:p><w:r><w:t>Box alpha body</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback>
+</mc:AlternateContent><w:r><w:t>Tail paragraph</w:t></w:r></w:p>
+</w:body></w:document>"##;
+        let bytes = build_docx(&[("word/document.xml", document.as_bytes())]);
+        let doc = StructuredDocument::analyze(&bytes, "ac.docx").unwrap();
+        let texts: Vec<_> = doc.units.iter().map(|u| u.source_text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Lead paragraph",
+                "Box alpha title",
+                "Box alpha body",
+                "Tail paragraph"
+            ]
+        );
+        let results = vec![
+            UnitResult::done(&doc.units[0], "导语"),
+            UnitResult::done(&doc.units[1], "标题译文"),
+            UnitResult::done(&doc.units[2], "正文译文"),
+            UnitResult::done(&doc.units[3], "结尾"),
+        ];
+        let artifact = doc.rebuild(&results).unwrap();
+        let mut archive =
+            zip::ZipArchive::new(std::io::Cursor::new(artifact.bytes.as_slice())).unwrap();
+        let mut xml = String::new();
+        std::io::Read::read_to_string(&mut archive.by_name("word/document.xml").unwrap(), &mut xml)
+            .unwrap();
+        assert_eq!(xml.matches("标题译文").count(), 2, "{xml}");
+        assert_eq!(xml.matches("正文译文").count(), 2, "{xml}");
+        assert_eq!(xml.matches("标题译文").count(), 2);
+        let re = StructuredDocument::analyze(&artifact.bytes, "out.docx").unwrap();
+        let re_texts: Vec<_> = re.units.iter().map(|u| u.source_text.as_str()).collect();
+        assert_eq!(re_texts, vec!["导语", "标题译文", "正文译文", "结尾"]);
+    }
+
+    #[test]
+    fn docx_alternate_content_mismatched_fallback_keeps_independent_units() {
+        let document = r##"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+<w:body>
+<w:p><mc:AlternateContent>
+<mc:Choice Requires="wps"><w:drawing><wps:wsp><wps:txbx><w:txbxContent><w:p><w:r><w:t>Primary branch text</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></w:drawing></mc:Choice>
+<mc:Fallback><w:pict><v:shape id="s1"><v:textbox><w:txbxContent><w:p><w:r><w:t>Different legacy text</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback>
+</mc:AlternateContent></w:p>
+</w:body></w:document>"##;
+        let bytes = build_docx(&[("word/document.xml", document.as_bytes())]);
+        let doc = StructuredDocument::analyze(&bytes, "ac_diff.docx").unwrap();
+        let texts: Vec<_> = doc.units.iter().map(|u| u.source_text.as_str()).collect();
+        assert_eq!(texts, vec!["Primary branch text", "Different legacy text"]);
+        let results = vec![
+            UnitResult::done(&doc.units[0], "主分支译文"),
+            UnitResult::done(&doc.units[1], "兼容分支译文"),
+        ];
+        let artifact = doc.rebuild(&results).unwrap();
+        let re = StructuredDocument::analyze(&artifact.bytes, "out.docx").unwrap();
+        let re_texts: Vec<_> = re.units.iter().map(|u| u.source_text.as_str()).collect();
+        assert_eq!(re_texts, vec!["主分支译文", "兼容分支译文"]);
+    }
+
+    #[test]
+    fn docx_header_textbox_is_translated_without_geometry_change() {
+        let document = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Main body</w:t></w:r></w:p></w:body></w:document>"#;
+        let header = r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:v="urn:schemas-microsoft-com:vml"><w:p><w:r><w:t>Header plain</w:t></w:r><w:r><w:pict><v:rect style="width:100pt"><v:textbox><w:txbxContent><w:p><w:r><w:t>Header banner text</w:t></w:r></w:p></w:txbxContent></v:textbox></v:rect></w:pict></w:r></w:p></w:hdr>"#;
+        let bytes = build_docx(&[
+            ("word/document.xml", document.as_bytes()),
+            ("word/header1.xml", header.as_bytes()),
+        ]);
+        let doc = StructuredDocument::analyze(&bytes, "h.docx").unwrap();
+        let texts: Vec<_> = doc.units.iter().map(|u| u.source_text.as_str()).collect();
+        assert!(texts.contains(&"Header plain"));
+        assert!(texts.contains(&"Header banner text"));
+        assert!(texts.contains(&"Main body"));
+        let results: Vec<_> = doc
+            .units
+            .iter()
+            .map(|u| UnitResult::done(u, format!("[T] {}", u.source_text)))
+            .collect();
+        let artifact = doc.rebuild(&results).unwrap();
+        let re = StructuredDocument::analyze(&artifact.bytes, "out.docx").unwrap();
+        let re_texts: Vec<_> = re.units.iter().map(|u| u.source_text.as_str()).collect();
+        assert!(re_texts.iter().any(|t| t.contains("Header banner text")));
+        assert!(re_texts.iter().any(|t| t.contains("Header plain")));
     }
 }
