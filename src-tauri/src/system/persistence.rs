@@ -111,7 +111,7 @@ impl PersistenceWriter {
 
     /// 测试专用：没有 Tauri 应用上下文，不广播 history-changed。
     #[cfg(test)]
-    fn spawn_without_events(
+    pub(crate) fn spawn_without_events(
         history: Arc<HistoryRepository>,
         cache: Arc<TranslationCache>,
         runtime: Arc<RuntimeStatus>,

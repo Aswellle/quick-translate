@@ -52,8 +52,10 @@ fn resolve_explicit_target_lang(t: String) -> Result<String, AppError> {
 }
 
 /// 前端手动触发翻译
-/// 用于：设置面板的"测试翻译"按钮
-/// 注意：返回值直接给前端，不通过 event
+/// 用于：设置面板的"测试翻译"按钮与文本翻译工作区。
+/// 注意：返回值直接给前端，不通过 event。
+/// `no_history` 为 true 时本次翻译不写入历史、不写入缓存、不覆盖「上一次翻译」，
+/// 离线回退读取既有缓存也不刷新 LRU 命中记录（工作区「不存历史」开关）。
 #[tauri::command]
 pub async fn translate_text(
     state: State<'_, AppState>,
@@ -61,6 +63,26 @@ pub async fn translate_text(
     target_lang: Option<String>,
     source_lang: Option<String>,
     force: Option<bool>,
+    no_history: Option<bool>,
+) -> Result<TranslationResult, AppError> {
+    translate_text_inner(
+        &state,
+        text,
+        target_lang,
+        source_lang,
+        force,
+        no_history.unwrap_or(false),
+    )
+    .await
+}
+
+pub(crate) async fn translate_text_inner(
+    state: &AppState,
+    text: String,
+    target_lang: Option<String>,
+    source_lang: Option<String>,
+    force: Option<bool>,
+    no_history: bool,
 ) -> Result<TranslationResult, AppError> {
     // 参数验证
     let text = text.trim().to_string();
@@ -150,13 +172,16 @@ pub async fn translate_text(
             .unwrap_or_else(|| "zh".to_string()),
     };
 
-    // 记为「上一次翻译」，供快捷键重试（存实际发送的截断后文本）
-    state.coordinator.remember_text(&text_to_translate);
+    // 记为「上一次翻译」，供快捷键重试（存实际发送的截断后文本）。
+    // 「不存历史」模式下不覆盖上一次记录，避免快捷键重试把本次私密原文发出去。
+    if !no_history {
+        state.coordinator.remember_text(&text_to_translate);
+    }
 
     // 术语表：仅在「开启 + 当前翻译源是 DeepL + 显式源语言 + 该语言对有
     // 条目」时同步并应用。同步失败返回 None（翻译继续，不假装生效）。
     let applied_glossary = crate::system::glossary_sync::prepare_deepl_glossary(
-        &state,
+        state,
         source_lang.as_deref(),
         &target,
     )
@@ -215,7 +240,7 @@ pub async fn translate_text(
     if let (Err(AppError::ProviderRejected { .. }), Some(_)) =
         (&engine_outcome, options.glossary_id.as_ref())
     {
-        crate::system::glossary_sync::invalidate_mapping(&state, source_lang.as_deref(), &target)
+        crate::system::glossary_sync::invalidate_mapping(state, source_lang.as_deref(), &target)
             .await;
         let retry_options = crate::domain::translator::TranslateOptions {
             glossary_id: None,
@@ -268,15 +293,26 @@ pub async fn translate_text(
         Ok(r) => r,
         Err(e) => {
             if should_fall_back_to_cache(&e) {
-                if let Some(cached) = lookup_cached_result(
-                    &state.cache,
-                    &text_to_translate,
-                    &target,
-                    &scope_token,
-                    truncated,
-                )
-                .await
-                {
+                let cached = if no_history {
+                    crate::domain::cache::lookup_cached_result_readonly(
+                        &state.cache,
+                        &text_to_translate,
+                        &target,
+                        &scope_token,
+                        truncated,
+                    )
+                    .await
+                } else {
+                    lookup_cached_result(
+                        &state.cache,
+                        &text_to_translate,
+                        &target,
+                        &scope_token,
+                        truncated,
+                    )
+                    .await
+                };
+                if let Some(cached) = cached {
                     tracing::info!(
                         event = "translation_served_from_cache",
                         "[translate_text] 翻译源均不可用，改用本地缓存"
@@ -288,6 +324,15 @@ pub async fn translate_text(
         }
     };
     result.truncated = truncated;
+
+    if no_history {
+        tracing::info!(
+            event = "manual_translate_ephemeral",
+            provider = %result.provider,
+            "[translate_text] 不存历史模式：跳过历史与缓存写入"
+        );
+        return Ok(result);
+    }
 
     // 落盘走有界队列 + 单 worker（计划第 24/41 节），与剪贴板路径同一条管道。
     // 此前这里是「每请求 spawn 一个游离历史写任务」—— 计划第 41 节明确禁止的
@@ -501,5 +546,234 @@ mod tests {
         assert!(resolve_explicit_target_lang("  ja  ".to_string()).is_ok());
         assert!(resolve_explicit_target_lang("xx-yy".to_string()).is_err());
         assert!(resolve_explicit_target_lang("a".repeat(64).to_string()).is_err());
+    }
+
+    struct EphemeralTestRig {
+        state: crate::state::AppState,
+        persistence: std::sync::Arc<crate::system::persistence::PersistenceWriter>,
+        fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl EphemeralTestRig {
+        async fn history_rows(&self) -> i64 {
+            self.state
+                .history
+                .count(None, false, None, None, None)
+                .await
+                .unwrap()
+        }
+
+        async fn cache_stats(&self) -> Vec<(String, i64, i64)> {
+            self.state.cache.test_entries().await
+        }
+
+        async fn teardown(self) {
+            self.persistence.shutdown().await;
+        }
+    }
+
+    async fn build_ephemeral_rig() -> EphemeralTestRig {
+        use crate::domain::cache::TranslationCache;
+        use crate::domain::config::ConfigService;
+        use crate::domain::history::HistoryRepository;
+        use crate::domain::translator::{TranslationEngine, TranslationProvider};
+        use crate::infra::database::{run_migrations, Db};
+        use crate::infra::http_client::HttpClient;
+        use crate::runtime::status::no_notifier;
+        use crate::runtime::RuntimeStatus;
+        use crate::system::clipboard::MonitorController;
+        use crate::system::persistence::PersistenceWriter;
+        use crate::types::{ProviderInfo, TranslationResult};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        struct MockProvider {
+            fail: Arc<AtomicBool>,
+        }
+
+        #[async_trait::async_trait]
+        impl TranslationProvider for MockProvider {
+            async fn translate(
+                &self,
+                text: &str,
+                target_lang: &str,
+            ) -> Result<TranslationResult, crate::error::AppError> {
+                if self.fail.load(Ordering::Relaxed) {
+                    return Err(crate::error::AppError::Timeout { timeout_secs: 1 });
+                }
+                Ok(TranslationResult {
+                    source_text: text.to_string(),
+                    translated_text: format!("[译]{}", text),
+                    detected_source_lang: "en".to_string(),
+                    target_lang: target_lang.to_string(),
+                    provider: "google".to_string(),
+                    duration_ms: 1,
+                    truncated: false,
+                })
+            }
+
+            fn info(&self) -> ProviderInfo {
+                ProviderInfo {
+                    id: "google".to_string(),
+                    name: "Google".to_string(),
+                    requires_api_key: false,
+                    is_available: true,
+                }
+            }
+
+            async fn validate_credentials(&self) -> Result<bool, crate::error::AppError> {
+                Ok(true)
+            }
+        }
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        run_migrations(&conn).unwrap();
+        let db = Db::available(std::sync::Arc::new(tokio::sync::Mutex::new(conn)));
+        let config_svc = {
+            let db_for_cfg = db.clone();
+            tokio::task::spawn_blocking(move || ConfigService::load(db_for_cfg))
+                .await
+                .unwrap()
+        };
+        let config = Arc::new(tokio::sync::RwLock::new(config_svc));
+        {
+            let mut cfg = config.write().await;
+            cfg.set("sensitive_filter_enabled", "false").await.unwrap();
+            cfg.set("glossary_enabled", "false").await.unwrap();
+        }
+        let history = Arc::new(HistoryRepository::new(db.clone()));
+        let cache = Arc::new(TranslationCache::new(db.clone()));
+        let monitor = Arc::new(MonitorController::new());
+        let runtime = RuntimeStatus::new(monitor.clone(), no_notifier());
+        let persistence = Arc::new(PersistenceWriter::spawn_without_events(
+            history.clone(),
+            cache.clone(),
+            runtime.clone(),
+        ));
+        let translator = Arc::new(TranslationEngine::new(Arc::new(HttpClient::new())));
+        let fail = Arc::new(AtomicBool::new(false));
+        translator
+            .register_provider(Box::new(MockProvider { fail: fail.clone() }))
+            .await;
+        translator.set_fallback_enabled(false).await;
+
+        let state = crate::state::AppState {
+            translator,
+            config,
+            history,
+            cache,
+            persistence: persistence.clone(),
+            runtime,
+            popup_watch: crate::system::popup_watch::PopupWatch::detached_for_test(),
+            http_client: Arc::new(HttpClient::new()),
+            coordinator: Arc::new(crate::system::translation::TranslationCoordinator::new()),
+            clipboard_monitor: monitor,
+            hotkeys: Arc::new(crate::system::hotkeys::HotkeyManager::new()),
+            glossary: Arc::new(crate::domain::glossary::GlossaryRepository::new(db.clone())),
+            glossary_sync: Arc::new(crate::system::glossary_sync::GlossarySyncStore::new(
+                db.clone(),
+            )),
+            documents: Arc::new(crate::system::document::DocumentJobManager::new(Arc::new(
+                |_| {},
+            ))),
+        };
+        EphemeralTestRig {
+            state,
+            persistence,
+            fail,
+        }
+    }
+
+    /// 「不存历史」模式：真实跑完后端翻译流程后，SQLite 历史与缓存表零新增、
+    /// 已有缓存行的 LRU 命中计数不变、「上一次翻译」不被覆盖；关闭开关后恢复正常落盘。
+    #[tokio::test]
+    async fn no_history_mode_writes_nothing_to_db_cache_or_last_text() {
+        let rig = build_ephemeral_rig().await;
+
+        // 基线：普通模式先产生一条历史与一条缓存，并记为「上一次翻译」
+        let r0 = super::translate_text_inner(
+            &rig.state,
+            "baseline text".to_string(),
+            Some("zh".to_string()),
+            Some("en".to_string()),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r0.translated_text, "[译]baseline text");
+        // 等待后台 worker 消费基线入队任务
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(rig.history_rows().await, 1, "基线模式应写入 1 条历史");
+        assert_eq!(rig.cache_stats().await.len(), 1, "基线模式应写入 1 条缓存");
+
+        // 1) no_history = true：不写历史、不写缓存、不覆盖 last_text
+        let r1 = super::translate_text_inner(
+            &rig.state,
+            "private secret note".to_string(),
+            Some("zh".to_string()),
+            Some("en".to_string()),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r1.translated_text, "[译]private secret note");
+        // 给 worker 充分时间处理可能存在的错误入队
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert_eq!(rig.history_rows().await, 1, "不存历史模式不得新增历史");
+        assert_eq!(rig.cache_stats().await.len(), 1, "不存历史模式不得新增缓存");
+        assert_eq!(
+            rig.state.coordinator.last_text().as_deref(),
+            Some("baseline text"),
+            "不存历史模式不得覆盖「重新翻译上一次」"
+        );
+
+        // 2) no_history = true 且翻译源全部失败：回退到既有缓存，但不改 LRU 计数
+        rig.fail.store(true, std::sync::atomic::Ordering::Relaxed);
+        let before_cache = rig.cache_stats().await;
+        let r2 = super::translate_text_inner(
+            &rig.state,
+            "baseline text".to_string(),
+            Some("zh".to_string()),
+            Some("en".to_string()),
+            None,
+            true,
+        )
+        .await
+        .expect("翻译源失败时应可从只读缓存回退");
+        assert_eq!(r2.provider, "cache");
+        assert_eq!(r2.translated_text, "[译]baseline text");
+        assert_eq!(
+            rig.cache_stats().await,
+            before_cache,
+            "只读缓存回退不得刷新 last_hit_at 或 hit_count"
+        );
+        assert_eq!(rig.history_rows().await, 1);
+        assert_eq!(
+            rig.state.coordinator.last_text().as_deref(),
+            Some("baseline text")
+        );
+
+        // 3) 关闭开关后恢复正常写历史与缓存
+        rig.fail.store(false, std::sync::atomic::Ordering::Relaxed);
+        super::translate_text_inner(
+            &rig.state,
+            "normal again".to_string(),
+            Some("zh".to_string()),
+            Some("en".to_string()),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        rig.persistence.shutdown().await;
+        assert_eq!(rig.history_rows().await, 2, "关闭开关后应恢复写入历史");
+        assert_eq!(rig.cache_stats().await.len(), 2, "关闭开关后应恢复写入缓存");
+        assert_eq!(
+            rig.state.coordinator.last_text().as_deref(),
+            Some("normal again")
+        );
+        rig.teardown().await;
     }
 }

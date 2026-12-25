@@ -141,6 +141,29 @@ impl TranslationCache {
         target_lang: &str,
         scope_token: &str,
     ) -> Result<Option<CachedTranslation>, AppError> {
+        self.get_inner(text, target_lang, scope_token, true).await
+    }
+
+    /// 只读查询：不刷新 `last_hit_at` / `hit_count`。
+    ///
+    /// 供「不存历史」模式在离线回退时读取既有缓存：既不把本次请求写入磁盘，
+    /// 也不改变既有缓存条目的 LRU 热度记录（避免留下可观测的磁盘写入痕迹）。
+    pub async fn get_readonly(
+        &self,
+        text: &str,
+        target_lang: &str,
+        scope_token: &str,
+    ) -> Result<Option<CachedTranslation>, AppError> {
+        self.get_inner(text, target_lang, scope_token, false).await
+    }
+
+    async fn get_inner(
+        &self,
+        text: &str,
+        target_lang: &str,
+        scope_token: &str,
+        touch_lru: bool,
+    ) -> Result<Option<CachedTranslation>, AppError> {
         if !self.enabled.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(None);
         }
@@ -173,7 +196,7 @@ impl TranslationCache {
             .optional()
             .map_err(|e| AppError::DatabaseError(e.to_string()))?;
 
-        if hit.is_some() {
+        if hit.is_some() && touch_lru {
             // LRU 记账：命中时间决定未来谁被淘汰
             conn.execute(
                 "UPDATE translation_cache
@@ -290,6 +313,22 @@ impl TranslationCache {
         })
         .unwrap()
     }
+
+    /// 测试用：导出 (cache_key, last_hit_at, hit_count) 快照，供跨模块验证只读语义。
+    #[cfg(test)]
+    pub(crate) async fn test_entries(&self) -> Vec<(String, i64, i64)> {
+        let conn = self.conn().expect("测试要求存储可用");
+        let conn = conn.lock().await;
+        let mut stmt = conn
+            .prepare(
+                "SELECT cache_key, last_hit_at, hit_count FROM translation_cache ORDER BY cache_key",
+            )
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    }
 }
 
 // ── 离线回退（计划第 15 节；coordinator 与手动翻译路径共用）─────────────
@@ -373,7 +412,34 @@ pub async fn lookup_cached_result(
     scope_token: &str,
     truncated: bool,
 ) -> Option<crate::types::TranslationResult> {
-    match cache.get(text, target_lang, scope_token).await {
+    lookup_cached_result_with(cache, text, target_lang, scope_token, truncated, true).await
+}
+
+/// 只读缓存回退查询（不刷新 LRU 命中记录，不写入任何内容）。
+pub async fn lookup_cached_result_readonly(
+    cache: &TranslationCache,
+    text: &str,
+    target_lang: &str,
+    scope_token: &str,
+    truncated: bool,
+) -> Option<crate::types::TranslationResult> {
+    lookup_cached_result_with(cache, text, target_lang, scope_token, truncated, false).await
+}
+
+async fn lookup_cached_result_with(
+    cache: &TranslationCache,
+    text: &str,
+    target_lang: &str,
+    scope_token: &str,
+    truncated: bool,
+    touch_lru: bool,
+) -> Option<crate::types::TranslationResult> {
+    let hit = if touch_lru {
+        cache.get(text, target_lang, scope_token).await
+    } else {
+        cache.get_readonly(text, target_lang, scope_token).await
+    };
+    match hit {
         Ok(Some(hit)) => {
             if crate::domain::translator::is_echo_text(text, &hit.translated_text) {
                 tracing::info!(

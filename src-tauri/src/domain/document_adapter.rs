@@ -23,6 +23,7 @@ mod patch;
 mod pdf;
 mod plain;
 mod pptx;
+mod rtf;
 mod text_encoding;
 mod xlsx;
 mod xml_patch;
@@ -72,6 +73,8 @@ pub enum TextRole {
     SheetString,
     MarkdownText,
     Generic,
+    /// HTML/EPUB 等标记语言的可见提示属性文字（alt/title/placeholder/aria-label）。
+    Attribute,
 }
 
 /// 原始文本片段在源文档/容器条目中的字节范围。
@@ -309,7 +312,7 @@ impl std::fmt::Display for AdapterError {
         match self {
             Self::UnsupportedFormat(ext) => write!(
                 f,
-                "不支持保留原格式的文档类型：.{}（支持 txt/md/html/docx/odt/pptx/xlsx/epub/pdf）",
+                "不支持保留原格式的文档类型：.{}（支持 txt/md/html/docx/odt/pptx/xlsx/epub/rtf/pdf）",
                 ext
             ),
             Self::TooLarge { bytes } => write!(
@@ -635,7 +638,8 @@ impl StructuredDocument {
 
 fn adapter_for(format: DocFormat) -> Option<&'static dyn DocumentAdapter> {
     Some(match format {
-        DocFormat::PlainText | DocFormat::Rtf => &plain::PLAIN_ADAPTER,
+        DocFormat::PlainText => &plain::PLAIN_ADAPTER,
+        DocFormat::Rtf => &rtf::RTF_ADAPTER,
         DocFormat::Markdown => &markdown::MARKDOWN_ADAPTER,
         DocFormat::Html => &html::HTML_ADAPTER,
         DocFormat::Docx => &docx::DOCX_ADAPTER,
@@ -710,14 +714,20 @@ fn format_parts(format: DocFormat) -> (&'static [&'static str], &'static [&'stat
             ],
         ),
         DocFormat::Html => (
-            &["可见正文文本节点", "标题/段落/列表/表格/链接文字"],
             &[
-                "标签与属性",
+                "可见正文文本节点",
+                "标题/段落/列表/表格/链接文字",
+                "图片替代文字（alt）",
+                "提示与无障碍标签（title/aria-label）",
+                "输入占位提示（placeholder）",
+            ],
+            &[
+                "标签标记、链接地址与样式属性",
                 "脚本与样式",
                 "代码块",
                 "隐藏元素",
                 "SVG/Math",
-                "表单控件",
+                "表单控件取值",
             ],
         ),
         DocFormat::Docx => (
@@ -797,14 +807,40 @@ fn format_parts(format: DocFormat) -> (&'static [&'static str], &'static [&'stat
             ],
         ),
         DocFormat::Epub => (
-            &["Spine XHTML 正文文本"],
-            &["OPF/NCX/Nav", "CSS", "字体", "图片", "音视频", "脚本"],
+            &[
+                "Spine XHTML 正文文本",
+                "图片替代文字（alt）与提示文字（title/aria-label）",
+            ],
+            &[
+                "OPF/NCX/Nav",
+                "CSS",
+                "字体",
+                "图片",
+                "音视频",
+                "脚本",
+                "链接地址与样式属性",
+            ],
         ),
         DocFormat::Pdf => (
             &["数字原生文本对象（页面、图形与资源保留）"],
             &["扫描图像", "注释与链接", "书签", "表单", "矢量图形"],
         ),
-        DocFormat::Rtf => (&[], &["仅提取纯文本，不保留 RTF 结构"]),
+        DocFormat::Rtf => (
+            &[
+                "正文段落与行内文字",
+                "表格单元格文字",
+                "页眉与页脚文字",
+                "超链接与域的显示文字",
+            ],
+            &[
+                "字体表/颜色表/样式表",
+                "图片与嵌入对象",
+                "域代码指令",
+                "批注与书签",
+                "列表自动编号",
+                "文档信息与自定义属性",
+            ],
+        ),
     }
 }
 

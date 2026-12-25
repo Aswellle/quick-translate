@@ -33,7 +33,7 @@ pub struct ImportedDocumentInfo {
     pub total_segments: usize,
     pub translatable_segments: usize,
     pub total_chars: usize,
-    /// 兼容字段：是否只能导出纯文本（RTF 本轮为纯文本回退）
+    /// 兼容字段：是否只能导出纯文本（不支持同格式结构保留导出时）
     pub lossy: bool,
     /// 后端控制的导出扩展名（不含点）。
     pub export_extension: String,
