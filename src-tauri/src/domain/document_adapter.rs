@@ -72,6 +72,8 @@ pub enum TextRole {
     SheetString,
     MarkdownText,
     Generic,
+    /// HTML/EPUB 等标记语言的可见提示属性文字（alt/title/placeholder/aria-label）。
+    Attribute,
 }
 
 /// 原始文本片段在源文档/容器条目中的字节范围。
@@ -710,14 +712,20 @@ fn format_parts(format: DocFormat) -> (&'static [&'static str], &'static [&'stat
             ],
         ),
         DocFormat::Html => (
-            &["可见正文文本节点", "标题/段落/列表/表格/链接文字"],
             &[
-                "标签与属性",
+                "可见正文文本节点",
+                "标题/段落/列表/表格/链接文字",
+                "图片替代文字（alt）",
+                "提示与无障碍标签（title/aria-label）",
+                "输入占位提示（placeholder）",
+            ],
+            &[
+                "标签标记、链接地址与样式属性",
                 "脚本与样式",
                 "代码块",
                 "隐藏元素",
                 "SVG/Math",
-                "表单控件",
+                "表单控件取值",
             ],
         ),
         DocFormat::Docx => (
@@ -797,8 +805,19 @@ fn format_parts(format: DocFormat) -> (&'static [&'static str], &'static [&'stat
             ],
         ),
         DocFormat::Epub => (
-            &["Spine XHTML 正文文本"],
-            &["OPF/NCX/Nav", "CSS", "字体", "图片", "音视频", "脚本"],
+            &[
+                "Spine XHTML 正文文本",
+                "图片替代文字（alt）与提示文字（title/aria-label）",
+            ],
+            &[
+                "OPF/NCX/Nav",
+                "CSS",
+                "字体",
+                "图片",
+                "音视频",
+                "脚本",
+                "链接地址与样式属性",
+            ],
         ),
         DocFormat::Pdf => (
             &["数字原生文本对象（页面、图形与资源保留）"],

@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::domain::document_import::{resolve_zip_path, DocFormat};
 
-use super::html::{escape_html_text, extract_with_part};
+use super::html::{escape_html_attr, escape_html_text, extract_with_part};
 use super::patch::{apply_spans, single_line};
 use super::text_encoding::{decode_text_preserve, encode_text_preserve};
 use super::xml_patch::{attr_value, scan_xml, XmlEvent};
@@ -17,7 +17,7 @@ use super::zip_patch::{
 use super::{
     base_capabilities, dedup_warnings, AdapterAnalysis, AdapterError, DocumentAdapter,
     DocumentManifest, DocumentWarning, ExportArtifact, PackagePartSummary, StructurePreservation,
-    TextAnchor, TextUnit,
+    TextAnchor, TextRole, TextUnit,
 };
 
 pub(crate) static EPUB_ADAPTER: EpubAdapter = EpubAdapter;
@@ -187,7 +187,7 @@ impl DocumentAdapter for EpubAdapter {
         }
         warnings.push(DocumentWarning::new(
             "epub_preserved_resources",
-            "仅翻译 spine 正文文本；OPF、目录、CSS、字体、图片与媒体资源保持原样",
+            "翻译 spine 正文文本与提示类属性（alt/title/aria-label 等）；OPF、目录、CSS、字体、图片与媒体资源保持原样",
         ));
         let caps = base_capabilities(
             "epub",
@@ -228,7 +228,12 @@ impl DocumentAdapter for EpubAdapter {
                     "EPUB 文本单元锚点格式错误".to_string(),
                 ));
             }
-            let escaped = escape_html_text(&single_line(translated));
+            let line = single_line(translated);
+            let escaped = if unit.role == TextRole::Attribute {
+                escape_html_attr(&line)
+            } else {
+                escape_html_text(&line)
+            };
             let replacement = format!("{}{}{}", unit.leading_ws, escaped, unit.trailing_ws);
             let entry = per_part.entry(part.clone()).or_default();
             entry.0.push(spans[0].clone());
@@ -379,6 +384,49 @@ mod tests {
         let out = StructuredDocument::analyze(&artifact.bytes, "out.epub").unwrap();
         let out_texts: Vec<_> = out.units.iter().map(|u| u.source_text.as_str()).collect();
         assert!(out_texts.contains(&"译Chapter One"));
+    }
+
+    #[test]
+    fn epub_translates_image_alt_and_escapes_quotes() {
+        let container = r#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
+        let opf = r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata><title>T</title><language>en</language></metadata><manifest><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>"#;
+        let ch1 = br#"<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><body><img src="a.png" alt="Cover image" title="Front cover"/><p>Body text</p></body></html>"#;
+        let bytes = build_epub(
+            &[
+                ("META-INF/container.xml", container.as_bytes()),
+                ("OEBPS/content.opf", opf.as_bytes()),
+                ("OEBPS/c1.xhtml", ch1),
+            ],
+            &[],
+        );
+        let doc = StructuredDocument::analyze(&bytes, "book.epub").unwrap();
+        let results: Vec<_> = doc
+            .units
+            .iter()
+            .map(|u| {
+                let out = if u.role == super::TextRole::Attribute {
+                    "封面 \"图\" '像'"
+                } else {
+                    "正文"
+                };
+                UnitResult::done(u, out)
+            })
+            .collect();
+        let artifact = doc.rebuild(&results).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&artifact.bytes)).unwrap();
+        let mut c1_out = String::new();
+        std::io::Read::read_to_string(&mut archive.by_name("OEBPS/c1.xhtml").unwrap(), &mut c1_out)
+            .unwrap();
+        assert!(
+            c1_out.contains(r#"alt="封面 &quot;图&quot; &#39;像&#39;"#),
+            "{c1_out}"
+        );
+        assert!(
+            c1_out.contains(r#"title="封面 &quot;图&quot; &#39;像&#39;""#),
+            "{c1_out}"
+        );
+        assert!(c1_out.contains(r#"src="a.png""#));
+        assert!(c1_out.contains("<p>正文</p>"));
     }
 
     #[test]

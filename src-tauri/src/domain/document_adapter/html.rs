@@ -1,5 +1,6 @@
 // HTML 适配器：手写精确字节偏移的线性标记扫描器。
-// 只替换可见文本节点，标签、属性、URL、CSS、脚本、代码块、隐藏元素原样保留；
+// 只替换可见文本节点与提示类属性（alt/title/placeholder/aria-label）的值，
+// 标签标记、URL、样式、事件属性、脚本、代码块、隐藏元素原样保留；
 // 不解码/重建 DOM，避免序列化改变原有标记。
 
 use crate::domain::document_import::DocFormat;
@@ -29,9 +30,22 @@ const VOID_TAGS: &[&str] = &[
     "track", "wbr",
 ];
 
+/// 连提示属性也不翻译的元素：代码、脚本、样式、隐藏语义容器与 SVG/Math。
+/// 注意 `input` / `textarea` 不在此列：它们的正文/取值不翻，
+/// 但 placeholder、aria-label、title 是给用户看的界面提示，应当翻译。
+const SKIP_ATTR_PARENT_TAGS: &[&str] = &[
+    "script", "style", "noscript", "template", "code", "pre", "kbd", "samp", "select", "option",
+    "optgroup", "svg", "math", "iframe", "object", "embed", "canvas", "head", "title", "meta",
+    "link", "base", "applet",
+];
+
+/// 允许翻译的人类可读属性名（严格白名单；href/src/style/class/value/on*/data-* 等一律不碰）。
+const TRANSLATABLE_ATTRS: &[&str] = &["alt", "title", "placeholder", "aria-label"];
+
 struct HtmlFrame {
     name: String,
     skip: bool,
+    skip_attrs: bool,
     role: Option<TextRole>,
 }
 
@@ -41,6 +55,8 @@ struct HtmlAttrs {
     aria_hidden: bool,
     style_hidden: bool,
     class_hidden: bool,
+    /// 已闭合引号包裹的属性值：`(小写属性名, 绝对起始字节, 绝对结束字节)`。
+    values: Vec<(String, usize, usize)>,
 }
 
 pub(super) struct Extraction {
@@ -91,7 +107,8 @@ fn parse_tag_name(inner: &str) -> (String, usize) {
     (inner[start..i].to_ascii_lowercase(), i)
 }
 
-fn parse_attrs(inner: &str) -> HtmlAttrs {
+/// `abs_base` 为 `inner`（标签内属性区文本）在完整源字符串中的字节起点。
+fn parse_attrs(inner: &str, abs_base: usize) -> HtmlAttrs {
     let mut attrs = HtmlAttrs::default();
     let bytes = inner.as_bytes();
     let mut i = 0;
@@ -120,6 +137,7 @@ fn parse_attrs(inner: &str) -> HtmlAttrs {
             i += 1;
         }
         let mut value = String::new();
+        let mut value_span = None;
         if i < bytes.len() && bytes[i] == b'=' {
             i += 1;
             while i < bytes.len() && bytes[i].is_ascii_whitespace() {
@@ -133,10 +151,13 @@ fn parse_attrs(inner: &str) -> HtmlAttrs {
                     i += 1;
                 }
                 value = inner[start..i].to_string();
-                if i < bytes.len() {
+                // 只收集闭合引号内的区间；未闭合残片不建立锚点。
+                if i < bytes.len() && bytes[i] == quote {
+                    value_span = Some((abs_base + start, abs_base + i));
                     i += 1;
                 }
             } else {
+                // 无引号属性值替换后若含空格会破坏标签结构，因此只参与隐藏判定、不翻译。
                 let start = i;
                 while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
                     i += 1;
@@ -159,6 +180,9 @@ fn parse_attrs(inner: &str) -> HtmlAttrs {
                     .any(|c| matches!(c, "hidden" | "invisible" | "sr-only"));
             }
             _ => {}
+        }
+        if let Some((start, end)) = value_span {
+            attrs.values.push((name, start, end));
         }
     }
     attrs
@@ -272,16 +296,53 @@ fn decode_one_entity(candidate: &str) -> Option<String> {
 }
 
 pub(crate) fn escape_html_text(text: &str) -> String {
+    escape_html_inner(text, false)
+}
+
+/// 属性值专用转义：额外转义 `"` 与 `'`。
+/// 替换时连同定界引号本身不在锚点内，因此无论源属性用单引号还是双引号，
+/// 译文里的同类引号都只会是 `&quot;` / `&#39;`，绝不会闭合外层引号。
+pub(crate) fn escape_html_attr(text: &str) -> String {
+    escape_html_inner(text, true)
+}
+
+fn escape_html_inner(text: &str, attr_context: bool) -> String {
     let mut out = String::with_capacity(text.len() + 8);
     for c in text.chars() {
         match c {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
+            '"' if attr_context => out.push_str("&quot;"),
+            '\'' if attr_context => out.push_str("&#39;"),
             _ => out.push(c),
         }
     }
     out
+}
+
+/// 判断一个已解码的属性值是否值得翻译：
+/// 非空、含字母（排除纯数字/尺寸/编号），且不像裸 URL 或文件路径。
+fn is_translatable_attr_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || !trimmed.chars().any(|c| c.is_alphabetic()) {
+        return false;
+    }
+    // 纯 URL（如 alt="https://example.com/a.png"）或磁盘绝对路径不是自然语言。
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("data:")
+        || lower.starts_with("file://")
+        || lower.starts_with("mailto:")
+        || (trimmed.starts_with('/')
+            && !trimmed.contains(' ')
+            && trimmed.len() > 1
+            && !trimmed[1..].starts_with(' '))
+    {
+        return false;
+    }
+    true
 }
 
 pub(super) fn extract_with_part(
@@ -358,11 +419,16 @@ pub(super) fn extract_with_part(
                 continue;
             }
             let self_closing = inner.trim_end().ends_with('/');
-            let attrs = parse_attrs(&inner[name_end..]);
+            let attrs = parse_attrs(&inner[name_end..], pos + 1 + name_end);
             let parent_skip = stack.last().map(|f| f.skip).unwrap_or(false);
+            let parent_skip_attrs = stack.last().map(|f| f.skip_attrs).unwrap_or(false);
             let code_tag = matches!(name.as_str(), "code" | "pre" | "kbd" | "samp");
             let skip_here = SKIP_TAGS.contains(&name.as_str()) || is_hidden(&attrs);
             let skip = parent_skip || skip_here;
+            let skip_attrs = parent_skip_attrs
+                || parent_skip
+                || is_hidden(&attrs)
+                || SKIP_ATTR_PARENT_TAGS.contains(&name.as_str());
             if skip_here && !parent_skip {
                 if code_tag {
                     skipped_code += 1;
@@ -370,10 +436,48 @@ pub(super) fn extract_with_part(
                     skipped_hidden += 1;
                 }
             }
+            if !skip_attrs {
+                for (attr_name, start, end_pos) in &attrs.values {
+                    if !TRANSLATABLE_ATTRS.contains(&attr_name.as_str()) {
+                        continue;
+                    }
+                    if *start > *end_pos || *end_pos > source.len() {
+                        continue;
+                    }
+                    let raw = &source[*start..*end_pos];
+                    let decoded = decode_html_entities(raw);
+                    if !is_translatable_attr_text(&decoded) {
+                        continue;
+                    }
+                    let trimmed = split_ws(&decoded);
+                    if trimmed.text.is_empty() {
+                        continue;
+                    }
+                    let id = unit_id(id_prefix, part, units.len());
+                    units.push(TextUnit::new(
+                        id,
+                        units.len(),
+                        TextRole::Attribute,
+                        part,
+                        trimmed.text,
+                        trimmed.leading,
+                        trimmed.trailing,
+                        TextAnchor::TextSpans {
+                            part: part.to_string(),
+                            spans: vec![RawSpan {
+                                start: *start,
+                                end: *end_pos,
+                                raw: raw.to_string(),
+                            }],
+                        },
+                    ));
+                }
+            }
             if !self_closing && !VOID_TAGS.contains(&name.as_str()) {
                 stack.push(HtmlFrame {
                     name: name.clone(),
                     skip,
+                    skip_attrs,
                     role: role_for_tag(&name),
                 });
                 if stack.len() > 512 {
@@ -515,7 +619,12 @@ impl DocumentAdapter for HtmlAdapter {
             if !part.is_empty() || unit_spans.len() != 1 {
                 return Err(AdapterError::InvalidAnchor("HTML 锚点格式错误".to_string()));
             }
-            let escaped = escape_html_text(&single_line(translated));
+            let line = single_line(translated);
+            let escaped = if unit.role == TextRole::Attribute {
+                escape_html_attr(&line)
+            } else {
+                escape_html_text(&line)
+            };
             replacements.push(format!(
                 "{}{}{}",
                 unit.leading_ws, escaped, unit.trailing_ws
@@ -533,7 +642,7 @@ impl DocumentAdapter for HtmlAdapter {
             if extracted.units.is_empty() {
                 warnings.push(DocumentWarning::new(
                     "html_no_visible_text",
-                    "导出文档中没有可见翻译文本，请检查原文是否位于隐藏或代码元素中",
+                    "导出文档中没有可见正文文本，请检查原文是否位于隐藏或代码元素中（属性文字不计入）",
                 ));
             }
         }
@@ -606,7 +715,159 @@ mod tests {
         assert!(out.contains("<code>keep()</code>"));
         assert!(out.contains("document.write(\"<p>bad</p>\")"));
         assert!(out.contains("<div hidden>secret</div>"));
-        assert!(out.contains("alt=\"pic\""));
+        assert!(
+            out.contains("alt=\"译pic\""),
+            "图片 alt 属性文字应被翻译写回：{out}"
+        );
+        assert!(out.contains("src=\"a.png\""), "图片 URL 不得被修改");
+    }
+
+    #[test]
+    fn html_translates_prompt_attributes_and_leaves_urls_events_and_values_untouched() {
+        let src = r##"<html><body>
+<img src="images/pic.png" alt="A sunny &amp; warm day" title='A tooltip' width="640" height="480" onclick="track('pic')">
+<button class="btn" title="Close dialog" aria-label="关闭 窗口" data-id="42">OK</button>
+<input type="text" placeholder="Enter your name" value="Alice" aria-label="Name field">
+<textarea placeholder='Write a message'>typed body</textarea>
+<a href="https://example.com" title="Visit site" aria-label="外部链接">link text</a>
+<p title="  Leading space  " data-note="do not translate" style="color:red">paragraph</p>
+<span title="100%">percent only</span>
+<span title="2026-01-01">date only</span>
+<span title="42 尺寸">not pure number</span>
+<div hidden title="Hidden tooltip" alt="Hidden alt">hidden text</div>
+<div aria-hidden="true" aria-label="Hidden label" title="Hidden div title">aria hidden</div>
+<div style="display:none" title="CSS hidden title">css hidden</div>
+<pre title="Code title">code()</pre>
+<code title="Inline code title">x()</code>
+<svg title="Svg title"><title>Svg inner title</title></svg>
+<script title="Script title">var x = "hi";</script>
+<meta name="description" content="Meta description">
+</body></html>"##;
+        let doc = StructuredDocument::analyze(src.as_bytes(), "attrs.html").unwrap();
+        let texts: Vec<&str> = doc.units.iter().map(|u| u.source_text.as_str()).collect();
+
+        // 应翻译的属性文字
+        for expected in [
+            "A sunny & warm day",
+            "A tooltip",
+            "Close dialog",
+            "关闭 窗口",
+            "Enter your name",
+            "Name field",
+            "Write a message",
+            "Visit site",
+            "外部链接",
+            "Leading space",
+            "not pure number",
+        ] {
+            assert!(
+                texts.contains(&expected),
+                "缺少属性单元 {expected:?}，实际: {texts:?}"
+            );
+        }
+
+        // 不得翻译的属性、隐藏上下文、纯数字/日期、meta content 等
+        for forbidden in [
+            "images/pic.png",
+            "https://example.com",
+            "track('pic')",
+            "Alice",
+            "typed body",
+            "do not translate",
+            "100%",
+            "2026-01-01",
+            "Hidden tooltip",
+            "Hidden alt",
+            "hidden text",
+            "Hidden label",
+            "Hidden div title",
+            "CSS hidden title",
+            "Code title",
+            "Inline code title",
+            "Svg title",
+            "Svg inner title",
+            "Script title",
+            "Meta description",
+        ] {
+            assert!(
+                !texts.contains(&forbidden),
+                "不应把 {forbidden:?} 作为翻译单元，实际: {texts:?}"
+            );
+        }
+
+        // 属性角色标记为 Attribute
+        assert!(
+            doc.units
+                .iter()
+                .filter(|u| matches!(u.anchor, super::TextAnchor::TextSpans { .. })
+                    && u.role == super::TextRole::Attribute)
+                .count()
+                >= 11
+        );
+
+        let results: Vec<_> = doc
+            .units
+            .iter()
+            .map(|u| UnitResult::done(u, format!("[译]{} \"q\" 's' <b>&amp;", u.source_text)))
+            .collect();
+        let out = String::from_utf8(doc.rebuild(&results).unwrap().bytes).unwrap();
+
+        // 双引号属性里的双引号、单引号属性里的单引号都被转义，不能逃逸闭合标签属性
+        assert!(
+            out.contains(
+                "alt=\"[译]A sunny &amp; warm day &quot;q&quot; &#39;s&#39; &lt;b&gt;&amp;amp;\""
+            ),
+            "双引号属性必须安全转义：{out}"
+        );
+        assert!(
+            out.contains("title='[译]A tooltip &quot;q&quot; &#39;s&#39;"),
+            "单引号属性必须安全转义：{out}"
+        );
+        assert!(
+            !out.contains("<b>&amp;</b>"),
+            "属性译文中不得出现未转义的标签尖括号"
+        );
+
+        // URL / value / 事件 / data-* 原样保留
+        assert!(out.contains("src=\"images/pic.png\""));
+        assert!(out.contains("href=\"https://example.com\""));
+        assert!(out.contains("value=\"Alice\""));
+        assert!(out.contains("onclick=\"track('pic')\""));
+        assert!(out.contains("data-note=\"do not translate\""));
+        assert!(out.contains("title=\"100%\""));
+        assert!(out.contains("content=\"Meta description\""));
+        assert!(out.contains("<div hidden title=\"Hidden tooltip\""));
+        assert!(out.contains("<textarea placeholder='[译]Write a message"));
+
+        // 首尾空白保留
+        assert!(out.contains("title=\"  [译]Leading space"));
+
+        // 重新分析产物仍然合法，且非属性文本未被破坏
+        let re = StructuredDocument::analyze(out.as_bytes(), "attrs_out.html").unwrap();
+        assert!(re
+            .units
+            .iter()
+            .any(|u| u.source_text.starts_with("[译]A sunny")));
+    }
+
+    #[test]
+    fn html_skips_url_like_and_unclosed_attribute_values() {
+        let src = "<div title=\"https://example.com/path\" alt=\"/static/logo.png\" aria-label=\"Close menu\" data-x='plain'>text</div>";
+        let doc = StructuredDocument::analyze(src.as_bytes(), "edge.html").unwrap();
+        let texts: Vec<&str> = doc.units.iter().map(|u| u.source_text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["Close menu", "text"],
+            "只应提取合法提示属性与可见正文"
+        );
+
+        // 文件尾残缺的未闭合属性引号：安全解析，不 panic
+        let truncated = "<img alt=\"Never closes";
+        let partial = StructuredDocument::analyze(truncated.as_bytes(), "partial.html");
+        assert!(
+            partial.is_err(),
+            "没有正文或完整属性的残片应报无文本而非 panic"
+        );
     }
 
     #[test]
