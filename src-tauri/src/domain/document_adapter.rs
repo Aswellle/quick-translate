@@ -35,15 +35,18 @@ pub type DocumentFormat = DocFormat;
 /// 适配器实现版本。锚点格式变化时递增，便于排查旧任务/缓存问题。
 pub const ADAPTER_VERSION: u32 = 2;
 
-/// 结构保留等级。序列化为前端使用的 snake_case 字符串。
+/// 结构保留等级。序列化字符串必须与 `as_str()` 及前端 `StructurePreservation`
+/// 联合类型一致（`structure_preserved` / `partial` / `text_only`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum StructurePreservation {
     /// 保留原文档结构、样式与资源，译文长度变化可能引起自然换行/分页。
+    #[serde(rename = "structure_preserved")]
     Full,
     /// 保留页面与主要结构，但局部文本可能出现缩放/换行等版式变化。
+    #[serde(rename = "partial")]
     Partial,
     /// 仅提取文本，导出为纯文本，不保留原版式。
+    #[serde(rename = "text_only")]
     TextOnly,
 }
 
@@ -871,6 +874,25 @@ pub(crate) fn dedup_warnings(items: Vec<DocumentWarning>) -> Vec<DocumentWarning
 mod tests {
     use super::StructuredDocument;
     use crate::domain::document::MAX_SEGMENTS;
+
+    #[test]
+    fn structure_preservation_wire_strings_match_as_str_and_frontend_contract() {
+        use super::StructurePreservation;
+        for (value, wire) in [
+            (StructurePreservation::Full, "structure_preserved"),
+            (StructurePreservation::Partial, "partial"),
+            (StructurePreservation::TextOnly, "text_only"),
+        ] {
+            assert_eq!(value.as_str(), wire);
+            assert_eq!(
+                serde_json::to_value(value).unwrap(),
+                serde_json::json!(wire)
+            );
+            let back: StructurePreservation =
+                serde_json::from_value(serde_json::json!(wire)).unwrap();
+            assert_eq!(back, value);
+        }
+    }
 
     #[test]
     fn analyze_accepts_units_above_legacy_20k_and_rejects_above_cap() {

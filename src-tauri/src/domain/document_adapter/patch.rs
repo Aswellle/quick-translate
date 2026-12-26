@@ -32,19 +32,20 @@ pub(crate) fn split_ws(decoded: &str) -> TrimmedText {
     }
 }
 
-/// 把译文中的换行统一为空格（跨段落/单元格等单行文本单元使用）。
+/// 把译文中的换行/制表符折叠为单个空格（跨段落/单元格等单行文本单元使用），
+/// 连续的空白串也只保留一个空格，避免「\n  」产生多余空格撑破版面。
 pub(crate) fn single_line(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last_ws = false;
     for c in text.chars() {
-        if c == '\r' || c == '\n' || c == '\t' {
+        if c.is_whitespace() {
             if !last_ws {
                 out.push(' ');
                 last_ws = true;
             }
         } else {
             out.push(c);
-            last_ws = c.is_whitespace();
+            last_ws = false;
         }
     }
     out.trim().to_string()
@@ -106,5 +107,102 @@ pub(crate) fn unit_id(prefix: &str, part: &str, index: usize) -> String {
         format!("{}:{}", prefix, index)
     } else {
         format!("{}:{}:{}", prefix, part, index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{apply_spans, single_line, split_ws, unit_id};
+    use crate::domain::document_adapter::{AdapterError, RawSpan};
+
+    #[test]
+    fn split_ws_separates_unicode_whitespace_and_handles_all_blank() {
+        let t = split_ws(" \u{3000}你好 \n");
+        assert_eq!(t.text, "你好");
+        assert_eq!(t.leading, " \u{3000}");
+        assert_eq!(t.trailing, " \n");
+
+        let blank = split_ws(" \t\r\n ");
+        assert!(blank.text.is_empty());
+        assert_eq!(blank.leading, " \t\r\n ");
+        assert!(blank.trailing.is_empty());
+    }
+
+    #[test]
+    fn single_line_collapses_crlf_tabs_and_trims() {
+        assert_eq!(
+            single_line("  第一行\r\n\t第二行\n  第三行  "),
+            "第一行 第二行 第三行"
+        );
+        assert_eq!(single_line("\n\r\t"), "");
+    }
+
+    #[test]
+    fn apply_spans_rejects_overlap_out_of_order_and_stale_raw_text() {
+        let src = "alpha beta gamma";
+        // 正常多段写回（含删除第二段）
+        let spans = vec![
+            RawSpan {
+                start: 0,
+                end: 5,
+                raw: "alpha".into(),
+            },
+            RawSpan {
+                start: 6,
+                end: 10,
+                raw: "beta".into(),
+            },
+        ];
+        assert_eq!(
+            apply_spans(src, &spans, &["甲".into(), String::new()], "t").unwrap(),
+            "甲  gamma"
+        );
+
+        // 乱序（第二个片段起点早于前一个片段末尾）
+        let overlapping = vec![
+            RawSpan {
+                start: 6,
+                end: 10,
+                raw: "beta".into(),
+            },
+            RawSpan {
+                start: 0,
+                end: 5,
+                raw: "alpha".into(),
+            },
+        ];
+        assert!(matches!(
+            apply_spans(src, &overlapping, &["1".into(), "2".into()], "t"),
+            Err(AdapterError::InvalidAnchor(_))
+        ));
+
+        // 起点落在多字节字符内部（"α" 占 0..2）
+        let mid_char = vec![RawSpan {
+            start: 1,
+            end: 3,
+            raw: "".into(),
+        }];
+        assert!(apply_spans("αβ", &mid_char, &["x".into()], "t").is_err());
+
+        // 源文本漂移：锚点记录的是 beta，但同位置字节被改成 BETA
+        let stale = vec![RawSpan {
+            start: 6,
+            end: 10,
+            raw: "beta".into(),
+        }];
+        assert!(apply_spans("alpha BETA gamma", &stale, &["乙".into()], "t").is_err());
+
+        // 片段数与替换数不一致 / 空片段
+        assert!(apply_spans(src, &spans, &["只给一个".into()], "t").is_err());
+        assert!(apply_spans(src, &[], &[], "t").is_err());
+    }
+
+    #[test]
+    fn unit_id_omits_separator_for_empty_part() {
+        assert_eq!(unit_id("p", "", 3), "p:3");
+        assert_eq!(
+            unit_id("p", "word/document.xml", 0),
+            "p:word/document.xml:0"
+        );
     }
 }
