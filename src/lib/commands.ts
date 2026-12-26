@@ -621,6 +621,10 @@ export interface DocumentJobSnapshot {
   structure_preservation: StructurePreservation | null;
   supports_same_format_export: boolean;
   warnings: DocumentWarning[];
+  /** 全文字符数（挂载恢复卡片时展示真实字符数） */
+  total_chars: number;
+  /** 页数（PDF 等有页数概念的格式；其余为 null） */
+  page_count: number | null;
   /** 本次任务参照的主力翻译源 id（未运行过为 null） */
   primary_provider: string | null;
   /** 已完成段按来源分布（`cache` = 本地缓存回退，`none` = 无需翻译） */
