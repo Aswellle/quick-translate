@@ -130,8 +130,24 @@ impl JobHandle {
     }
 
     /// 恢复执行：清除暂停标志并允许从 Paused/Pending/Partial 进入 Running。
+    ///
+    /// 对 Cancelled 且仍有未完成段的任务（用户取消后改主意继续剩余段落），
+    /// 必须同时更换 CancellationToken 并 `reopen_for_retry()` 回到 Pending，否则
+    /// 旧 token 已 cancelled 会让新循环一启动就退出。Done/Preserved 段绝不重译。
     pub async fn resume(&self) -> bool {
         let mut rt = self.runtime.lock().await;
+        if rt.job.state == JobState::Cancelled {
+            if !rt.job.has_pending() {
+                return false;
+            }
+            rt.cancel = CancellationToken::new();
+            rt.paused.store(false, Ordering::SeqCst);
+            rt.job.recount_after_retry_reset();
+            rt.job.reopen_for_retry();
+            rt.job.bump_revision();
+            rt.run_generation = rt.run_generation.wrapping_add(1);
+            return true;
+        }
         rt.paused.store(false, Ordering::SeqCst);
         rt.job.mark_running()
     }
@@ -161,9 +177,14 @@ impl JobHandle {
             .collect()
     }
 
-    /// 渲染导出文本；任务状态不允许导出时返回错误。
+    /// 渲染导出文本；任务状态不允许导出时返回明确原因（不误报成「文稿为空」）。
     pub async fn render_export(&self) -> Result<String, AppError> {
         let rt = self.runtime.lock().await;
+        if !rt.job.state.allows_export() {
+            return Err(AppError::ConfigError(
+                "只有已完成或部分完成的任务可以导出".to_string(),
+            ));
+        }
         rt.job
             .ensure_exportable()
             .map_err(|e| AppError::ConfigError(e.to_string()))?;
@@ -328,13 +349,18 @@ impl DocumentJobManager {
     }
 
     /// 所有任务的快照（用于面板重开时恢复显示）。
+    ///
+    /// 底层 `jobs` 是 HashMap，遍历顺序随机；这里按 `job_id` 字典序稳定排序，
+    /// 保证调用方看到的列表顺序跨调用一致（前端再按状态优先级 + revision 选最新任务）。
     pub async fn snapshots(&self) -> Vec<JobSnapshot> {
         let handles: Vec<_> = self.jobs.read().await.values().cloned().collect();
         let mut out = Vec::with_capacity(handles.len());
         for handle in handles {
-            out.push(handle.snapshot().await);
+            let snap = handle.snapshot().await;
+            out.push((snap.job_id.clone(), snap));
         }
-        out
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out.into_iter().map(|(_, snap)| snap).collect()
     }
 
     fn emit(&self, event: JobEvent) {
@@ -356,9 +382,31 @@ impl DocumentJobManager {
         // 唯一例外：任务当前处于 Paused（排队暂停后恢复）时，旧循环可能即将退出；
         // 由于旧循环在暂停检查前释放 runtime 锁并立刻 return，这里先 try_lock 失败
         // 的场景由 `resume` 侧重新 spawn 保证推进。
-        let _job_guard = match handle.run_guard.try_lock() {
-            Ok(g) => g,
-            Err(_) => return,
+        // 防并发双循环：正常情况下后到的重复 run_job 直接退出。
+        // 例外：cancel 后立刻 resume/retry 的场景——旧循环正握着 run_guard 在
+        // cancelled() 分支收尾（只需一次锁交接，微秒级），而新任务状态已被置回 Pending。
+        // 此时若直接 return，新循环就永远丢了这个任务。因此仅当「state 是 Pending 且
+        // token 未取消」时短暂自旋等待旧循环释放 run_guard（上限 500ms），拿到锁后仍走
+        // 下面完整的取消/敏感门/暂停复查，绝不会出现两条并行循环。
+        let _job_guard = {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            loop {
+                match handle.run_guard.try_lock() {
+                    Ok(g) => break g,
+                    Err(_) => {
+                        let should_wait = {
+                            let rt = handle.runtime.lock().await;
+                            rt.job.state == JobState::Pending
+                                && !rt.cancel.is_cancelled()
+                                && !rt.paused.load(Ordering::SeqCst)
+                        };
+                        if !should_wait || std::time::Instant::now() >= deadline {
+                            return;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                }
+            }
         };
 
         // 排队等全局 run_lock 时也监听取消，避免任务排在长任务后面却被用户取消后
@@ -524,7 +572,7 @@ impl DocumentJobManager {
             let mut rt = handle.runtime.lock().await;
             // 允许重试的状态：Partial（部分失败）、Failed（全部失败）、
             // Cancelled（用户取消后改主意）。Completed 是唯一不允许的终态 ——
-            // 全部成功时没有失败段可重试。
+            // 全部成功时没有失败段或剩余段可重试。
             match rt.job.state {
                 JobState::Completed | JobState::Running | JobState::Paused => return false,
                 _ => {}
@@ -539,7 +587,11 @@ impl DocumentJobManager {
                 }
             }
             if !any {
-                return false;
+                // 取消任务时若在飞段与剩余段都退回 Pending（无 Failed 段），
+                // 只要还有未完成可翻译段仍允许恢复执行（补跑剩余段），成功段不重译。
+                if !(rt.job.state == JobState::Cancelled && rt.job.has_unfinished_translate()) {
+                    return false;
+                }
             }
             // 同步修正 failed_count 缓存与游标（失败段重置后可能排在游标之前）。
             rt.job.recount_after_retry_reset();
@@ -1111,6 +1163,188 @@ mod tests {
         );
         assert_eq!(handle.snapshot().await.state, JobState::Completed);
         drop(events);
+    }
+
+    #[tokio::test]
+    async fn cancel_with_zero_failed_segments_can_resume_remaining_via_retry_or_resume() {
+        // 场景（真机已复现的缺口）：多段任务在只有成功段、0 失败段时被取消，
+        // 在飞段与剩余段都是 Pending；旧 retry_failed 因 !any 直接返回 false，
+        // 旧 resume 被 mark_running 拒绝 Cancelled —— 剩余段永远补不回来。
+        let (sink, _events) = collect_sink();
+        let mgr = Arc::new(DocumentJobManager::new(sink));
+        let handle = mgr.register(job_with_id("cancel-resume", 6)).await;
+
+        // 第 1 段 20ms 完成，后续段慢到 5s 供取消打断
+        struct SlowAfterFirst(AtomicUsize);
+        #[async_trait::async_trait]
+        impl SegmentTranslator for SlowAfterFirst {
+            async fn translate_segment(
+                &self,
+                text: &str,
+                _t: &str,
+                _s: Option<&str>,
+            ) -> Result<SegmentOutcome, AppError> {
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    return Ok(SegmentOutcome {
+                        translated: format!("[done]{text}"),
+                        provider: None,
+                    });
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok(SegmentOutcome {
+                    translated: format!("[done]{text}"),
+                    provider: None,
+                })
+            }
+        }
+        let slow = Arc::new(SlowAfterFirst(AtomicUsize::new(0)));
+        let m1 = {
+            let mgr = mgr.clone();
+            let h = handle.clone();
+            tokio::spawn(async move { mgr.run_job(h, slow).await })
+        };
+        // 等第 1 段完成
+        for _ in 0..50 {
+            if handle.snapshot().await.done >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        handle.cancel().await;
+        tokio::time::timeout(Duration::from_secs(2), m1)
+            .await
+            .expect("取消必须让第一轮循环退出")
+            .unwrap();
+        let cancelled = handle.snapshot().await;
+        assert_eq!(cancelled.state, JobState::Cancelled);
+        assert_eq!(cancelled.failed, 0);
+        let done_before = cancelled.done;
+        assert!(done_before >= 1 && done_before < 6);
+
+        // 路径 A：resume() 直接恢复 Cancelled（模拟用户点「继续翻译」→ resume_document_job）
+        assert!(
+            handle.resume().await,
+            "Cancelled 有未完成段时 resume 必须返回 true"
+        );
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            mgr.run_job(handle.clone(), Arc::new(FakeTranslator::ok())),
+        )
+        .await
+        .expect("恢复后 3 秒内必须跑完剩余段");
+        let done_after = handle.snapshot().await;
+        assert_eq!(done_after.state, JobState::Completed);
+        assert_eq!(done_after.done, 6);
+        assert_eq!(done_after.failed, 0);
+
+        // 已完成任务 resume / retry_failed 均拒绝（Completed 不可重开不变量）
+        assert!(!handle.resume().await);
+        assert!(!mgr.retry_failed(&handle).await);
+
+        // 路径 B：全部失败 0 成功后取消，再用 retry_failed 恢复（Failed 段重置路径）
+        let h2 = mgr.register(job_with_id("cancel-retry-b", 4)).await;
+        h2.cancel().await;
+        assert!(
+            mgr.retry_failed(&h2).await,
+            "Cancelled 无失败段但有未完成段时 retry_failed 应返回 true"
+        );
+        mgr.run_job(h2.clone(), Arc::new(FakeTranslator::ok()))
+            .await;
+        assert_eq!(h2.snapshot().await.state, JobState::Completed);
+
+        // 路径 C：真实并发竞态——在旧循环尚未完全退出时立刻 retry_failed + run_job，
+        // run_guard 短自旋必须接住旧循环释放锁，不丢任务也不起并行循环
+        let h3 = mgr.register(job_with_id("cancel-immediate-retry", 5)).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        struct SlowCount(Arc<AtomicUsize>);
+        #[async_trait::async_trait]
+        impl SegmentTranslator for SlowCount {
+            async fn translate_segment(
+                &self,
+                text: &str,
+                _t: &str,
+                _s: Option<&str>,
+            ) -> Result<SegmentOutcome, AppError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                Ok(SegmentOutcome {
+                    translated: format!("[t]{text}"),
+                    provider: None,
+                })
+            }
+        }
+        let m_slow = {
+            let mgr = mgr.clone();
+            let h = h3.clone();
+            tokio::spawn(async move { mgr.run_job(h, Arc::new(SlowCount(calls.clone()))).await })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        h3.cancel().await;
+        // 不等 m_slow 完全退出就立即 retry + 新一轮 run_job（复现用户「取消后马上点继续」）
+        assert!(mgr.retry_failed(&h3).await);
+        let m_fast = {
+            let mgr = mgr.clone();
+            let h = h3.clone();
+            tokio::spawn(async move { mgr.run_job(h, Arc::new(FakeTranslator::ok())).await })
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            m_slow.await.unwrap();
+            m_fast.await.unwrap();
+        })
+        .await
+        .expect("立即重试不得死锁或丢循环");
+        let s3 = h3.snapshot().await;
+        assert_eq!(s3.state, JobState::Completed);
+        assert_eq!(s3.done, 5);
+        assert_eq!(s3.failed, 0);
+    }
+
+    #[tokio::test]
+    async fn snapshots_are_sorted_by_job_id_and_carry_recovery_metadata() {
+        let (sink, _events) = collect_sink();
+        let mgr = DocumentJobManager::new(sink);
+        for id in ["z-last", "a-first", "m-mid"] {
+            // 混合 Translate + Preserve 段验证 total_chars 统计与快照恢复字段
+            let j = DocumentJob::new(
+                id.to_string(),
+                format!("{id}.html"),
+                "zh".to_string(),
+                Some("en".to_string()),
+                vec![
+                    SegmentSpec {
+                        kind: SegmentKind::Translate,
+                        text: "Hello world".to_string(),
+                    },
+                    SegmentSpec {
+                        kind: SegmentKind::Preserve,
+                        text: "   ".to_string(),
+                    },
+                ],
+            );
+            mgr.register(j).await;
+        }
+        let snaps = mgr.snapshots().await;
+        let ids: Vec<_> = snaps.iter().map(|s| s.job_id.as_str()).collect();
+        assert_eq!(ids, vec!["a-first", "m-mid", "z-last"]);
+        for s in &snaps {
+            assert_eq!(s.total_chars, 14, "Hello world 11 + 3 空格 = 14 字符");
+            assert_eq!(s.page_count, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn render_export_non_terminal_state_reports_not_exportable_not_empty_doc() {
+        let (sink, _events) = collect_sink();
+        let mgr = DocumentJobManager::new(sink);
+        let h = mgr.register(job_with(2)).await;
+        let err = h.render_export().await.unwrap_err();
+        assert_eq!(err.error_code(), "CONFIG_ERROR");
+        assert_eq!(
+            err.to_string(),
+            "配置错误：只有已完成或部分完成的任务可以导出"
+        );
+        assert!(!err.to_string().contains("没有可翻译的内容"));
     }
 
     #[tokio::test]

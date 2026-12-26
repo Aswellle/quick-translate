@@ -319,6 +319,11 @@ pub async fn allow_document_sensitive(
     if !handle.grant_override().await {
         return Ok(false);
     }
+    // 若任务此前被取消（Cancelled），仅授予凭证不会让它复活：mark_running 拒绝 Cancelled。
+    // 必须在 spawn run_job 之前先经 resume() 换新 token 并重开为 Pending，放行才真正生效。
+    if handle.snapshot().await.state == crate::domain::document::JobState::Cancelled {
+        handle.resume().await;
+    }
     let translator = Arc::new(EngineSegmentTranslator {
         state: state.inner().clone(),
     });
@@ -359,6 +364,14 @@ pub async fn resume_document_job(
         .get(&job_id)
         .await
         .ok_or_else(|| AppError::ConfigError("任务不存在".to_string()))?;
+    // 恢复前检查敏感放行凭证是否仍有效（取消期间 5 分钟 TTL 可能已过期）：
+    // 不静默启动失败，而是把 SENSITIVE_CONTENT_BLOCKED 明确返回给前端弹确认。
+    if let Some(rule) = handle.blocked_rule().await {
+        return Err(AppError::SensitiveContentBlocked {
+            rule,
+            reason: "文稿包含疑似敏感内容，尚未发送。确认后才会开始翻译".to_string(),
+        });
+    }
     if !handle.resume().await {
         return Ok(());
     }
@@ -399,6 +412,12 @@ pub async fn retry_document_job(
         .get(&job_id)
         .await
         .ok_or_else(|| AppError::ConfigError("任务不存在".to_string()))?;
+    if let Some(rule) = handle.blocked_rule().await {
+        return Err(AppError::SensitiveContentBlocked {
+            rule,
+            reason: "文稿包含疑似敏感内容，尚未发送。确认后才会开始翻译".to_string(),
+        });
+    }
     if !state.documents.retry_failed(&handle).await {
         return Ok(false);
     }
@@ -511,6 +530,16 @@ pub async fn export_document_to_file(
     job_id: String,
     file_name: String,
 ) -> Result<Option<String>, AppError> {
+    export_document_to_file_inner(&app, &state, job_id, file_name).await
+}
+
+/// 与运行时泛型解耦的实现：IPC 命令与 MockRuntime 集成测试共用同一实现。
+pub(crate) async fn export_document_to_file_inner<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    job_id: String,
+    file_name: String,
+) -> Result<Option<String>, AppError> {
     let handle = state
         .documents
         .get(&job_id)
@@ -530,8 +559,8 @@ pub async fn export_document_to_file(
         let safe_name = structured_export_file_name(&file_name, &artifact.extension)?;
         let extension = artifact.extension.clone();
         return crate::commands::history::write_document_export_file(
-            &app,
-            &state,
+            app,
+            state,
             safe_name,
             artifact.bytes,
             source_path,
@@ -549,8 +578,7 @@ pub async fn export_document_to_file(
         .unwrap_or_else(|| "txt".to_string());
     let safe_name = structured_export_file_name(&file_name, &ext)?;
     let source_path = handle.source_path().await;
-    crate::commands::history::write_export_file(&app, &state, safe_name, contents, source_path)
-        .await
+    crate::commands::history::write_export_file(app, state, safe_name, contents, source_path).await
 }
 
 /// 根据后端确定的导出扩展名规范化纯文件名；前端传入的扩展名不可信。

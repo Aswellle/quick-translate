@@ -842,6 +842,20 @@ impl DocumentJob {
         self.next_pending_index().is_some()
     }
 
+    /// 是否存在尚未完成的可翻译段（Pending 或 Running 或 Failed）。
+    ///
+    /// 与 `has_pending()` 区分：cancel 已把 Running 退回 Pending，重试把 Failed 退回 Pending；
+    /// 此方法供恢复/重试前判断「还有活要干」，排除全部成功 Completed 或全部保留的空任务。
+    pub fn has_unfinished_translate(&self) -> bool {
+        self.segments.iter().any(|s| {
+            s.spec.kind == SegmentKind::Translate
+                && matches!(
+                    s.status,
+                    SegmentStatus::Pending | SegmentStatus::Running | SegmentStatus::Failed
+                )
+        })
+    }
+
     /// 标记开始运行。
     ///
     /// 允许从 Pending/Paused/Partial 进入 Running；已在 Running 时幂等
@@ -1133,6 +1147,15 @@ impl DocumentJob {
                 .map(|s| s.manifest.capabilities.supports_same_format_export)
                 .unwrap_or(false),
             warnings: self.cached_warnings.clone(),
+            total_chars: self
+                .segments
+                .iter()
+                .map(|s| s.spec.text.chars().count())
+                .sum(),
+            page_count: self
+                .structured
+                .as_ref()
+                .and_then(|st| st.manifest.capabilities.page_count),
             primary_provider: self.primary_provider.clone(),
             providers: self.provider_distribution(),
             error_reasons: self.error_distribution(),
@@ -1186,6 +1209,10 @@ pub struct JobSnapshot {
     pub supports_same_format_export: bool,
     /// 导入时确定的已知版式限制提示。
     pub warnings: Vec<crate::domain::document_adapter::DocumentWarning>,
+    /// 全文字符数（用于面板重开恢复卡片时展示「N 字符」，避免退化成 0）。
+    pub total_chars: usize,
+    /// 页数（PDF 等有页数概念的格式；其余为 None）。
+    pub page_count: Option<usize>,
     /// 本次任务参照的主力翻译源 id（未运行过为 None）。
     pub primary_provider: Option<String>,
     /// 已完成段按来源分布（增量维护，桶数不超过翻译源数量级，快照为 O(1)）。
