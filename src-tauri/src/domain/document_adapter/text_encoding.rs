@@ -167,3 +167,82 @@ fn sniff_charset(bytes: &[u8]) -> Option<String> {
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_text_preserve, encode_text_preserve, sniff_charset, TextEncoding};
+
+    #[test]
+    fn bom_encodings_round_trip_without_losing_bom() {
+        for enc in [
+            TextEncoding::Utf8Bom,
+            TextEncoding::Utf16Le,
+            TextEncoding::Utf16Be,
+        ] {
+            let bytes = encode_text_preserve("Hello 世界", enc).unwrap();
+            let (decoded, back) = decode_text_preserve(&bytes).unwrap();
+            assert_eq!(decoded, "Hello 世界");
+            assert_eq!(back.label(), enc.label());
+        }
+        // UTF-8 BOM 字节序固定 EF BB BF；UTF-16LE FF FE；BE FE FF
+        assert!(encode_text_preserve("a", TextEncoding::Utf8Bom)
+            .unwrap()
+            .starts_with(&[0xEF, 0xBB, 0xBF]));
+        assert!(encode_text_preserve("a", TextEncoding::Utf16Le)
+            .unwrap()
+            .starts_with(&[0xFF, 0xFE]));
+        assert!(encode_text_preserve("a", TextEncoding::Utf16Be)
+            .unwrap()
+            .starts_with(&[0xFE, 0xFF]));
+    }
+
+    #[test]
+    fn utf16_odd_length_and_invalid_surrogate_are_rejected() {
+        assert!(decode_text_preserve(&[0xFF, 0xFE, 0x61]).is_err());
+        // 孤立高代理项 0xD800
+        assert!(decode_text_preserve(&[0xFF, 0xFE, 0x00, 0xD8]).is_err());
+        assert!(decode_text_preserve(&[0xFF, 0xFE, 0x00]).is_err());
+    }
+
+    #[test]
+    fn declared_legacy_charset_decodes_and_unmappable_rebuild_fails_explicitly() {
+        let gbk_text = "<meta charset=\"gbk\"><p>中文测试</p>";
+        let (gbk_bytes, _, had_err) = encoding_rs::GBK.encode(gbk_text);
+        assert!(!had_err);
+        let (decoded, enc) = decode_text_preserve(&gbk_bytes).unwrap();
+        assert_eq!(decoded, gbk_text);
+        assert_eq!(enc.label(), "GBK");
+        let rebuilt = encode_text_preserve("中文", enc).unwrap();
+        let (re_decoded, _, re_err) = encoding_rs::GBK.decode(&rebuilt);
+        assert!(!re_err);
+        assert_eq!(re_decoded, "中文");
+
+        // 译文含 GBK 无法表示的字符 → 明确报错而不是替换成 '?'
+        assert!(encode_text_preserve("🙂", enc).is_err());
+
+        // 声明了不认识的编码：非 UTF-8 字节被拒绝
+        let bad_label = b"<meta charset=\"not-an-encoding\">\xff\xfe\xfa";
+        assert!(decode_text_preserve(bad_label).is_err());
+        // 完全没有 charset 声明且非 UTF-8：报错
+        assert!(decode_text_preserve(&[0xC0, 0xAF, 0xFF]).is_err());
+    }
+
+    #[test]
+    fn sniff_charset_handles_quoted_unquoted_and_bounded_head() {
+        assert_eq!(
+            sniff_charset(b"<meta http-equiv='Content-Type' content='text/html; charset=UTF-8'>")
+                .as_deref(),
+            Some("utf-8")
+        );
+        assert_eq!(
+            sniff_charset(b"<meta charset = 'gb2312'><p>x</p>").as_deref(),
+            Some("gb2312")
+        );
+        assert_eq!(sniff_charset(b"<p>charset: none</p>"), None);
+
+        // 超长无意义前缀超过 4096 字节嗅探窗口时不扫描到尾部
+        let mut long = vec![b'a'; 4100];
+        long.extend_from_slice(b"<meta charset=\"gbk\">");
+        assert_eq!(sniff_charset(&long), None);
+    }
+}

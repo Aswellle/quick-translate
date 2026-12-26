@@ -12,6 +12,9 @@ pub mod system;
 pub mod types;
 pub mod util;
 
+#[cfg(test)]
+pub(crate) mod test_support;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::Manager;

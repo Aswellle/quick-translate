@@ -15,6 +15,12 @@ interface ConfirmDialogProps {
   confirmLabel: string;
   onConfirm: () => void;
   onCancel: () => void;
+  /**
+   * danger（默认）：删除/清除等不可逆破坏性操作，红图标 + 红按钮；
+   * warning：知情授权确认（如「敏感内容仍要发送」）—— 用琥珀图标 + 主蓝确认按钮，
+   * 避免把「允许发送」误导成「删除数据」。
+   */
+  tone?: "danger" | "warning";
 }
 
 export function ConfirmDialog({
@@ -23,7 +29,9 @@ export function ConfirmDialog({
   confirmLabel,
   onConfirm,
   onCancel,
+  tone = "danger",
 }: ConfirmDialogProps) {
+  const isWarning = tone === "warning";
   const titleId = useId();
   const descriptionId = useId();
   // 首焦点落在「取消」：误按 Enter/Space 得到的是安全结果
@@ -44,10 +52,33 @@ export function ConfirmDialog({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-full bg-red-50 dark:bg-red-950/30 flex items-center justify-center shrink-0">
-            <svg className="w-5 h-5 text-[var(--status-danger-text)]" viewBox="0 0 20 20" fill="none">
-              <path d="M9 11V7m0 6v.5M5.07 16h9.86A2 2 0 0016.8 13L11.9 4a2 2 0 00-3.8 0L3.2 13a2 2 0 001.87 3z" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-            </svg>
+          <div
+            className={
+              isWarning
+                ? "w-10 h-10 rounded-full bg-amber-500/10 flex items-center justify-center shrink-0"
+                : "w-10 h-10 rounded-full bg-red-50 dark:bg-red-950/30 flex items-center justify-center shrink-0"
+            }
+          >
+            {isWarning ? (
+              <svg
+                className="w-5 h-5 text-amber-700 dark:text-amber-400"
+                viewBox="0 0 20 20"
+                fill="none"
+                aria-hidden="true"
+              >
+                <path
+                  d="M10 6.5v4m0 3v.01M4.93 15.5h10.14c.75 0 1.22-.81.85-1.47L10.85 4.8a.95.95 0 0 0-1.7 0l-5.07 9.23c-.37.66.1 1.47.85 1.47z"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            ) : (
+              <svg className="w-5 h-5 text-[var(--status-danger-text)]" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                <path d="M9 11V7m0 6v.5M5.07 16h9.86A2 2 0 0016.8 13L11.9 4a2 2 0 00-3.8 0L3.2 13a2 2 0 001.87 3z" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+              </svg>
+            )}
           </div>
           <div>
             <p id={titleId} className="text-[13px] font-semibold text-[var(--text-primary)]">{title}</p>
@@ -64,7 +95,11 @@ export function ConfirmDialog({
           </button>
           <button
             onClick={onConfirm}
-            className="px-4 py-1.5 rounded-lg text-[12.5px] font-medium bg-[var(--danger-fill)] hover:bg-[var(--danger-fill-hover)] text-white transition-all active:scale-95 shadow-sm"
+            className={
+              isWarning
+                ? "px-4 py-1.5 rounded-lg text-[12.5px] font-medium bg-[var(--accent-fill)] hover:bg-[var(--accent-fill-hover)] text-white transition-all active:scale-95 shadow-sm"
+                : "px-4 py-1.5 rounded-lg text-[12.5px] font-medium bg-[var(--danger-fill)] hover:bg-[var(--danger-fill-hover)] text-white transition-all active:scale-95 shadow-sm"
+            }
           >
             {confirmLabel}
           </button>

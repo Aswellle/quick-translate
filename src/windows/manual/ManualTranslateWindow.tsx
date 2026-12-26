@@ -303,10 +303,25 @@ function initialDocumentJobSnapshot(
     structure_preservation: info.structure_preservation,
     supports_same_format_export: info.supports_same_format_export,
     warnings: info.warnings,
+    total_chars: info.total_chars,
+    page_count: info.page_count,
     primary_provider: null,
     providers: [],
     error_reasons: [],
   };
+}
+
+/** 挂载恢复挑选任务：优先正在运行/暂停/待启动的活跃任务（running > paused > pending），
+ *  再按快照 revision 高者优先，最后按 job_id 字典序兜底 —— 绝不依赖后端 HashMap 随机遍历顺序。 */
+function pickRecoveryJob(jobs: DocumentJobSnapshot[]): DocumentJobSnapshot {
+  const rank = (s: DocumentJobSnapshot["state"]): number =>
+    s === "running" ? 0 : s === "paused" ? 1 : s === "pending" ? 2 : 3;
+  return [...jobs].sort((a, b) => {
+    const dr = rank(a.state) - rank(b.state);
+    if (dr !== 0) return dr;
+    if (b.revision !== a.revision) return b.revision - a.revision;
+    return a.job_id < b.job_id ? -1 : a.job_id > b.job_id ? 1 : 0;
+  })[0];
 }
 
 export function ManualTranslateWindow() {
@@ -472,23 +487,27 @@ export function ManualTranslateWindow() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [job?.job_id, job?.state, job?.done, job?.failed, doc, visibleSegmentLimit]);
 
-  // 打开窗口时恢复未完成任务（窗口隐藏而非销毁，但重开也应能看到）
+  // 打开窗口时恢复任务（窗口隐藏而非销毁，但重开也应能看到）：
+  // 用确定性优先级选恢复对象，自动切到文稿页并补全文件格式 / 字符数元信息。
   useEffect(() => {
     let cancelled = false;
     void listDocumentJobs()
       .then((jobs) => {
         if (cancelled || jobs.length === 0) return;
-        const latest = jobs[jobs.length - 1];
+        const latest = pickRecoveryJob(jobs);
         setJob(latest);
         lastRevision.current = latest.revision;
+        const format =
+          latest.format ??
+          (latest.export_extension === "txt" ? "text" : latest.export_extension ?? "");
         setDoc({
           job_id: latest.job_id,
           file_name: latest.file_name,
-          format: "",
-          page_count: null,
+          format,
+          page_count: latest.page_count ?? null,
           total_segments: latest.total,
           translatable_segments: latest.translatable,
-          total_chars: 0,
+          total_chars: latest.total_chars ?? 0,
           lossy: !latest.supports_same_format_export,
           export_extension: latest.export_extension ?? "txt",
           structure_preservation: latest.structure_preservation ?? "text_only",
@@ -496,6 +515,7 @@ export function ManualTranslateWindow() {
           warnings: latest.warnings ?? [],
           notes: [],
         });
+        setMode("document");
       })
       .catch(() => {
         /* 没有任务时后端返回空数组，这里不该抛错；静默即可 */
@@ -664,7 +684,26 @@ export function ManualTranslateWindow() {
 
   const onResume = useCallback(async () => {
     if (!job) return;
-    await resumeDocumentJob(job.job_id).catch(() => undefined);
+    try {
+      await resumeDocumentJob(job.job_id);
+    } catch (err) {
+      if (errorCode(err) === "SENSITIVE_CONTENT_BLOCKED") setDocSensitive(true);
+      else setDocError(errorText(err));
+    }
+  }, [job]);
+
+  /** 已取消任务「继续翻译」：优先 resumeDocumentJob（后端已支持 Cancelled 换新 token
+   *  续跑剩余 Pending 段）；若任务同时含失败段，resume 只会跑 Pending，随后失败段仍在
+   *  终态 Partial 中显示，用户可再点「重试失败段」，或这里直接用 retryFailed：
+   *  选择语义最清晰的 resumeDocumentJob 续跑未译段，成功段不重译。 */
+  const onContinueCancelled = useCallback(async () => {
+    if (!job) return;
+    try {
+      await resumeDocumentJob(job.job_id);
+    } catch (err) {
+      if (errorCode(err) === "SENSITIVE_CONTENT_BLOCKED") setDocSensitive(true);
+      else setDocError(errorText(err));
+    }
   }, [job]);
 
   const onCancel = useCallback(async () => {
@@ -674,8 +713,13 @@ export function ManualTranslateWindow() {
 
   const onRetry = useCallback(async () => {
     if (!job) return;
-    const ok = await retryDocumentJob(job.job_id).catch(() => false);
-    if (!ok) toast("没有可重试的分段", "info");
+    try {
+      const ok = await retryDocumentJob(job.job_id);
+      if (!ok) toast("没有可重试的分段", "info");
+    } catch (err) {
+      if (errorCode(err) === "SENSITIVE_CONTENT_BLOCKED") setDocSensitive(true);
+      else toast(errorText(err), "error");
+    }
   }, [job]);
 
   const onExport = useCallback(async () => {
@@ -697,8 +741,14 @@ export function ManualTranslateWindow() {
   const isTerminal = job
     ? ["completed", "partial", "cancelled", "failed"].includes(job.state)
     : false;
-  /** 当前任务是否已有值得确认的进展（非终态，或已产出译文）。 */
-  const jobHasWork = !!job && (!isTerminal || job.done > 0);
+  /** 当前任务是否已有值得确认的进展：正在运行/排队暂停、或已产出译文/失败段。
+   *  从未启动的 pending 任务（如敏感门取消后停在待开始）不算「正在进行的翻译」。 */
+  const jobHasWork =
+    !!job &&
+    (job.state === "running" ||
+      job.state === "paused" ||
+      job.done > 0 ||
+      job.failed > 0);
 
   /** 清除当前任务：有进展时先确认，避免误触丢掉已完成的译文。 */
   const requestDiscard = useCallback(() => {
@@ -1036,8 +1086,14 @@ export function ManualTranslateWindow() {
             isTerminal={isTerminal}
             dragActive={dragActive}
             onImport={() => requestImport()}
+            onStart={() => {
+              if (job) void startJob(job.job_id);
+            }}
             onPause={onPause}
             onResume={onResume}
+            onContinueCancelled={() => {
+              void onContinueCancelled();
+            }}
             onCancel={onCancel}
             onRetry={onRetry}
             onExport={onExport}
@@ -1133,9 +1189,13 @@ export function ManualTranslateWindow() {
           description={
             confirm.kind === "discard"
               ? isTerminal
-                ? "当前已完成的译文将被丢弃，无法恢复。"
+                ? job && (job.done > 0 || job.failed > 0)
+                  ? "当前已翻译的段落与进度将被丢弃，无法恢复。"
+                  : "当前文稿任务记录将被移除。"
                 : "正在进行的翻译会被停止，已完成的译文不会保留。"
-              : "当前文稿任务将被停止并丢弃，已完成的译文不会保留。"
+              : jobHasWork
+                ? "当前文稿任务的进度与已完成译文将被丢弃，是否导入新文档？"
+                : "当前尚未开始翻译的文稿将被替换，是否继续？"
           }
           confirmLabel={confirm.kind === "discard" ? "清除任务" : "丢弃并导入"}
           onConfirm={() => {
@@ -1152,6 +1212,7 @@ export function ManualTranslateWindow() {
 
       {docSensitive && job && (
         <ConfirmDialog
+          tone="warning"
           title="文稿包含疑似敏感内容"
           description="这份文稿可能包含密钥、令牌或鉴权头等敏感信息，尚未发送。仍要把它发送到翻译服务吗？"
           confirmLabel="仍要翻译"
@@ -1170,6 +1231,7 @@ export function ManualTranslateWindow() {
 
       {pendingSensitive && (
         <ConfirmDialog
+          tone="warning"
           title="疑似敏感内容"
           description="这段内容可能包含密钥、令牌或鉴权头等敏感信息，尚未发送。仍要把它发送到翻译服务吗？"
           confirmLabel="仍要翻译"
@@ -1207,8 +1269,10 @@ interface DocumentPanelProps {
   isTerminal: boolean;
   dragActive: boolean;
   onImport: () => void;
+  onStart: () => void;
   onPause: () => void;
   onResume: () => void;
+  onContinueCancelled: () => void;
   onCancel: () => void;
   onRetry: () => void;
   onExport: () => void;
@@ -1230,8 +1294,10 @@ function DocumentPanel({
   isTerminal,
   dragActive,
   onImport,
+  onStart,
   onPause,
   onResume,
+  onContinueCancelled,
   onCancel,
   onRetry,
   onExport,
@@ -1316,7 +1382,7 @@ function DocumentPanel({
               从本机导入文档开始翻译
             </p>
             <p className="mt-1.5 text-[11.5px] text-[var(--text-tertiary)] leading-relaxed">
-              支持 TXT、Markdown、DOCX、PDF、HTML、EPUB、ODT、RTF、PPTX、XLSX（≤ 32 MB）
+              支持 TXT、Markdown、DOCX、PDF、HTML、EPUB、ODT、RTF、PPTX、XLSX（<span className="whitespace-nowrap">≤ 32 MB</span>）
               <br />
               或将文件拖放到此窗口
             </p>
@@ -1526,6 +1592,11 @@ function DocumentPanel({
 
           {/* 任务操作 */}
           <div className="mt-2.5 flex flex-wrap items-center gap-2">
+            {job.state === "pending" && (
+              <button type="button" onClick={onStart} className={BTN_PRIMARY}>
+                开始翻译
+              </button>
+            )}
             {job.state === "running" && (
               <button type="button" onClick={onPause} className={BTN_SECONDARY}>
                 暂停
@@ -1534,6 +1605,15 @@ function DocumentPanel({
             {job.state === "paused" && (
               <button type="button" onClick={onResume} className={BTN_PRIMARY}>
                 继续
+              </button>
+            )}
+            {job.state === "cancelled" && job.done + job.failed < job.translatable && (
+              <button
+                type="button"
+                onClick={onContinueCancelled}
+                className={BTN_PRIMARY}
+              >
+                继续翻译
               </button>
             )}
             {!isTerminal && (
@@ -1546,6 +1626,15 @@ function DocumentPanel({
                 重试失败段
               </button>
             )}
+            <button
+              type="button"
+              onClick={onImport}
+              disabled={importing}
+              title="导入另一份文档替换当前任务"
+              className={BTN_SECONDARY}
+            >
+              {importing ? "导入中…" : "导入新文档"}
+            </button>
             {canExport && (
               <button
                 type="button"
@@ -1565,7 +1654,9 @@ function DocumentPanel({
           )}
           {job.state === "cancelled" && (
             <p className="mt-2 text-[11px] text-[var(--text-secondary)]">
-              已取消；已完成的段落仍可查看。
+              {job.done + job.failed < job.translatable
+                ? "已取消；已完成的段落不会重译，点「继续翻译」可接着翻译剩余段落。"
+                : "已取消；已完成的段落仍可查看。"}
             </p>
           )}
           {job.state === "failed" && (

@@ -194,6 +194,16 @@ const RecordCard = memo(function RecordCard({
           <span className="text-[12px] font-medium text-[var(--text-secondary)] bg-[var(--surface-tertiary)] dark:bg-[var(--surface-secondary)] px-1.5 py-px rounded-full">
             {PROVIDER_LABELS[record.provider] ?? record.provider}
           </span>
+          <span
+            className={[
+              "text-[11.5px] font-medium px-1.5 py-px rounded-full",
+              record.source === "manual"
+                ? "text-[var(--link-text)] bg-[var(--system-blue)]/10"
+                : "text-[var(--text-secondary)] bg-[var(--surface-tertiary)] dark:bg-[var(--surface-secondary)]",
+            ].join(" ")}
+          >
+            {record.source === "manual" ? "手动" : "剪贴板"}
+          </span>
           {record.duration_ms != null && (
             <span className="text-[12px] text-[var(--text-tertiary)] tabular-nums">
               {record.duration_ms}ms

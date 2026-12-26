@@ -1072,6 +1072,34 @@ mod tests {
     }
 
     #[test]
+    fn rtf_control_symbols_and_inline_formatting_do_not_shatter_words() {
+        // 不跨分组边界的 \b 控制字只切物理 run，合并为一个逻辑单元；
+        // 分组 `}` 与 \tab/\line/\emdash 切分逻辑单元并保留控制字。
+        let src = br"{\rtf1\ansi \b Hello \b0 world\tab After tab\line Second line\emdash End\par}";
+        let doc = StructuredDocument::analyze(src, "sym.rtf").unwrap();
+        let texts: Vec<&str> = doc.units.iter().map(|u| u.source_text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["Hello world", "After tab", "Second line", "End"],
+            "{texts:?}"
+        );
+        // 花括号分组闭合处同样切分逻辑单元（避免不同格式作用域混成一段）
+        let grouped = br"{\rtf1\ansi {\b Bold part }plain tail\par}";
+        let gdoc = StructuredDocument::analyze(grouped, "g.rtf").unwrap();
+        let gtexts: Vec<&str> = gdoc.units.iter().map(|u| u.source_text.as_str()).collect();
+        assert_eq!(gtexts, vec!["Bold part", "plain tail"], "{gtexts:?}");
+        let results: Vec<_> = doc
+            .units
+            .iter()
+            .map(|u| UnitResult::done(u, format!("[{}]", u.source_text)))
+            .collect();
+        let out = String::from_utf8(doc.rebuild(&results).unwrap().bytes).unwrap();
+        for ctrl in [r"\b ", r"\tab ", r"\line ", r"\emdash ", r"\par"] {
+            assert!(out.contains(ctrl), "控制字 {ctrl} 必须原样保留: {out}");
+        }
+    }
+
+    #[test]
     fn rtf_validate_rebuild_rejects_tampered_groups_and_source_mismatch() {
         let src = br"{\rtf1\ansi{\fonttbl{\f0 Arial;}}Hello\par}";
         let doc = StructuredDocument::analyze(src, "v.rtf").unwrap();

@@ -119,7 +119,7 @@ export function ExportDialog({
               <span
                 className={[
                   "mt-1 w-3.5 h-3.5 rounded-full border flex items-center justify-center shrink-0",
-                  format === row.id ? "border-[var(--system-blue)]" : "border-[var(--border-secondary)]",
+                  format === row.id ? "border-[var(--system-blue)]" : "border-[var(--text-tertiary)]",
                 ].join(" ")}
               >
                 {format === row.id && (
@@ -145,7 +145,7 @@ export function ExportDialog({
             <span className="font-medium text-[var(--text-primary)]">保存位置：</span>
             {destination}
           </p>
-          <p className="text-[12px] text-[var(--text-tertiary)] mt-1 font-mono break-all">
+          <p className="text-[12px] text-[var(--text-secondary)] mt-1 font-mono break-all">
             {fileName.replace(/\.(md|html|json)$/, "")}
             <span className="text-[var(--link-text)]">{activeExt}</span>
           </p>

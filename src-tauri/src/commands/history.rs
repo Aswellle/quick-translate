@@ -167,8 +167,8 @@ pub async fn export_history_to_file(
 /// 路径防线只有这一份：大小上限 → 纯文件名 → 扩展名白名单 → 目录内落点
 /// 校验 → 不覆盖源文件 → 同名自动加时间戳 → 原子写。任何新的导出命令都
 /// 必须走这里，否则防线会在第二处悄悄漏掉。
-pub(crate) async fn write_export_file(
-    app: &tauri::AppHandle,
+pub(crate) async fn write_export_file<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
     state: &AppState,
     file_name: String,
     contents: String,
@@ -268,8 +268,8 @@ const DOCUMENT_EXPORT_MAX_BYTES: usize = 128 * 1024 * 1024;
 /// 与历史导出一致：纯文件名校验、目录内落点校验、同名自动加时间戳、
 /// 绝不覆盖已有文件或源文件；写入采用同目录临时文件 + flush + sync +
 /// 原子 rename，失败时清理临时文件。日志不记录绝对路径。
-pub(crate) async fn write_document_export_file(
-    app: &tauri::AppHandle,
+pub(crate) async fn write_document_export_file<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
     state: &AppState,
     file_name: String,
     bytes: Vec<u8>,

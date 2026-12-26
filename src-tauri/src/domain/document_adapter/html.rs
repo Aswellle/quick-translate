@@ -888,6 +888,64 @@ mod tests {
     }
 
     #[test]
+    fn html_edge_attribute_urls_unquoted_values_and_hidden_parent_containers() {
+        let src = concat!(
+            r#"<div title="mailto:someone@example.com" aria-label="data:text/plain,hi">First body</div>"#,
+            r#"<div aria-label="file:///C:/secret.txt">Second body</div>"#,
+            r#"<div title=unquotedtip>Third body</div>"#,
+            r#"<section style="display:none"><p title="Hidden child tip">Hidden text</p></section>"#,
+            r#"<div aria-hidden=" TRUE "><span title="Aria hidden tip">Aria hidden</span></div>"#,
+            r#"<div class="note sr-only"><span title="Sr only tip">Screen only</span></div>"#
+        );
+        let doc = StructuredDocument::analyze(src.as_bytes(), "edge2.html").unwrap();
+        let texts: Vec<&str> = doc.units.iter().map(|u| u.source_text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["First body", "Second body", "Third body"],
+            "实际提取: {texts:?}"
+        );
+        assert!(doc
+            .units
+            .iter()
+            .all(|u| u.role != super::TextRole::Attribute));
+
+        let rebuilt = doc
+            .rebuild(&[
+                UnitResult::done(&doc.units[0], "第一"),
+                UnitResult::done(&doc.units[1], "第二"),
+                UnitResult::done(&doc.units[2], "第三"),
+            ])
+            .unwrap();
+        let out = String::from_utf8(rebuilt.bytes).unwrap();
+        assert!(
+            out.contains("title=unquotedtip"),
+            "未翻译属性原样保留: {out}"
+        );
+        assert!(out.contains("display:none") && out.contains("Hidden text"));
+    }
+
+    #[test]
+    fn html_gbk_declared_charset_round_trips_to_gbk() {
+        let (bytes, _, _) = encoding_rs::GBK.encode(
+            r#"<html><head><meta charset="gbk"></head><body><p title="提示信息">你好世界</p></body></html>"#,
+        );
+        let doc = StructuredDocument::analyze(&bytes, "gbk.html").unwrap();
+        let results: Vec<_> = doc
+            .units
+            .iter()
+            .map(|u| UnitResult::done(u, format!("译:{}", u.source_text)))
+            .collect();
+        let out = doc.rebuild(&results).unwrap().bytes;
+        let (decoded, _, had_err) = encoding_rs::GBK.decode(&out);
+        assert!(!had_err);
+        assert!(decoded.contains("译:你好世界"), "{decoded}");
+        assert!(
+            decoded.contains(r#"charset="gbk""#) || decoded.contains("charset=gbk"),
+            "{decoded}"
+        );
+    }
+
+    #[test]
     fn html_truncated_closing_tag_at_eof_is_safe() {
         let result = StructuredDocument::analyze(b"<p>ok</p></", "truncated.html");
         assert!(result.is_ok());

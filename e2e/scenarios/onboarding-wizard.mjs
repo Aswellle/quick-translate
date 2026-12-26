@@ -40,9 +40,27 @@ export async function run() {
   const app = await launchApp();
   try {
     const ws = await connectToWindow(app.port, "#onboarding", { timeoutMs: 20000 });
-    await ws.waitFor(`document.body.textContent.includes("欢迎使用 QuickTranslate")`, {
-      timeoutMs: 15000,
-    });
+    // 首启时 popup 的 tryOpenWizard 与后端启动序列可能并发触发向导窗口创建/导航，
+    // CDP target 出现后页面上下文可能正在切换（Execution context destroyed）——
+    // 外层短重试吸收导航窗口期，不掩盖真实超时。
+    {
+      const deadline = Date.now() + 20000;
+      let lastErr = null;
+      let ok = false;
+      while (Date.now() < deadline && !ok) {
+        try {
+          await ws.waitFor(
+            `!!(document.body && document.body.textContent.includes("欢迎使用 QuickTranslate"))`,
+            { timeoutMs: 3000 }
+          );
+          ok = true;
+        } catch (e) {
+          lastErr = e;
+          await new Promise((r) => setTimeout(r, 400));
+        }
+      }
+      if (!ok) throw lastErr;
+    }
 
     // ── 1. 首屏稳定性 ──────────────────────────────────────────────────
     const first = await sampleScrollContainer(ws, 24, 40);

@@ -45,10 +45,23 @@ node e2e/run.mjs smoke        # 指定场景
 | `document-workspace` | 长文本分段任务、真实译文、文稿不入历史、任务清除 |
 | `workspace-dock` | 工作区贴右边缘、尺寸区间、模式切换、滚动条稳定、控件可达、字符计数/清空/语言交换 |
 | `onboarding-wizard` | 向导首屏与切步无滚动条抖动、撒花 canvas 可绘制且自行清理 |
+| `document-structured` | HTML 提示属性 / RTF 页眉页脚导入、`structure_preserved` 线值、真实翻译与结构导出落盘（扩展名强制、源文件不变、去重）、文稿不入历史 |
+| `manual-privacy` | 「不存历史」IPC 与 UI 双路径（0 历史写入、徽标、不持久化配置）、文本敏感确认取消/放行 force 链路 |
+| `cross-module-sync` | 设置窗口改 `target_lang` / `sensitive_filter_enabled` 经 `config-changed` 实时同步到工作区与文稿门，历史窗口来源筛选隔离文稿记录 |
+| `document-lifecycle` | 取消任务「继续翻译」补跑剩余段且成功段不重译、挂载恢复自动切文稿页与真实字符数、敏感门取消后「开始翻译」恢复入口、知情确认主蓝按钮、未启动任务「清除」不弹误导框、「导入新文档」按钮 |
+
+## 视觉审计（非断言套件）
+
+`node e2e/visual-audit.mjs` 启动隔离实例并按关键 UI/UX 点位抓取 2x
+（`deviceScaleFactor: 2`）高清截图与对比度/溢出探针，输出到本地
+`docs/reports/visual-audit-2026-12-26/`（gitignored）。脚本绝不调用会弹原生
+文件对话框的 `pick_document_file`，且全程关闭剪贴板监控。
 
 ## 已知边界
 
 - `manual-translate`、`clipboard-translate` 与 `document-workspace` 依赖
-  Google 免费源可达；网络不可用时这几条会失败（环境问题，报告中单独标注）
+  Google 免费源可达；`document-structured` / `manual-privacy` /
+  `cross-module-sync` / `document-lifecycle` 的真实翻译段也需要 Google 可达
+  （网络不可用时显式报错或在脚本内标注环境原因，不伪装通过）
 - 快捷键的 OS 级注册冲突提示、托盘菜单点击、更新器不在 e2e 范围
   （需要真实的系统级交互或签名凭证）

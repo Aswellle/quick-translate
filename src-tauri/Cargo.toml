@@ -124,6 +124,10 @@ objc2-app-kit = { version = "0.3", features = [
 core-graphics = "0.25"
 
 [dev-dependencies]
+# 命令级集成测试：用 MockRuntime 走真实 IPC 派发（on_message → CommandArg 解析 → handler），
+# 覆盖 State/AppHandle 注入、参数 camelCase 反序列化与 AppError {code,message} 序列化。
+# `test` feature 仅 dev-dependencies 开启：正式构建（含 release/updater 包）不编译 tauri::test。
+tauri = { version = "2.12", features = ["test"] }
 # 文稿导入测试现场构造 DOCX（zip 包）作为合成样本 —— 不引入任何真实
 # 用户文档。ZipWriter 需要写特性，故与正式依赖分开声明。
 zip = { version = "4", default-features = false, features = ["deflate"] }

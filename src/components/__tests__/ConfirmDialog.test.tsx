@@ -101,4 +101,48 @@ describe("ConfirmDialog", () => {
     expect(main.getAttribute("inert")).toBeNull();
     expect(document.activeElement).toBe(container.querySelector("#trigger"));
   });
+
+  it("默认 danger 形态为红色危险按钮；tone=warning 时改用琥珀图标与主蓝按钮（知情授权不误导成删除）", () => {
+    act(() => {
+      root.render(
+        <div>
+          <ConfirmDialog
+            title="删除？"
+            description="默认"
+            confirmLabel="清除"
+            onConfirm={() => {}}
+            onCancel={() => {}}
+          />
+        </div>
+      );
+    });
+    let dlg = container.querySelector('[role="alertdialog"]')!;
+    let confirmBtn = Array.from(dlg.querySelectorAll("button")).find(
+      (b) => (b.textContent ?? "").trim() === "清除"
+    )!;
+    expect(confirmBtn.className).toContain("danger-fill");
+    expect(dlg.textContent).toContain("默认");
+
+    act(() => {
+      root.render(
+        <div>
+          <ConfirmDialog
+            tone="warning"
+            title="疑似敏感内容"
+            description="尚未发送"
+            confirmLabel="仍要翻译"
+            onConfirm={() => {}}
+            onCancel={() => {}}
+          />
+        </div>
+      );
+    });
+    dlg = container.querySelector('[role="alertdialog"]')!;
+    confirmBtn = Array.from(dlg.querySelectorAll("button")).find(
+      (b) => (b.textContent ?? "").trim() === "仍要翻译"
+    )!;
+    expect(confirmBtn.className).toContain("accent-fill");
+    expect(confirmBtn.className).not.toContain("danger-fill");
+    expect(dlg.querySelector("svg.text-amber-700")).toBeTruthy();
+  });
 });

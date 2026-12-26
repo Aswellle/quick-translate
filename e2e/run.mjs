@@ -11,6 +11,10 @@ import { run as clipboardTranslate } from "./scenarios/clipboard-translate.mjs";
 import { run as documentWorkspace } from "./scenarios/document-workspace.mjs";
 import { run as workspaceDock } from "./scenarios/workspace-dock.mjs";
 import { run as onboardingWizard } from "./scenarios/onboarding-wizard.mjs";
+import { run as documentStructured } from "./scenarios/document-structured.mjs";
+import { run as manualPrivacy } from "./scenarios/manual-privacy.mjs";
+import { run as crossModuleSync } from "./scenarios/cross-module-sync.mjs";
+import { run as documentLifecycle } from "./scenarios/document-lifecycle.mjs";
 
 const ALL = {
   smoke,
@@ -21,6 +25,10 @@ const ALL = {
   "document-workspace": documentWorkspace,
   "workspace-dock": workspaceDock,
   "onboarding-wizard": onboardingWizard,
+  "document-structured": documentStructured,
+  "manual-privacy": manualPrivacy,
+  "cross-module-sync": crossModuleSync,
+  "document-lifecycle": documentLifecycle,
 };
 
 const requested = process.argv.slice(2);
