@@ -113,4 +113,26 @@ describe("ExportDialog", () => {
     });
     expect(container.querySelector('[role="dialog"]')).toBeNull();
   });
+
+  it("未选中格式圆环使用可辨识描边（非 1.14:1 的浅边框），文件名使用高对比二级文字色", () => {
+    openDialog();
+    const radios = Array.from(container.querySelectorAll('[role="radio"]'));
+    expect(radios.length).toBe(3);
+    for (const r of radios) {
+      const circle = r.querySelector("span.rounded-full") as HTMLElement;
+      expect(circle).toBeTruthy();
+      const isChecked = r.getAttribute("aria-checked") === "true";
+      if (isChecked) {
+        expect(circle.className).toContain("border-[var(--system-blue)]");
+      } else {
+        expect(circle.className).toContain("border-[var(--text-tertiary)]");
+        expect(circle.className).not.toContain("border-[var(--border-secondary)]");
+      }
+    }
+    const fnEl = Array.from(container.querySelectorAll("p")).find((p) =>
+      (p.textContent ?? "").startsWith("quicktranslate-history-")
+    );
+    expect(fnEl).toBeTruthy();
+    expect(fnEl!.className).toContain("text-[var(--text-secondary)]");
+  });
 });

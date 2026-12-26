@@ -118,6 +118,8 @@ function snap(over: Partial<DocumentJobSnapshot> = {}): DocumentJobSnapshot {
     structure_preservation: "structure_preserved",
     supports_same_format_export: true,
     warnings: [],
+    total_chars: 100,
+    page_count: null,
     primary_provider: null,
     providers: [],
     error_reasons: [],
