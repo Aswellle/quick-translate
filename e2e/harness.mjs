@@ -125,6 +125,8 @@ export async function connectTarget(wsUrl) {
   await send("Runtime.enable");
 
   return {
+    /** 原始 CDP 发送（供高清截图 Emulation.setDeviceMetricsOverride 等使用） */
+    send,
     /** 在页面上下文求值；awaitPromise=true 时等待 Promise */
     async evaluate(expression, { awaitPromise = false } = {}) {
       let r;
@@ -136,9 +138,13 @@ export async function connectTarget(wsUrl) {
       }
       if (r.exceptionDetails) {
         const d = r.exceptionDetails;
-        throw new Error(
-          `Runtime.evaluate 异常: ${d.exception?.description ?? d.text ?? JSON.stringify(d).slice(0, 200)} | expr: ${expression.slice(0, 60)}`
-        );
+        const desc =
+          d.exception?.description ??
+          (d.exception?.value !== undefined
+            ? JSON.stringify(d.exception.value)
+            : d.text) ??
+          JSON.stringify(d).slice(0, 200);
+        throw new Error(`Runtime.evaluate 异常: ${desc} | expr: ${expression.slice(0, 60)}`);
       }
       return r.result.value;
     },
@@ -149,12 +155,12 @@ export async function connectTarget(wsUrl) {
         { awaitPromise: true }
       );
     },
-    /** 轮询等待页面条件成立 */
+    /** 轮询等待页面条件成立（expression 返回 Promise 时会等待其 resolve 值） */
     async waitFor(expression, { timeoutMs = 10000, intervalMs = 250 } = {}) {
       const deadline = Date.now() + timeoutMs;
       let last;
       while (Date.now() < deadline) {
-        last = await this.evaluate(expression);
+        last = await this.evaluate(expression, { awaitPromise: true });
         if (last) return last;
         await sleep(intervalMs);
       }
@@ -221,7 +227,7 @@ export async function connectMainWindow(port, { timeoutMs = 20000 } = {}) {
  *  —— 需要 hash 导航的场景先点「跳过」完成向导。返回是否跳过了。 */
 export async function skipOnboardingIfShowing(page) {
   const hasWizard = await page.evaluate(
-    `document.body.textContent.includes("欢迎使用 QuickTranslate")`
+    `!!(document.body && document.body.textContent.includes("欢迎使用 QuickTranslate"))`
   );
   if (!hasWizard) return false;
   await page.evaluate(`(() => {

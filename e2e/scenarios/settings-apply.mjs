@@ -45,9 +45,22 @@ export async function run() {
     );
 
     // 3. 就近状态提示出现（role=status，绿色已开启/已关闭）
-    await page.waitFor(`!!document.querySelector('[role="status"]')`, {
-      timeoutMs: 3000,
-    });
+    // 等开关自身的 busy 解除（aria-checked 已翻转且按钮不再 disabled），
+    // 且就近 role="status" 区域有真实非空文案（ToggleRow 常驻空 live region
+    // 本身也带 role="status"，只判断节点存在会误判）。
+    await page.waitFor(
+      `(() => {
+        const sw = [...document.querySelectorAll('[role="switch"]')].find((s) =>
+          s.getAttribute("aria-label") === "剪贴板监控"
+        );
+        if (!sw || sw.disabled || sw.getAttribute("aria-checked") !== "${!beforeEnabled}") return false;
+        const row = sw.parentElement;
+        const st = row ? [...row.querySelectorAll('[role="status"]')].find((el) => (el.textContent || "").trim().length > 0) : null;
+        return !!st;
+      })()`,
+      { timeoutMs: 8000 }
+    );
+    await sleep(100);
 
     // 4. 切回原值（还原现场；隔离目录反正会删，这里保证断言对称）
     await page.evaluate(
@@ -55,7 +68,8 @@ export async function run() {
         const sw = [...document.querySelectorAll('[role="switch"]')].find(
           (s) => s.getAttribute("aria-label") === "剪贴板监控"
         );
-        sw?.click();
+        if (!sw || sw.disabled) return;
+      sw.click();
       })()`
     );
     await page.waitFor(
