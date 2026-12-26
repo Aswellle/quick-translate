@@ -430,6 +430,78 @@ mod tests {
     }
 
     #[test]
+    fn epub_validate_rebuild_rejects_tampered_stylesheets_scripts_and_opf() {
+        use super::{DocumentAdapter, EpubAdapter};
+        let container = r#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
+        let opf = r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata><title>T</title><language>en</language></metadata><manifest><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/><item id="css" href="style.css" media-type="text/css"/><item id="js" href="app.js" media-type="application/javascript"/></manifest><spine><itemref idref="c1"/></spine></package>"#;
+        let ch1 = br#"<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><body><p title="Chapter tip">Original body</p></body></html>"#;
+        let css = b"p { color: black; }";
+        let js = b"console.log(1);";
+        let entries: [(&str, &[u8]); 5] = [
+            ("META-INF/container.xml", container.as_bytes()),
+            ("OEBPS/content.opf", opf.as_bytes()),
+            ("OEBPS/c1.xhtml", ch1),
+            ("OEBPS/style.css", css),
+            ("OEBPS/app.js", js),
+        ];
+        let bytes = build_epub(&entries, &[]);
+        let doc = StructuredDocument::analyze(&bytes, "book.epub").unwrap();
+
+        let results: Vec<_> = doc
+            .units
+            .iter()
+            .map(|u| UnitResult::done(u, format!("[{}]", u.source_text)))
+            .collect();
+        let artifact = doc.rebuild(&results).unwrap();
+        assert!(EpubAdapter
+            .validate_rebuild(&bytes, &doc.manifest, &artifact.bytes)
+            .is_ok());
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&artifact.bytes)).unwrap();
+        let mut xhtml = String::new();
+        std::io::Read::read_to_string(&mut archive.by_name("OEBPS/c1.xhtml").unwrap(), &mut xhtml)
+            .unwrap();
+        assert!(xhtml.contains(r#"title="[Chapter tip]""#), "{xhtml}");
+        drop(archive);
+
+        for target in [
+            "OEBPS/style.css",
+            "OEBPS/app.js",
+            "OEBPS/content.opf",
+            "mimetype",
+        ] {
+            let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let opts = zip::write::SimpleFileOptions::default().compression_method(
+                if target == "mimetype" {
+                    zip::CompressionMethod::Stored
+                } else {
+                    zip::CompressionMethod::Deflated
+                },
+            );
+            let mut src_archive =
+                zip::ZipArchive::new(std::io::Cursor::new(&artifact.bytes)).unwrap();
+            for i in 0..src_archive.len() {
+                let mut f = src_archive.by_index(i).unwrap();
+                let name = f.name().to_string();
+                let mut buf = Vec::new();
+                std::io::Read::read_to_end(&mut f, &mut buf).unwrap();
+                drop(f);
+                if name == target {
+                    buf.extend_from_slice(b"/*tampered*/");
+                }
+                out.start_file(name, opts).unwrap();
+                std::io::Write::write_all(&mut out, &buf).unwrap();
+            }
+            let tampered = out.finish().unwrap().into_inner();
+            assert!(
+                EpubAdapter
+                    .validate_rebuild(&bytes, &doc.manifest, &tampered)
+                    .is_err(),
+                "被篡改的非正文部件 {target} 必须被 validate_rebuild 拒绝"
+            );
+        }
+    }
+
+    #[test]
     fn epub_malformed_or_missing_manifest_fails_closed() {
         let container = r#"<?xml version="1.0"?><container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
 
