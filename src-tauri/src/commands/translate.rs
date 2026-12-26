@@ -548,141 +548,7 @@ mod tests {
         assert!(resolve_explicit_target_lang("a".repeat(64).to_string()).is_err());
     }
 
-    struct EphemeralTestRig {
-        state: crate::state::AppState,
-        persistence: std::sync::Arc<crate::system::persistence::PersistenceWriter>,
-        fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    }
-
-    impl EphemeralTestRig {
-        async fn history_rows(&self) -> i64 {
-            self.state
-                .history
-                .count(None, false, None, None, None)
-                .await
-                .unwrap()
-        }
-
-        async fn cache_stats(&self) -> Vec<(String, i64, i64)> {
-            self.state.cache.test_entries().await
-        }
-
-        async fn teardown(self) {
-            self.persistence.shutdown().await;
-        }
-    }
-
-    async fn build_ephemeral_rig() -> EphemeralTestRig {
-        use crate::domain::cache::TranslationCache;
-        use crate::domain::config::ConfigService;
-        use crate::domain::history::HistoryRepository;
-        use crate::domain::translator::{TranslationEngine, TranslationProvider};
-        use crate::infra::database::{run_migrations, Db};
-        use crate::infra::http_client::HttpClient;
-        use crate::runtime::status::no_notifier;
-        use crate::runtime::RuntimeStatus;
-        use crate::system::clipboard::MonitorController;
-        use crate::system::persistence::PersistenceWriter;
-        use crate::types::{ProviderInfo, TranslationResult};
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
-
-        struct MockProvider {
-            fail: Arc<AtomicBool>,
-        }
-
-        #[async_trait::async_trait]
-        impl TranslationProvider for MockProvider {
-            async fn translate(
-                &self,
-                text: &str,
-                target_lang: &str,
-            ) -> Result<TranslationResult, crate::error::AppError> {
-                if self.fail.load(Ordering::Relaxed) {
-                    return Err(crate::error::AppError::Timeout { timeout_secs: 1 });
-                }
-                Ok(TranslationResult {
-                    source_text: text.to_string(),
-                    translated_text: format!("[译]{}", text),
-                    detected_source_lang: "en".to_string(),
-                    target_lang: target_lang.to_string(),
-                    provider: "google".to_string(),
-                    duration_ms: 1,
-                    truncated: false,
-                })
-            }
-
-            fn info(&self) -> ProviderInfo {
-                ProviderInfo {
-                    id: "google".to_string(),
-                    name: "Google".to_string(),
-                    requires_api_key: false,
-                    is_available: true,
-                }
-            }
-
-            async fn validate_credentials(&self) -> Result<bool, crate::error::AppError> {
-                Ok(true)
-            }
-        }
-
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        run_migrations(&conn).unwrap();
-        let db = Db::available(std::sync::Arc::new(tokio::sync::Mutex::new(conn)));
-        let config_svc = {
-            let db_for_cfg = db.clone();
-            tokio::task::spawn_blocking(move || ConfigService::load(db_for_cfg))
-                .await
-                .unwrap()
-        };
-        let config = Arc::new(tokio::sync::RwLock::new(config_svc));
-        {
-            let mut cfg = config.write().await;
-            cfg.set("sensitive_filter_enabled", "false").await.unwrap();
-            cfg.set("glossary_enabled", "false").await.unwrap();
-        }
-        let history = Arc::new(HistoryRepository::new(db.clone()));
-        let cache = Arc::new(TranslationCache::new(db.clone()));
-        let monitor = Arc::new(MonitorController::new());
-        let runtime = RuntimeStatus::new(monitor.clone(), no_notifier());
-        let persistence = Arc::new(PersistenceWriter::spawn_without_events(
-            history.clone(),
-            cache.clone(),
-            runtime.clone(),
-        ));
-        let translator = Arc::new(TranslationEngine::new(Arc::new(HttpClient::new())));
-        let fail = Arc::new(AtomicBool::new(false));
-        translator
-            .register_provider(Box::new(MockProvider { fail: fail.clone() }))
-            .await;
-        translator.set_fallback_enabled(false).await;
-
-        let state = crate::state::AppState {
-            translator,
-            config,
-            history,
-            cache,
-            persistence: persistence.clone(),
-            runtime,
-            popup_watch: crate::system::popup_watch::PopupWatch::detached_for_test(),
-            http_client: Arc::new(HttpClient::new()),
-            coordinator: Arc::new(crate::system::translation::TranslationCoordinator::new()),
-            clipboard_monitor: monitor,
-            hotkeys: Arc::new(crate::system::hotkeys::HotkeyManager::new()),
-            glossary: Arc::new(crate::domain::glossary::GlossaryRepository::new(db.clone())),
-            glossary_sync: Arc::new(crate::system::glossary_sync::GlossarySyncStore::new(
-                db.clone(),
-            )),
-            documents: Arc::new(crate::system::document::DocumentJobManager::new(Arc::new(
-                |_| {},
-            ))),
-        };
-        EphemeralTestRig {
-            state,
-            persistence,
-            fail,
-        }
-    }
+    use crate::test_support::{build_ephemeral_rig, MOCK_TIMEOUT};
 
     /// 「不存历史」模式：真实跑完后端翻译流程后，SQLite 历史与缓存表零新增、
     /// 已有缓存行的 LRU 命中计数不变、「上一次翻译」不被覆盖；关闭开关后恢复正常落盘。
@@ -730,7 +596,8 @@ mod tests {
         );
 
         // 2) no_history = true 且翻译源全部失败：回退到既有缓存，但不改 LRU 计数
-        rig.fail.store(true, std::sync::atomic::Ordering::Relaxed);
+        rig.behavior
+            .store(MOCK_TIMEOUT, std::sync::atomic::Ordering::Relaxed);
         let before_cache = rig.cache_stats().await;
         let r2 = super::translate_text_inner(
             &rig.state,
@@ -756,7 +623,10 @@ mod tests {
         );
 
         // 3) 关闭开关后恢复正常写历史与缓存
-        rig.fail.store(false, std::sync::atomic::Ordering::Relaxed);
+        rig.behavior.store(
+            crate::test_support::MOCK_OK,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         super::translate_text_inner(
             &rig.state,
             "normal again".to_string(),
