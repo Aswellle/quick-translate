@@ -104,6 +104,9 @@ export function GlossaryTab({
   const reloadSeqRef = useRef(0);
   const formCardRef = useRef<HTMLDivElement>(null);
   const sourceTermInputRef = useRef<HTMLInputElement>(null);
+  const listCardRef = useRef<HTMLDivElement>(null);
+  const entryRowRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+  const pendingRevealEntryIdRef = useRef<number | null>(null);
 
   const noteInfo = providerNote(draft.provider);
   const pairInvalid = sourceLang === targetLang;
@@ -138,6 +141,21 @@ export function GlossaryTab({
     void reload();
   }, [reload, pairInvalid]);
 
+  // 新增/更新成功后把视线带到刚落库的条目行：列表按 source_term 排序，
+  // 新条目不一定排在第一行，且整卡默认在首屏视口下方；只重载不滚动时
+  // 用户只看到表单清空，不知道术语去了哪。
+  useEffect(() => {
+    const targetId = pendingRevealEntryIdRef.current;
+    if (targetId === null || loading) return;
+    pendingRevealEntryIdRef.current = null;
+    const row = entryRowRefs.current.get(targetId);
+    (row ?? listCardRef.current)?.scrollIntoView?.({
+      behavior: "smooth",
+      block: "nearest",
+    });
+    row?.focus({ preventScroll: true });
+  }, [entries, loading]);
+
   const resetForm = () => {
     setEditingId(null);
     setSourceTerm("");
@@ -164,11 +182,13 @@ export function GlossaryTab({
     };
     try {
       if (editingId === null) {
-        await createGlossaryEntry(input);
+        const created = await createGlossaryEntry(input);
         toast("术语已添加", "success");
+        pendingRevealEntryIdRef.current = created.id;
       } else {
         await updateGlossaryEntry(editingId, input);
         toast("术语已更新", "success");
+        pendingRevealEntryIdRef.current = editingId;
       }
       resetForm();
       await reload();
@@ -443,7 +463,7 @@ export function GlossaryTab({
           </div>
 
           {/* 条目列表 */}
-          <div className="macos-card divide-y divide-[var(--border-secondary)] overflow-hidden">
+          <div ref={listCardRef} className="macos-card divide-y divide-[var(--border-secondary)] overflow-hidden">
             {loading ? (
               <p className="px-3 py-4 text-[12px] text-[var(--text-tertiary)]">正在读取…</p>
             ) : loadError ? (
@@ -467,7 +487,16 @@ export function GlossaryTab({
               </p>
             ) : (
               entries.map((entry) => (
-                <div key={entry.id} className="px-3 py-2 flex items-start justify-between gap-2">
+                <div
+                  key={entry.id}
+                  ref={(el) => {
+                    if (el) entryRowRefs.current.set(entry.id, el);
+                    else entryRowRefs.current.delete(entry.id);
+                  }}
+                  data-glossary-entry-id={entry.id}
+                  tabIndex={-1}
+                  className="px-3 py-2 flex items-start justify-between gap-2 outline-none focus-visible:bg-[var(--hover-bg)]"
+                >
                   <div className="min-w-0">
                     <div className="text-[13px] text-[var(--text-primary)] break-words">
                       {entry.source_term} → {entry.target_term}

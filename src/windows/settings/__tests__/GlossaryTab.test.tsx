@@ -118,6 +118,7 @@ describe("GlossaryTab", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    Element.prototype.scrollIntoView = vi.fn();
     applyConfig.mockClear();
     // 清掉上一个测试遗留的容器：多个测试渲染同名 id 的控件后，jsdom 的
     // querySelector("#id") 走文档级 getElementById 快路径，首个同 id 元素
@@ -192,6 +193,54 @@ describe("GlossaryTab", () => {
       note: "",
       case_sensitive: true,
     });
+  });
+
+  it("添加成功后滚动到刚落库的条目行并聚焦（按字母序不一定在首行）", async () => {
+    const banana: GlossaryEntry = {
+      id: 10,
+      source_lang: "en",
+      target_lang: "zh",
+      source_term: "Banana",
+      target_term: "香蕉",
+      note: "",
+      case_sensitive: false,
+      created_at: 0,
+      updated_at: 0,
+    };
+    const zebra: GlossaryEntry = {
+      id: 11,
+      source_lang: "en",
+      target_lang: "zh",
+      source_term: "Zebra",
+      target_term: "斑马",
+      note: "",
+      case_sensitive: false,
+      created_at: 0,
+      updated_at: 0,
+    };
+    // 首次加载只有 Banana；创建成功后 reload 返回按字母序排序的 [Banana, Zebra]
+    mockedList.mockResolvedValueOnce([banana]);
+    mockedList.mockResolvedValueOnce([banana, zebra]);
+    mockedCreate.mockResolvedValue(zebra);
+
+    render();
+    await act(async () => {});
+    expect(Element.prototype.scrollIntoView).not.toHaveBeenCalled();
+
+    setInputByLabel(container, "原文术语", "Zebra");
+    setInputByLabel(container, "目标译法", "斑马");
+    await act(async () => {
+      clickByText(container, "添加术语");
+    });
+    await act(async () => {});
+
+    const targetRow = container.querySelector('[data-glossary-entry-id="11"]') as HTMLDivElement;
+    expect(targetRow).toBeTruthy();
+    expect(Element.prototype.scrollIntoView).toHaveBeenCalledTimes(1);
+    expect(
+      (Element.prototype.scrollIntoView as ReturnType<typeof vi.fn>).mock.instances[0]
+    ).toBe(targetRow);
+    expect(document.activeElement).toBe(targetRow);
   });
 
   it("当前翻译源不支持术语表时如实说明", async () => {
