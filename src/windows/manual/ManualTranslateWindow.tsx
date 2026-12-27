@@ -525,10 +525,13 @@ export function ManualTranslateWindow() {
     };
   }, []);
 
-  /** 作废进行中的文本翻译与长文本建任务：迟到的响应不再写入状态。 */
+  /** 原文或语言变化时作废进行中的文本任务，并清掉与新输入不再对应的旧译文和错误。 */
   const invalidateTextWork = useCallback(() => {
     textReq.current += 1;
     setBusy(false);
+    setResult(null);
+    setLastResultEphemeral(false);
+    setError(null);
     if (longTextPending.current) {
       longTextPending.current = false;
       longTextReq.current += 1;
@@ -536,7 +539,7 @@ export function ManualTranslateWindow() {
     }
   }, []);
 
-  // 语言切换后旧语言的结果已不适用：作废在途请求，避免张冠李戴。
+  // 语言切换后旧语言的结果已不适用：作废在途请求并清掉旧译文，避免误复制。
   useEffect(() => {
     invalidateTextWork();
   }, [sourceLang, targetLang, invalidateTextWork]);
@@ -805,9 +808,6 @@ export function ManualTranslateWindow() {
   const clearText = useCallback(() => {
     invalidateTextWork();
     setText("");
-    setResult(null);
-    setLastResultEphemeral(false);
-    setError(null);
     pendingSensitiveText.current = null;
     setPendingSensitive(false);
     textareaRef.current?.focus();

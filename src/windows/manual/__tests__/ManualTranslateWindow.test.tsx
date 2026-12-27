@@ -211,6 +211,36 @@ describe("ManualTranslateWindow", () => {
     expect(container.textContent).not.toContain("未写入历史与缓存");
   });
 
+  it("修改原文或切换目标语言后清掉旧译文，不再展示与当前输入不符的结果", async () => {
+    mockedTranslate.mockResolvedValue({
+      source_text: "Knowledge is power.",
+      translated_text: "知识就是力量。",
+      detected_source_lang: "en",
+      target_lang: "zh",
+      provider: "deepl",
+      duration_ms: 120,
+      truncated: false,
+    });
+    render();
+    setInput(container, "Knowledge is power.");
+    await act(async () => {
+      submitButton(container).click();
+    });
+    expect(container.textContent).toContain("知识就是力量。");
+
+    // 修改原文后旧译文立即清空
+    setInput(container, "Climbing mountains.");
+    expect(container.textContent).not.toContain("知识就是力量。");
+
+    // 重新翻译出结果后切换目标语言，旧语言译文同样清空
+    await act(async () => {
+      submitButton(container).click();
+    });
+    expect(container.textContent).toContain("知识就是力量。");
+    setSelect(container, 1, "en");
+    expect(container.textContent).not.toContain("知识就是力量。");
+  });
+
   it("选择显式源语言后随翻译请求下发", async () => {
     mockedTranslate.mockResolvedValue({
       source_text: "hello",
