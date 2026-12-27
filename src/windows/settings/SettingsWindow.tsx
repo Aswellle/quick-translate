@@ -45,7 +45,13 @@ import {
   formatAccelerator,
   isMacPlatform,
 } from "@/lib/hotkeys";
-import { providerStateLabel, STATE_TONE_CLASS } from "@/lib/providerState";
+import {
+  providerStateLabel,
+  STATE_TONE_CLASS,
+  testConnectionResultFromError,
+  testResultBadge,
+  type TestConnectionResult,
+} from "@/lib/providerState";
 import { useConfigStore } from "@/stores/configStore";
 import { TrendChart, ProviderChart } from "./StatsDashboard";
 import { applyTheme } from "@/hooks/useTheme";
@@ -100,7 +106,7 @@ export function SettingsWindow({
   const [saveStatus, setSaveStatus] = useState<"idle" | "ok" | "err">("idle");
   const [saveStatusText, setSaveStatusText] = useState<string>("");
   const [testingId, setTestingId] = useState<string | null>(null);
-  const [testResults, setTestResults] = useState<Record<string, boolean | null>>({});
+  const [testResults, setTestResults] = useState<Record<string, TestConnectionResult>>({});
   const [stats, setStats] = useState<StatsResult | null>(null);
   const [statsLoading, setStatsLoading] = useState(false);
   // 标记哪些凭证字段在后端已配置（getConfig 返回 masked 非空值）
@@ -335,7 +341,7 @@ export function SettingsWindow({
         ? ((draftRef.current as unknown as Record<string, unknown>)[key as string])
         : undefined;
       setDraft((prev) => (prev ? { ...prev, [key]: value } : prev));
-      // 凭证字段的测试结果随输入失效：否则「验证失败」徽章在用户改完
+      // 凭证字段的测试结果随输入失效：否则「凭证无效 / 未能连通」徽章在用户改完
       // 密钥后仍然挂着，指向一个已不存在的凭证状态
       setTestResults((prev) => {
         const providerId = PROVIDERS.find((p) =>
@@ -458,18 +464,34 @@ export function SettingsWindow({
   );
 
   // 测试翻译源
-  const handleTest = useCallback(async (providerId: string) => {    setTestingId(providerId);
-    setTestResults((prev) => ({ ...prev, [providerId]: null }));
+  const handleTest = useCallback(async (providerId: string) => {
+    setTestingId(providerId);
+    setTestResults((prev) => {
+      if (!(providerId in prev)) return prev;
+      const next = { ...prev };
+      delete next[providerId];
+      return next;
+    });
+    const name = PROVIDERS.find((p) => p.id === providerId)?.name ?? providerId;
     try {
       // 凭证已在输入框 blur 时逐字段持久化（见 CredentialField），
-      // 这里直接发起验证
+      // 这里直接发起验证；Ok(false) 表示服务商明确拒绝凭证
       const ok = await validateProvider(providerId);
-      setTestResults((prev) => ({ ...prev, [providerId]: ok }));
-      if (!ok) toast(`${PROVIDERS.find((p) => p.id === providerId)?.name} 凭证无效`, "warning");
+      setTestResults((prev) => ({
+        ...prev,
+        [providerId]: ok ? "ok" : "invalid_key",
+      }));
+      if (!ok) toast(`${name} 凭证无效`, "warning");
       else toast("连接测试通过 ✓", "success");
-    } catch {
-      setTestResults((prev) => ({ ...prev, [providerId]: false }));
-      toast("连接测试失败，请检查网络", "error");
+    } catch (err) {
+      // 抛错多为网络不可达 / 超时 / 限流：不能标成「凭证无效」误导用户去改密钥
+      const result = testConnectionResultFromError(err);
+      setTestResults((prev) => ({ ...prev, [providerId]: result }));
+      if (result === "invalid_key") {
+        toast(`${name} 凭证无效`, "warning");
+      } else {
+        toast("未能连上翻译服务（网络不可达、超时或限流），请检查网络后重试", "error");
+      }
     } finally {
       setTestingId(null);
       // 重新输入凭证并验证通过后，启动时的解密失败提示应消失。
@@ -1480,7 +1502,7 @@ function ProviderTab({
   onChange: <K extends keyof AppConfig>(key: K, value: AppConfig[K]) => void;
   onTest: (id: string) => void;
   testingId: string | null;
-  testResults: Record<string, boolean | null>;
+  testResults: Record<string, TestConnectionResult>;
   maskedCredentials: Record<string, boolean>;
   providerStatus: Record<string, ProviderStatus>;
 }) {
@@ -1690,7 +1712,7 @@ function ProviderCard({
   onChange: <K extends keyof AppConfig>(key: K, value: AppConfig[K]) => void;
   onTest: () => void;
   isTesting: boolean;
-  testResult?: boolean | null;
+  testResult?: TestConnectionResult;
   maskedCredentials: Record<string, boolean>;
   runtimeStatus?: ProviderStatus;
 }) {
@@ -1731,17 +1753,23 @@ function ProviderCard({
                 </span>
               );
             })()}
-          {testResult === true && (
-            <span className="text-[12px] font-medium text-[var(--status-success-text)] flex items-center gap-0.5">
-              <svg className="w-3 h-3" viewBox="0 0 16 16" fill="none">
-                <path d="M3 8.5l3.5 3.5 6.5-7" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
-              </svg>
-              验证通过
-            </span>
-          )}
-          {testResult === false && (
-            <span className="text-[12px] font-medium text-[var(--status-danger-text)]">验证失败</span>
-          )}
+          {testResult !== undefined &&
+            (() => {
+              const badge = testResultBadge(testResult);
+              return (
+                <span
+                  title={badge.title}
+                  className={["text-[12px] font-medium flex items-center gap-0.5", STATE_TONE_CLASS[badge.tone]].join(" ")}
+                >
+                  {testResult === "ok" && (
+                    <svg className="w-3 h-3" viewBox="0 0 16 16" fill="none">
+                      <path d="M3 8.5l3.5 3.5 6.5-7" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                  )}
+                  {badge.text}
+                </span>
+              );
+            })()}
         </div>
         <div className="flex items-center gap-2.5">
           <span className="text-[12px] text-[var(--text-secondary)]">{provider.freeQuota}</span>
