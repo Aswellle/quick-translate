@@ -131,6 +131,17 @@ describe("commands.ts invoke 封装参数映射", () => {
     expect(lastCall()).toEqual(["update_glossary_entry", { id: 7, input }]);
   });
 
+  it("候选凭证临时验证命令透传 camelCase providerId 与 credentials", async () => {
+    invokeMock.mockResolvedValueOnce(true as unknown as null);
+    await expect(
+      cmd.validateProviderWithCredentials("deepl", { deepl_api_key: "candidate-key" })
+    ).resolves.toBe(true);
+    expect(lastCall()).toEqual([
+      "validate_provider_with_credentials",
+      { providerId: "deepl", credentials: { deepl_api_key: "candidate-key" } },
+    ]);
+  });
+
   it("浮窗几何与主题材质、配置批写与设置窗口直达参数", async () => {
     await cmd.setPopupTheme(true, false);
     expect(lastCall()).toEqual(["set_popup_theme", { dark: true, followSystem: false }]);

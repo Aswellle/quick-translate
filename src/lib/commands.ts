@@ -192,6 +192,14 @@ export async function validateProvider(providerId: string): Promise<boolean> {
   return invoke("validate_provider", { providerId });
 }
 
+/** 用候选凭证临时验证翻译源（不写配置、不改默认源），用于首次向导。 */
+export async function validateProviderWithCredentials(
+  providerId: string,
+  credentials: Record<string, string>
+): Promise<boolean> {
+  return invoke("validate_provider_with_credentials", { providerId, credentials });
+}
+
 /**
  * 手动覆盖敏感过滤：翻译最近一条被拦截的剪贴板内容。
  *

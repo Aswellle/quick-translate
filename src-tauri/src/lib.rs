@@ -376,6 +376,7 @@ pub fn run() {
             commands::translate::list_providers,
             commands::translate::get_provider_status,
             commands::translate::validate_provider,
+            commands::translate::validate_provider_with_credentials,
             commands::config::get_config,
             commands::config::get_credential_recovery_needed,
             commands::config::set_config,
