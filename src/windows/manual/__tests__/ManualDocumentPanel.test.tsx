@@ -249,7 +249,10 @@ describe("ManualTranslateWindow 文稿面板", () => {
     expect(container.textContent).toContain("待开始");
   });
 
-  it("超大文档首屏只拉取窗口前缀并挂载前 300 段，按需扩展不一次拉全量", async () => {
+  // 本用例真实挂载 2300 个分段卡片（含每段 CopyButton）：单跑约 2.5s，
+  // 全量并行跑时 CPU 争抢会超过默认 5s 超时，且超时中断 act 会连累后续用例。
+  // 断言规模不缩水，仅给这一条用例显式放宽超时。
+  it("超大文档首屏只拉取窗口前缀并挂载前 300 段，按需扩展不一次拉全量", { timeout: 20_000 }, async () => {
     mockedPick.mockResolvedValue("C:/docs/big.docx");
     mockedImport.mockResolvedValue({
       ...INFO,
