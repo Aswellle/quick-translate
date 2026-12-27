@@ -301,8 +301,16 @@ export async function toggleStarRecord(id: string): Promise<boolean> {
   return invoke("toggle_star_record", { id });
 }
 
-export async function exportHistory(): Promise<string> {
-  return invoke("export_history");
+/**
+ * 导出历史记录为 JSON 字符串。
+ * 传入筛选条件（`search` / `starred_only` / `source_type` / `language_pair` / `provider`）
+ * 时按当前筛选导出全部匹配记录（不受分页限制）；不传参数导出全库。
+ */
+export async function exportHistory(
+  filters?: Omit<HistoryQuery, "limit" | "offset">
+): Promise<string> {
+  if (!filters) return invoke("export_history");
+  return invoke("export_history", { params: { ...filters, limit: 0, offset: 0 } });
 }
 
 /**

@@ -200,11 +200,43 @@ export function HistoryWindow() {
     setExportDialogOpen(false);
   }, []);
 
+  const hasActiveConditions =
+    searchQuery.trim().length > 0 ||
+    starredOnly ||
+    sourceFilter !== null ||
+    languagePairFilter !== null ||
+    providerFilter !== null;
+
   const handleExport = useCallback(async () => {
+    // 导出范围必须与确认框展示的范围一致：用户在什么筛选/搜索结果下点导出，
+    // 写出的就是什么记录（含所有匹配页，不受当前分页截断），不能导成全库。
     setExportDialogOpen(false);
     setExporting(true);
     try {
-      const json = await exportHistory();
+      const {
+        searchQuery: q,
+        starredOnly: starred,
+        sourceFilter: src,
+        languagePairFilter: pair,
+        providerFilter: prov,
+      } = useHistoryStore.getState();
+      const hasConditions =
+        q.trim().length > 0 ||
+        starred ||
+        src !== null ||
+        pair !== null ||
+        prov !== null;
+      const json = await exportHistory(
+        hasConditions
+          ? {
+              search: q.trim() || undefined,
+              starred_only: starred || undefined,
+              source_type: src || undefined,
+              language_pair: pair || undefined,
+              provider: prov || undefined,
+            }
+          : undefined
+      );
       const records: Array<{
         id: string;
         source_text: string;
@@ -486,6 +518,7 @@ export function HistoryWindow() {
           format={exportFormat}
           onFormatChange={setExportFormat}
           count={total}
+          filtered={hasActiveConditions}
           destination={exportDestination}
           fileName={`quicktranslate-history-${new Date().toISOString().slice(0, 10)}.${
             exportFormat === "markdown" ? "md" : exportFormat

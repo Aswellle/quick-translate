@@ -102,10 +102,20 @@ pub async fn toggle_star_record(
     Ok(starred)
 }
 
-/// 导出全部历史记录为 JSON 字符串
+/// 导出历史记录为 JSON 字符串。
+///
+/// 传入 `params` 时按当前搜索 / 来源 / 语言对 / 翻译源 / 收藏筛选导出全部
+/// 匹配记录（忽略分页参数），与前端列表同一筛选口径，保证确认框里的条数与
+/// 实际写出的记录一致；不传 `params` 保持导出全部，兼容旧调用。
 #[tauri::command]
-pub async fn export_history(state: State<'_, AppState>) -> Result<String, AppError> {
-    let records = state.history.export_all().await?;
+pub async fn export_history(
+    state: State<'_, AppState>,
+    params: Option<HistoryQuery>,
+) -> Result<String, AppError> {
+    let records = match params {
+        Some(query) => state.history.export_filtered(&query).await?,
+        None => state.history.export_all().await?,
+    };
     serde_json::to_string_pretty(&records).map_err(|e| AppError::SerdeError(e.to_string()))
 }
 
@@ -883,5 +893,132 @@ mod tests {
         assert_ne!(second, first, "第二次去重不能复用已存在的兄弟文件");
         assert!(!second.exists(), "返回的路径必须尚不存在");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 走真实 MockRuntime IPC 链验证 `export_history` 的筛选导出契约：
+    /// 传 `params` 时按搜索/来源/语言对/翻译源/收藏过滤且忽略分页；
+    /// 不传 `params` 时保持导出全部，与列表计数口径一致。
+    #[test]
+    fn export_history_ipc_respects_filters_and_defaults_to_all() {
+        use serde_json::{json, Value};
+        use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let rig = rt.block_on(crate::test_support::build_ephemeral_rig());
+        let state = rig.state.clone();
+        let app = mock_builder()
+            .manage(state.clone())
+            .invoke_handler(tauri::generate_handler![super::export_history])
+            .build(mock_context(noop_assets()))
+            .expect("build mock app");
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("build mock webview");
+        let url = if cfg!(windows) {
+            "http://tauri.localhost"
+        } else {
+            "tauri://localhost"
+        };
+
+        let mk = |id: &str, src: &str, lang: &str, provider: &str, starred: bool, source: &str| {
+            crate::types::TranslationRecord {
+                id: id.to_string(),
+                source_text: src.to_string(),
+                translated_text: format!("[译]{src}"),
+                source_lang: lang.split('→').next().unwrap_or("en").to_string(),
+                target_lang: lang.split('→').nth(1).unwrap_or("zh").to_string(),
+                provider: provider.to_string(),
+                created_at: 1_700_000_000_000,
+                duration_ms: Some(10),
+                is_starred: starred,
+                source: source.to_string(),
+            }
+        };
+        rt.block_on(async {
+            state
+                .history
+                .insert(&mk(
+                    "r1",
+                    "Knowledge mountain",
+                    "en→zh",
+                    "deepl",
+                    true,
+                    "clipboard",
+                ))
+                .await
+                .unwrap();
+            state
+                .history
+                .insert(&mk(
+                    "r2",
+                    "Knowledge river",
+                    "en→zh",
+                    "google",
+                    false,
+                    "manual",
+                ))
+                .await
+                .unwrap();
+            state
+                .history
+                .insert(&mk("r3", "Sunshine", "ja→zh", "deepl", false, "clipboard"))
+                .await
+                .unwrap();
+        });
+
+        let call = |args: Value| -> Vec<Value> {
+            let body = get_ipc_response(
+                &webview,
+                tauri::webview::InvokeRequest {
+                    cmd: "export_history".to_string(),
+                    callback: tauri::ipc::CallbackFn(0),
+                    error: tauri::ipc::CallbackFn(1),
+                    url: url.parse().unwrap(),
+                    body: tauri::ipc::InvokeBody::Json(args),
+                    headers: Default::default(),
+                    invoke_key: INVOKE_KEY.to_string(),
+                },
+            )
+            .unwrap_or_else(|e| panic!("export_history IPC 失败: {e}"));
+            let text: String = body.deserialize().unwrap();
+            serde_json::from_str(&text).unwrap()
+        };
+
+        assert_eq!(call(json!({})).len(), 3, "不传 params 仍导出全库");
+        assert_eq!(
+            call(json!({ "params": { "search": "knowledge", "limit": 0, "offset": 0 } })).len(),
+            2
+        );
+        let manual = call(json!({
+            "params": { "limit": 0, "offset": 0, "source_type": "manual" }
+        }));
+        assert_eq!(manual.len(), 1);
+        assert_eq!(manual[0]["id"], "r2");
+        let starred = call(json!({
+            "params": { "limit": 0, "offset": 0, "starred_only": true }
+        }));
+        assert_eq!(starred.len(), 1);
+        assert_eq!(starred[0]["id"], "r1");
+        // 分页参数被忽略：limit=1 仍导出全部匹配项
+        let all_deepl = call(json!({
+            "params": { "limit": 1, "offset": 0, "provider": "deepl" }
+        }));
+        assert_eq!(all_deepl.len(), 2);
+        let count = rt
+            .block_on(
+                state
+                    .history
+                    .count(Some("knowledge"), false, None, None, Some("deepl")),
+            )
+            .unwrap();
+        let matched = call(json!({
+            "params": { "limit": 0, "offset": 0, "search": "knowledge", "provider": "deepl" }
+        }));
+        assert_eq!(matched.len() as i64, count);
+
+        rt.block_on(rig.teardown());
     }
 }

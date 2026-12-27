@@ -51,6 +51,25 @@ describe("commands.ts invoke 封装参数映射", () => {
   });
 
   it("历史导出、统计区间与收藏开关", async () => {
+    await cmd.exportHistory();
+    expect(invokeMock.mock.calls[0]).toEqual(["export_history"]);
+
+    invokeMock.mockClear();
+    await cmd.exportHistory({ search: "knowledge", source_type: "clipboard", starred_only: true });
+    expect(lastCall()).toEqual([
+      "export_history",
+      {
+        params: {
+          search: "knowledge",
+          source_type: "clipboard",
+          starred_only: true,
+          limit: 0,
+          offset: 0,
+        },
+      },
+    ]);
+
+    invokeMock.mockClear();
     await cmd.exportHistoryToFile("h.md", "# hi");
     expect(lastCall()).toEqual(["export_history_to_file", { fileName: "h.md", contents: "# hi" }]);
 

@@ -174,6 +174,35 @@ impl HistoryRepository {
         Ok(new_value != 0)
     }
 
+    /// 按与 `query`/`count` 同构的筛选条件导出全部匹配记录（忽略分页，按时间倒序）。
+    pub async fn export_filtered(
+        &self,
+        params: &HistoryQuery,
+    ) -> Result<Vec<TranslationRecord>, AppError> {
+        let conn = self.conn()?;
+        let conn = conn.lock().await;
+        let keyword = params
+            .search
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (where_sql, args) = where_clause(keyword, &filters(params));
+        let sql = format!(
+            r#"SELECT id, source_text, translated_text, source_lang, target_lang,
+                      provider, created_at, duration_ms, is_starred, source
+               FROM translation_records{} ORDER BY created_at DESC, rowid DESC"#,
+            where_sql
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| AppError::DatabaseError(e.to_string()))?;
+        let records = stmt
+            .query_map(rusqlite::params_from_iter(args.iter()), map_row)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| AppError::DatabaseError(e.to_string()))?;
+        Ok(records)
+    }
+
     /// 导出所有历史记录（无分页）
     pub async fn export_all(&self) -> Result<Vec<TranslationRecord>, AppError> {
         let conn = self.conn()?;
