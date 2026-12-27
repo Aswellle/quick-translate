@@ -45,6 +45,89 @@ pub async fn set_config_batch(
     set_config_batch_inner(&state, &app, updates).await
 }
 
+/// 显式清除某个翻译源的全部已存密钥（设置页「清除已存密钥」）。
+///
+/// 普通 `set_config`/`set_config_batch` 仍拒绝空凭证，避免误把输入框空值
+/// 当成「清空已存密钥」写库。清除必须走本命令显式触发：
+/// - 只按 `translator::CREDENTIAL_KEYS` 声明的字段清空该 provider（腾讯/百度/
+///   有道一次清两键，不留半套凭证；Google 无凭证键直接报错）；
+/// - 空串经 `crypto::encrypt("")` 原样入库为空、读回为空，不改变 AES 格式，
+///   也不触碰其它翻译源的密钥或任何非凭证配置；
+/// - 持久化后重建该 provider 的空凭证实例（重建后 `is_available=false` 自动
+///   退出调度；DeepL 同时清空账号隔离的 glossary 映射），最后广播脱敏配置。
+#[tauri::command]
+pub async fn clear_provider_credentials(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    provider_id: String,
+) -> Result<(), AppError> {
+    clear_provider_credentials_inner(&app, state.inner(), &provider_id).await?;
+    // 被清除的源若正被托盘菜单引用（可用状态变化），刷新一次托盘菜单
+    tray::refresh_menu(&app).await;
+    Ok(())
+}
+
+pub(crate) async fn clear_provider_credentials_inner<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &AppState,
+    provider_id: &str,
+) -> Result<(), AppError> {
+    let fields: &[&str] = crate::domain::translator::CREDENTIAL_KEYS
+        .iter()
+        .find(|(id, _)| *id == provider_id)
+        .map(|(_, keys)| *keys)
+        .filter(|keys| !keys.is_empty())
+        .ok_or_else(|| AppError::ConfigError(format!("翻译源 {} 没有可清除的凭证", provider_id)))?;
+
+    let updates: Vec<(String, String)> = fields
+        .iter()
+        .map(|k| ((*k).to_string(), String::new()))
+        .collect();
+    state.config.write().await.set_batch(updates).await?;
+
+    // 按该 provider 的完整字段集一次性重建空凭证实例（而不是逐字段重建两次），
+    // 重建后 is_available=false，引擎调度自动跳过；健康状态一并重置。
+    let creds = fields
+        .iter()
+        .map(|k| ((*k).to_string(), String::new()))
+        .collect();
+    if let Err(e) = state
+        .translator
+        .update_provider_credentials(provider_id, creds)
+        .await
+    {
+        tracing::warn!(
+            "[clear_provider_credentials] 重建 {} 失败: {}",
+            provider_id,
+            e
+        );
+        return Err(AppError::ConfigSideEffectFailed(format!(
+            "密钥已清除，但 {} 实例重建失败（请重试）: {}",
+            provider_id, e
+        )));
+    }
+    if provider_id == "deepl" {
+        if let Err(e) = state.glossary_sync.clear_all().await {
+            tracing::warn!(
+                event = "glossary_sync_clear_failed",
+                "[clear_provider_credentials] 清除 DeepL key 后清空 glossary 映射失败: {}",
+                e
+            );
+        }
+    }
+
+    {
+        let mut cfg = state.config.write().await;
+        for key in fields {
+            cfg.clear_credential_recovery_key(key);
+        }
+    }
+
+    emit_config_changed(app, &state.config.read().await.get_all());
+    tracing::info!(event = "provider_credentials_cleared", provider = %provider_id, "已清除翻译源已存密钥");
+    Ok(())
+}
+
 /// 配置写入的单一管线：整批校验 → 持久化 → 幂等副作用。
 ///
 /// 单项与批量共用同一条路径 —— 顺序不一致曾是本仓库最年长的结构性
@@ -420,7 +503,7 @@ pub(crate) async fn apply_clipboard_monitor_switch(
 /// 路径**不广播的话，设置页重开后显示的还是打开时的旧值。
 /// 载荷直接用 `AppConfig`，前端按字段合并即可，不必在事件里重复一套
 /// 「哪些键是布尔」的类型映射。
-pub(crate) fn emit_config_changed(app: &AppHandle, cfg: &AppConfig) {
+pub(crate) fn emit_config_changed<R: tauri::Runtime>(app: &tauri::AppHandle<R>, cfg: &AppConfig) {
     let _ = app.emit("config-changed", cfg);
 }
 
@@ -663,5 +746,300 @@ mod tests {
         assert_eq!(validated.len(), 2, "掩码凭证应被过滤");
         assert_eq!(validated[0].0, "target_lang");
         assert_eq!(validated[1].0, "theme");
+    }
+
+    // ── 显式清除已存密钥（clear_provider_credentials）─────────────────────
+
+    mod clear_credentials_tests {
+        use super::*;
+        use serde_json::{json, Value};
+        use std::sync::{Arc, Mutex};
+        use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
+        use tauri::{Listener, Manager};
+
+        #[tauri::command(rename = "clear_provider_credentials")]
+        async fn clear_provider_credentials_for_ipc_test(
+            app: tauri::AppHandle<tauri::test::MockRuntime>,
+            provider_id: String,
+        ) -> Result<(), AppError> {
+            let state = app.state::<AppState>();
+            clear_provider_credentials_inner(&app, state.inner(), &provider_id).await?;
+            Ok(())
+        }
+
+        #[tauri::command(rename = "set_config")]
+        async fn set_config_for_ipc_test(
+            app: tauri::AppHandle<tauri::test::MockRuntime>,
+            key: String,
+            value: String,
+        ) -> Result<(), AppError> {
+            super::super::validate_value(&key, &value)?;
+            let state = app.state::<AppState>().inner().clone();
+            let res = state.config.write().await.set(&key, &value).await;
+            res
+        }
+
+        #[test]
+        fn clear_provider_credentials_clears_only_target_and_survives_reload() {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+
+            let rig = rt.block_on(crate::test_support::build_ephemeral_rig());
+            let state = rig.state.clone();
+
+            rt.block_on(async {
+                // 按生产 CREDENTIAL_KEYS 注册全部 5 个真实 provider 实例
+                for (id, keys) in crate::domain::translator::CREDENTIAL_KEYS {
+                    let creds = keys
+                        .iter()
+                        .map(|k| ((*k).to_string(), format!("seed-{}", k)))
+                        .collect();
+                    let p = crate::domain::translator::build_provider(
+                        id,
+                        &creds,
+                        state.http_client.clone(),
+                    )
+                    .unwrap();
+                    state.translator.register_provider(p).await;
+                }
+
+                let mut cfg = state.config.write().await;
+                for (_, keys) in crate::domain::translator::CREDENTIAL_KEYS {
+                    for k in keys.iter() {
+                        cfg.set(k, &format!("synthetic-{}", k)).await.unwrap();
+                    }
+                }
+                cfg.set("target_lang", "ja").await.unwrap();
+                drop(cfg);
+
+                // 预置一条 DeepL glossary 映射，清除 DeepL 后应被清空
+                state
+                    .glossary_sync
+                    .upsert("deepl\x01en\x01zh", "fp-1", "glossary-123")
+                    .await
+                    .unwrap();
+            });
+
+            let app = mock_builder()
+                .manage(state.clone())
+                .invoke_handler(tauri::generate_handler![
+                    clear_provider_credentials_for_ipc_test,
+                    set_config_for_ipc_test,
+                    super::super::get_config,
+                    super::super::get_credential_recovery_needed,
+                    crate::commands::translate::validate_provider,
+                ])
+                .build(mock_context(noop_assets()))
+                .expect("build mock app");
+            let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+                .build()
+                .expect("build mock webview");
+
+            let broadcast_payloads: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+            let sink = broadcast_payloads.clone();
+            let _unlisten = webview.listen_any("config-changed", move |ev| {
+                if let Ok(v) = serde_json::from_str::<Value>(ev.payload()) {
+                    sink.lock().unwrap().push(v);
+                }
+            });
+
+            let call_cmd = |cmd: &str, args: Value| {
+                let url = if cfg!(windows) {
+                    "http://tauri.localhost"
+                } else {
+                    "tauri://localhost"
+                };
+                get_ipc_response(
+                    &webview,
+                    tauri::webview::InvokeRequest {
+                        cmd: cmd.to_string(),
+                        callback: tauri::ipc::CallbackFn(0),
+                        error: tauri::ipc::CallbackFn(1),
+                        url: url.parse().unwrap(),
+                        body: tauri::ipc::InvokeBody::Json(args),
+                        headers: Default::default(),
+                        invoke_key: INVOKE_KEY.to_string(),
+                    },
+                )
+                .map(|b| b.deserialize::<Value>().unwrap())
+            };
+            let clear = |provider_id: &str| {
+                call_cmd(
+                    "clear_provider_credentials",
+                    json!({ "providerId": provider_id }),
+                )
+            };
+
+            // 未知 provider 与无凭证的 Google 拒绝，且不改任何配置
+            assert!(clear("nope").is_err());
+            let e = clear("google").expect_err("Google 无凭证可清，必须报错");
+            assert_eq!(e.get("code").and_then(Value::as_str), Some("CONFIG_ERROR"));
+
+            // 普通 set_config 仍拒绝空凭证（防误写保护不变）
+            let e = call_cmd("set_config", json!({ "key": "deepl_api_key", "value": "" }))
+                .expect_err("普通 set_config 仍须拒绝空凭证");
+            assert_eq!(e.get("code").and_then(Value::as_str), Some("CONFIG_ERROR"));
+
+            // 清除腾讯（双字段）：两键一起清空，其它密钥与普通配置分毫不动
+            clear("tencent").expect("清除腾讯凭证应成功");
+            {
+                let cfg = state.config.blocking_read();
+                assert_eq!(cfg.get_credential("tencent_secret_id"), "");
+                assert_eq!(cfg.get_credential("tencent_secret_key"), "");
+                assert_eq!(
+                    cfg.get_credential("deepl_api_key"),
+                    "synthetic-deepl_api_key"
+                );
+                assert_eq!(cfg.get_credential("baidu_app_id"), "synthetic-baidu_app_id");
+                assert_eq!(
+                    cfg.get_credential("youdao_app_secret"),
+                    "synthetic-youdao_app_secret"
+                );
+                assert_eq!(cfg.get("target_lang").as_deref(), Some("ja"));
+            }
+            rt.block_on(async {
+                let infos = state.translator.list_providers().await;
+                let tencent = infos.iter().find(|p| p.id == "tencent").unwrap();
+                assert!(!tencent.is_available, "清空凭证后腾讯必须退出可用列表");
+                let deepl = infos.iter().find(|p| p.id == "deepl").unwrap();
+                assert!(deepl.is_available, "未清除的 DeepL 仍须可用");
+                assert_eq!(
+                    state
+                        .translator
+                        .validate_provider_credentials("tencent")
+                        .await
+                        .unwrap(),
+                    false
+                );
+            });
+
+            // get_config 掩码视图：已清的键为空串（不再是旧掩码），其它键仍是掩码
+            let masked = call_cmd("get_config", json!({})).unwrap();
+            assert_eq!(
+                masked.get("tencent_secret_id").and_then(Value::as_str),
+                Some("")
+            );
+            assert_eq!(
+                masked.get("tencent_secret_key").and_then(Value::as_str),
+                Some("")
+            );
+            let deepl_masked = masked.get("deepl_api_key").and_then(Value::as_str).unwrap();
+            assert!(deepl_masked.contains('*') && deepl_masked.ends_with("_key"));
+
+            // 被清空键在 DB 中存的就是空串（encrypt("") == ""），AES 格式未变
+            {
+                let db = state.config.blocking_read().db_for_test();
+                let shared = db.try_conn().unwrap();
+                let conn = shared.blocking_lock();
+                let raw: String = conn
+                    .query_row(
+                        "SELECT value FROM app_config WHERE key = 'tencent_secret_id'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(raw, "");
+            }
+
+            // 清除 DeepL：同时清空 glossary 映射
+            clear("deepl").expect("清除 DeepL 凭证应成功");
+            rt.block_on(async {
+                assert!(state
+                    .glossary_sync
+                    .get("deepl\x01en\x01zh")
+                    .await
+                    .unwrap()
+                    .is_none());
+            });
+
+            // config-changed 广播不含明文密钥
+            {
+                let payloads = broadcast_payloads.lock().unwrap();
+                assert!(!payloads.is_empty(), "清除后必须广播 config-changed");
+                let serialized = serde_json::to_string(&*payloads).unwrap();
+                assert!(!serialized.contains("synthetic-deepl_api_key"));
+                assert!(!serialized.contains("synthetic-baidu_secret_key"));
+            }
+
+            // 重启往返：密文列存的是空串（不是加密垃圾），重载后腾讯/DeepL 为空、
+            // 百度仍能用同一机器密钥解密，且不触发凭证恢复提示
+            let db = state.config.blocking_read().db_for_test();
+            let reloaded = rt.block_on(async {
+                tokio::task::spawn_blocking(move || crate::domain::config::ConfigService::load(db))
+                    .await
+                    .unwrap()
+            });
+            assert_eq!(reloaded.get_credential("tencent_secret_id"), "");
+            assert_eq!(reloaded.get_credential("tencent_secret_key"), "");
+            assert_eq!(reloaded.get_credential("deepl_api_key"), "");
+            assert_eq!(
+                reloaded.get_credential("baidu_secret_key"),
+                "synthetic-baidu_secret_key"
+            );
+            assert_eq!(reloaded.get("target_lang").as_deref(), Some("ja"));
+            assert!(!reloaded.credential_recovery_needed());
+
+            rt.block_on(rig.teardown());
+        }
+
+        #[test]
+        fn clearing_undecryptable_credential_dismisses_recovery_prompt() {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+
+            let rig = rt.block_on(crate::test_support::build_ephemeral_rig());
+            let state = rig.state.clone();
+
+            // 库里写入一条新旧密钥都解不开的密文，走真实 load 路径标记恢复键
+            rt.block_on(async {
+                let shared = state.config.read().await.db_for_test().try_conn().unwrap();
+                let conn = shared.lock().await;
+                conn.execute(
+                    "INSERT OR REPLACE INTO app_config (key, value, updated_at) VALUES ('deepl_api_key', ?1, 0)",
+                    rusqlite::params!["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"],
+                )
+                .unwrap();
+            });
+            let db = state.config.blocking_read().db_for_test();
+            let loaded = rt.block_on(async {
+                tokio::task::spawn_blocking(move || crate::domain::config::ConfigService::load(db))
+                    .await
+                    .unwrap()
+            });
+            assert!(loaded.credential_recovery_needed());
+            *state.config.blocking_write() = loaded;
+
+            rt.block_on(async {
+                let dummy = crate::domain::translator::build_provider(
+                    "deepl",
+                    &std::collections::HashMap::new(),
+                    state.http_client.clone(),
+                )
+                .unwrap();
+                state.translator.register_provider(dummy).await;
+            });
+
+            let app = mock_builder()
+                .manage(state.clone())
+                .build(mock_context(noop_assets()))
+                .expect("build mock app");
+            rt.block_on(async {
+                clear_provider_credentials_inner(app.handle(), &state, "deepl")
+                    .await
+                    .expect("清除无法解密的 DeepL 凭证应成功");
+                assert!(
+                    !state.config.read().await.credential_recovery_needed(),
+                    "用户显式清除后不应继续提示重新输入"
+                );
+            });
+
+            rt.block_on(rig.teardown());
+        }
     }
 }

@@ -380,6 +380,7 @@ pub fn run() {
             commands::config::get_credential_recovery_needed,
             commands::config::set_config,
             commands::config::set_config_batch,
+            commands::config::clear_provider_credentials,
             commands::history::query_history,
             commands::history::count_history,
             commands::history::get_history_filter_options,

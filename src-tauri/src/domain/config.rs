@@ -231,6 +231,17 @@ impl ConfigService {
             .any(|key| self.get_credential(key).is_empty())
     }
 
+    /// 用户主动清除某凭证时移除其恢复标记：清除是用户的明确选择，
+    /// 此后该键为空属于「未配置」，不应继续显示「凭证无法解密，请重新输入」。
+    pub fn clear_credential_recovery_key(&mut self, key: &str) {
+        self.credential_recovery_keys.retain(|k| k != key);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn db_for_test(&self) -> Db {
+        self.db.clone()
+    }
+
     pub fn get_all(&self) -> AppConfig {
         let mut c = self.cache.clone();
         // 脱敏所有凭证
@@ -1009,6 +1020,33 @@ mod masked_value_tests {
             !svc.credential_recovery_needed(),
             "用户重新输入后提示必须消失"
         );
+    }
+
+    #[test]
+    fn clear_credential_recovery_key_removes_only_target_key() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::infra::database::run_migrations(&conn).unwrap();
+        let db = Db::available(std::sync::Arc::new(tokio::sync::Mutex::new(conn)));
+        let mut svc = ConfigService {
+            db,
+            cache: AppConfig::default(),
+            credential_recovery_keys: vec!["deepl_api_key".into(), "tencent_secret_id".into()],
+        };
+        assert!(svc.credential_recovery_needed());
+
+        svc.clear_credential_recovery_key("deepl_api_key");
+        assert_eq!(
+            svc.credential_recovery_keys,
+            vec!["tencent_secret_id".to_string()]
+        );
+        assert!(
+            svc.credential_recovery_needed(),
+            "另一把未恢复凭证仍在时提示必须保留"
+        );
+
+        svc.clear_credential_recovery_key("tencent_secret_id");
+        assert!(svc.credential_recovery_keys.is_empty());
+        assert!(!svc.credential_recovery_needed());
     }
 
     /// 真实启动路径：库里有无密钥无法解密的密文时，状态列表必须包含该键。

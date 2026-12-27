@@ -232,6 +232,13 @@ export async function setConfigBatch(
   return invoke("set_config_batch", { updates });
 }
 
+/** 显式清除指定翻译源的全部已存密钥（不影响其它翻译源凭证与加密格式）。 */
+export async function clearProviderCredentials(
+  providerId: string
+): Promise<void> {
+  return invoke("clear_provider_credentials", { providerId });
+}
+
 /**
  * 手动触发翻译（计划 Task 09）：与剪贴板路径共用同一翻译引擎、
  * 同一落盘管道；历史记录来源标为 manual。结果直接返回，不经事件。

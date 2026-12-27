@@ -13,6 +13,7 @@ import {
   getConfig,
   getCredentialRecoveryNeeded,
   setConfigBatch,
+  clearProviderCredentials,
   validateProvider,
   getAutostart,
   getStats,
@@ -375,6 +376,13 @@ export function SettingsWindow({
       inFlightKeysRef.current.set(key as string, n);
       try {
         await setConfigBatch([[key as string, String(value)]]);
+        // 保存成功后同步「已配置」标记：清除按钮与占位符文案据此判断后端是否有已存密钥
+        if (isCredentialKey(key as string)) {
+          setMaskedCredentials((prev) => ({
+            ...prev,
+            [key as string]: String(value).trim().length > 0,
+          }));
+        }
         // 主题即时广播（其余键的后端副作用在 set_config 管线内已处理）
         if (key === "theme") applyTheme(value as AppConfig["theme"]);
         if (feedback === "toast") {
@@ -519,6 +527,80 @@ export function SettingsWindow({
     }
   }, []);
 
+  // 清除已存密钥：确认对话框放在窗口根层级（覆盖全窗、冻结整窗背景）
+  const [pendingClearProviderId, setPendingClearProviderId] = useState<string | null>(null);
+  const [clearingCredentials, setClearingCredentials] = useState(false);
+  const [credentialResetNonces, setCredentialResetNonces] = useState<Record<string, number>>({});
+
+  const handleClearCredentialsConfirm = useCallback(async () => {
+    const providerId = pendingClearProviderId;
+    if (!providerId || clearingCredentials) return;
+    const meta = PROVIDERS.find((p) => p.id === providerId);
+    const name = meta?.name ?? providerId;
+    setClearingCredentials(true);
+    try {
+      await clearProviderCredentials(providerId);
+      setPendingClearProviderId(null);
+      setMaskedCredentials((prev) => {
+        const next = { ...prev };
+        for (const f of meta?.credentialFields ?? []) next[f.key] = false;
+        return next;
+      });
+      setTestResults((prev) => {
+        if (!(providerId in prev)) return prev;
+        const next = { ...prev };
+        delete next[providerId];
+        return next;
+      });
+      setCredentialResetNonces((prev) => ({
+        ...prev,
+        [providerId]: (prev[providerId] ?? 0) + 1,
+      }));
+      setSaveStatus("ok");
+      setSaveStatusText(`已清除 ${name} 的已存密钥`);
+      scheduleSaveStatusReset();
+      toast(`已清除 ${name} 的已存密钥`, "success");
+      getCredentialRecoveryNeeded()
+        .then(setCredentialRecoveryNeeded)
+        .catch(() => {});
+      getProviderStatus()
+        .then((list) => {
+          const map: Record<string, ProviderStatus> = {};
+          for (const p of list) map[p.id] = p;
+          setProviderStatus(map);
+        })
+        .catch(() => {});
+    } catch (err) {
+      const errCode =
+        typeof err === "object" && err && "code" in err
+          ? String((err as AppError).code)
+          : "";
+      setSaveStatus("err");
+      setSaveStatusText(`清除 ${name} 密钥失败`);
+      scheduleSaveStatusReset();
+      toast(
+        errCode === "CONFIG_SIDE_EFFECT_FAILED"
+          ? `已清除 ${name} 的密钥，但翻译源实例重建失败，请重试`
+          : `清除 ${name} 密钥失败，请重试`,
+        "error"
+      );
+      console.error("[SettingsWindow] 清除凭证失败:", providerId, err);
+      getConfig()
+        .then((truth) => {
+          const masked: Record<string, boolean> = {};
+          for (const key of CREDENTIAL_KEYS) {
+            masked[key] = !!((truth as unknown as Record<string, string>)[key]);
+          }
+          setMaskedCredentials(masked);
+          applyBackendTruth(truth);
+        })
+        .catch(() => {});
+      setPendingClearProviderId(null);
+    } finally {
+      setClearingCredentials(false);
+    }
+  }, [pendingClearProviderId, clearingCredentials, scheduleSaveStatusReset, applyBackendTruth]);
+
   const handleTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, tab: TabId) => {
     const next = nextInGroup(SETTINGS_TABS, tab, e.key);
     if (next === null) return;
@@ -554,8 +636,11 @@ export function SettingsWindow({
     );
   }
 
+  const pendingClearProviderName =
+    PROVIDERS.find((p) => p.id === pendingClearProviderId)?.name ?? pendingClearProviderId ?? "";
+
   return (
-    <div className="flex flex-col h-screen bg-[var(--bg-secondary)] dark:bg-[var(--bg-primary)] text-[var(--text-primary)] select-none">
+    <div className="relative flex flex-col h-screen bg-[var(--bg-secondary)] dark:bg-[var(--bg-primary)] text-[var(--text-primary)] select-none">
       {/* ── 标题栏（单行紧凑：标题 + 副题同行，Tab 就地跟随）──
           此前「设置」+「QuickTranslate」分两行各占一段纵向空间，600×480
           默认窗口下首屏只能看到健康横幅的上半截 —— 信息密度太低。
@@ -645,10 +730,12 @@ export function SettingsWindow({
               draft={draft}
               onChange={updateDraft}
               onTest={handleTest}
+              onClearCredentials={setPendingClearProviderId}
               testingId={testingId}
               testResults={testResults}
               providerStatus={providerStatus}
               maskedCredentials={maskedCredentials}
+              credentialResetNonces={credentialResetNonces}
             />
           </>
         )}
@@ -698,6 +785,20 @@ export function SettingsWindow({
           QuickTranslate
         </p>
       </div>
+
+      {pendingClearProviderId !== null && (
+        <ConfirmDialog
+          title={`清除 ${pendingClearProviderName} 的已存密钥？`}
+          description="将删除本机保存的该翻译源全部密钥，清除后该翻译源不再参与翻译。其它翻译源密钥、配置与历史记录均不受影响。"
+          confirmLabel={clearingCredentials ? "正在清除…" : "确认清除密钥"}
+          onConfirm={() => {
+            if (!clearingCredentials) void handleClearCredentialsConfirm();
+          }}
+          onCancel={() => {
+            if (!clearingCredentials) setPendingClearProviderId(null);
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -1511,18 +1612,22 @@ function ProviderTab({
   draft,
   onChange,
   onTest,
+  onClearCredentials,
   testingId,
   testResults,
   maskedCredentials,
   providerStatus,
+  credentialResetNonces,
 }: {
   draft: AppConfig;
   onChange: <K extends keyof AppConfig>(key: K, value: AppConfig[K]) => void;
   onTest: (id: string) => void;
+  onClearCredentials: (providerId: string) => void;
   testingId: string | null;
   testResults: Record<string, TestConnectionResult>;
   maskedCredentials: Record<string, boolean>;
   providerStatus: Record<string, ProviderStatus>;
+  credentialResetNonces: Record<string, number>;
 }) {
   return (
     <div className="space-y-3">
@@ -1555,10 +1660,12 @@ function ProviderTab({
           draft={draft}
           onChange={onChange}
           onTest={() => onTest(provider.id)}
+          onClearCredentials={() => onClearCredentials(provider.id)}
           isTesting={testingId === provider.id}
           testResult={testResults[provider.id]}
           maskedCredentials={maskedCredentials}
           runtimeStatus={providerStatus[provider.id]}
+          resetNonce={credentialResetNonces[provider.id] ?? 0}
         />
       ))}
 
@@ -1599,13 +1706,22 @@ export function CredentialField({
   value,
   configured,
   onCommit,
+  resetNonce = 0,
 }: {
   field: (typeof PROVIDERS)[number]["credentialFields"][number];
   value: string;
   configured: boolean;
   onCommit: (v: string) => void;
+  /** 外部显式清空该凭证（如清除已存密钥）时递增，用于丢弃未提交草稿 */
+  resetNonce?: number;
 }) {
   const [editValue, setEditValue] = useState<string | null>(null);
+  useEffect(() => {
+    if (resetNonce > 0) {
+      setEditValue(null);
+      setReveal(false);
+    }
+  }, [resetNonce]);
   // 密钥核对：password 框看不到已粘贴内容，「显示/隐藏」切换解决只能靠
   // 测试按钮盲验的问题。
   //
@@ -1720,21 +1836,29 @@ function ProviderCard({
   draft,
   onChange,
   onTest,
+  onClearCredentials,
   isTesting,
   testResult,
   maskedCredentials,
   runtimeStatus,
+  resetNonce,
 }: {
   provider: (typeof PROVIDERS)[number];
   draft: AppConfig;
   onChange: <K extends keyof AppConfig>(key: K, value: AppConfig[K]) => void;
   onTest: () => void;
+  onClearCredentials: () => void;
   isTesting: boolean;
   testResult?: TestConnectionResult;
   maskedCredentials: Record<string, boolean>;
   runtimeStatus?: ProviderStatus;
+  resetNonce: number;
 }) {
   const [expanded, setExpanded] = useState(false);
+  // 后端存有任一凭证（含只存了半套的残留）就允许一键清除整套
+  const hasSavedCredentials = provider.credentialFields.some(
+    (f) => !!maskedCredentials[f.key]
+  );
   // 已配置 = 后端有记录（masked 非空）或本次输入框有值
   const hasCredentials = provider.credentialFields.every(
     (f) =>
@@ -1840,15 +1964,15 @@ function ProviderCard({
             </div>
           )}
 
-          {/* 凭证输入 —— 即时生效模型下的凭证字段：输入过程纯本地，
-              编辑光标离开输入框（blur）时才静默持久化该字段并触发
-              后端重建 provider 实例；留空失焦不提交（留空 = 保持不变） */}
+          {/* 凭证输入 —— 输入纯本地，Enter 或「保存」才提交；
+              留空不提交（留空 = 保持不变），清除已存密钥走下方专用入口 */}
           {provider.credentialFields.map((field) => (
             <CredentialField
               key={field.key}
               field={field}
               value={((draft as unknown) as Record<string, string>)[field.key] ?? ""}
               configured={!!maskedCredentials[field.key]}
+              resetNonce={resetNonce}
               onCommit={(v) => onChange(field.key as keyof AppConfig, v as AppConfig[keyof AppConfig])}
             />
           ))}
@@ -1880,6 +2004,16 @@ function ProviderCard({
               <span className="text-[12px] text-[var(--text-tertiary)]">
                 {provider.validationNote}
               </span>
+            )}
+            {hasSavedCredentials && (
+              <button
+                type="button"
+                data-testid={`clear-credentials-${provider.id}`}
+                onClick={onClearCredentials}
+                className="ml-auto min-h-6 text-[12px] font-medium px-2.5 py-1 rounded-md border border-[var(--border-primary)] text-[var(--status-danger-text)] hover:bg-[var(--hover-bg)] transition-colors"
+              >
+                清除已存密钥
+              </button>
             )}
           </div>
         </div>
