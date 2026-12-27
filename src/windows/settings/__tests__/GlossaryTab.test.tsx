@@ -155,6 +155,20 @@ describe("GlossaryTab", () => {
     expect(mockedList).toHaveBeenCalledWith("en", "zh");
     expect(container.textContent).toContain("Apple → 苹果");
     expect(container.textContent).toContain("公司名");
+
+    // 「编辑」「删除」同一行按钮的内边距与行高必须一致，避免高度错位
+    const editBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "编辑"
+    )!;
+    const deleteBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "删除"
+    )!;
+    const sizingClasses = (el: HTMLElement) =>
+      el.className
+        .split(/\s+/)
+        .filter((c) => /^(text-\[12px\]|leading-|px-|py-|min-h-|min-w-)/.test(c))
+        .sort();
+    expect(sizingClasses(editBtn)).toEqual(sizingClasses(deleteBtn));
   });
 
   it("新增术语携带当前语言对与大小写选项", async () => {

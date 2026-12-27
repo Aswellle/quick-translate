@@ -516,7 +516,7 @@ export function GlossaryTab({
                     <button
                       type="button"
                       onClick={() => startEdit(entry)}
-                      className="inline-flex items-center justify-center min-h-6 min-w-6 text-[12px] px-2 py-0.5 rounded border border-[var(--border-primary)] hover:bg-[var(--hover-bg)] text-[var(--text-secondary)]"
+                      className="inline-flex items-center justify-center min-h-6 min-w-6 text-[12px] leading-5 px-2 py-1 rounded border border-[var(--border-primary)] hover:bg-[var(--hover-bg)] text-[var(--text-secondary)]"
                     >
                       编辑
                     </button>
@@ -528,7 +528,7 @@ export function GlossaryTab({
                           term: `${entry.source_term} → ${entry.target_term}`,
                         })
                       }
-                      className="inline-flex items-center justify-center min-h-6 min-w-6 text-[12px] px-2 py-1.5 rounded border border-[var(--border-primary)] hover:bg-[var(--hover-bg)] text-[var(--status-danger-text)]"
+                      className="inline-flex items-center justify-center min-h-6 min-w-6 text-[12px] leading-5 px-2 py-1 rounded border border-[var(--border-primary)] hover:bg-[var(--hover-bg)] text-[var(--status-danger-text)]"
                     >
                       删除
                     </button>
