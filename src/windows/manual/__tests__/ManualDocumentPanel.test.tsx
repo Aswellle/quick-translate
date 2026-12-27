@@ -619,11 +619,11 @@ describe("ManualTranslateWindow 文稿面板", () => {
     clickByText(container, "选择文件…");
     await flush();
 
-    expect(container.textContent).toContain("仅纯文本");
-    expect(container.textContent).toContain("仅导出纯文本（.TXT），不保留原版式");
-    expect(container.textContent).toContain("纯文本导出");
+    expect(container.textContent).toContain("纯文本导出 · TXT");
+    expect(container.textContent).toContain("仅导出段落纯文本，不保留字体、颜色与原版式");
+    expect(container.textContent).not.toContain("仅纯文本");
+    expect(container.textContent).not.toContain("输出 TXT");
     expect(container.textContent).toContain("已知版式风险");
-    expect(container.textContent).toContain("仅导出纯文本（.TXT），不保留原版式");
     expect(container.textContent).toContain("导出为 TXT");
 
     emitProgress(
@@ -671,7 +671,7 @@ describe("ManualTranslateWindow 文稿面板", () => {
     expect(container.textContent).toContain("输出 RTF");
     expect(container.textContent).toContain("导出为 RTF");
     expect(container.textContent).not.toContain("仅纯文本");
-    expect(container.textContent).not.toContain("纯文本导出");
+    expect(container.textContent).not.toContain("纯文本导出 ·");
   });
 
   it("拖放文件：悬停显示落点提示，松开即导入并切到文稿模式", async () => {

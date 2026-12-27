@@ -150,8 +150,8 @@ function preservationSummary(
     };
   }
   return {
-    badge: "仅纯文本",
-    detail: "仅导出纯文本（.TXT），不保留原版式",
+    badge: "纯文本导出",
+    detail: "仅导出段落纯文本，不保留字体、颜色与原版式",
   };
 }
 
@@ -1512,18 +1512,21 @@ function DocumentPanel({
             {metaParts.join(" · ")}
           </p>
 
-          {/* 结构保留承诺与已知版式风险：导出前即可判断输出类型与边界 */}
+          {/* 结构保留承诺与已知版式风险：导出前即可判断输出类型与边界；纯文本回退只显示一枚合并徽标，避免重复 */}
           <div className="mt-2 flex flex-wrap items-center gap-1.5">
-            <span className="inline-flex items-center rounded-full bg-[var(--surface-tertiary)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
-              {preservation.badge}
-            </span>
-            <span className="inline-flex items-center rounded-full border border-[var(--border-secondary)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
-              输出 {exportExt.toUpperCase()}
-            </span>
-            {!doc?.supports_same_format_export && doc !== null && (
+            {doc !== null && !doc.supports_same_format_export ? (
               <span className="inline-flex items-center rounded-full bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-400">
-                纯文本导出
+                {preservation.badge} · {exportExt.toUpperCase()}
               </span>
+            ) : (
+              <>
+                <span className="inline-flex items-center rounded-full bg-[var(--surface-tertiary)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                  {preservation.badge}
+                </span>
+                <span className="inline-flex items-center rounded-full border border-[var(--border-secondary)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                  输出 {exportExt.toUpperCase()}
+                </span>
+              </>
             )}
           </div>
           <p className="mt-1.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
