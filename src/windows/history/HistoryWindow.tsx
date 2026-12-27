@@ -439,13 +439,18 @@ export function HistoryWindow() {
             <EmptyState
               hasSearch={!!searchQuery}
               searchQuery={searchQuery}
-              onClearSearch={() => setSearchQuery("")}
               starredOnly={starredOnly}
               hasFilter={
                 sourceFilter !== null ||
                 languagePairFilter !== null ||
                 providerFilter !== null
               }
+              onClearAllConditions={() => {
+                if (searchTimer.current) clearTimeout(searchTimer.current);
+                setSearchQuery("");
+                setStarredOnly(false);
+                handleFiltersChange({ source: null, languagePair: null, provider: null });
+              }}
             />
           )
         ) : (
@@ -553,19 +558,25 @@ function LoadingPlaceholder() {
 function EmptyState({
   hasSearch,
   searchQuery,
-  onClearSearch,
+  onClearAllConditions,
   starredOnly,
   hasFilter,
 }: {
   hasSearch: boolean;
   searchQuery: string;
-  onClearSearch: () => void;
+  onClearAllConditions: () => void;
   starredOnly: boolean;
   /** 来源/语言对/翻译源筛选激活中：空态是「筛选无结果」而非「没有记录」 */
   hasFilter: boolean;
 }) {
-  const filtered = hasSearch || hasFilter;
+  const filtered = hasSearch || hasFilter || starredOnly;
   const queryLabel = searchQuery.trim();
+  const clearLabel =
+    hasSearch && (hasFilter || starredOnly)
+      ? "清除全部条件"
+      : hasSearch
+        ? "清除搜索"
+        : "清除筛选";
   return (
     <div className="flex flex-col items-center justify-center h-full gap-3 text-[var(--text-secondary)] animate-fade-in">
       <div className="w-16 h-16 rounded-2xl bg-[var(--surface-tertiary)] dark:bg-[var(--surface-secondary)] flex items-center justify-center shadow-sm">
@@ -593,24 +604,24 @@ function EmptyState({
         {hasSearch && (
           <p className="text-[12px] text-[var(--text-secondary)]">试试其他关键词</p>
         )}
-        {!hasSearch && hasFilter && (
+        {!hasSearch && filtered && (
           <p className="text-[12px] text-[var(--text-secondary)]">
-            试一下放宽筛选条件，或点「清除筛选」
+            {`试一下放宽筛选条件，或点「${clearLabel}」`}
           </p>
         )}
-        {!filtered && !starredOnly && (
+        {!filtered && (
           <p className="text-[12px] text-[var(--text-secondary)]">
             复制文字即翻译，记录会自动保存在这里
           </p>
         )}
       </div>
-      {hasSearch && (
+      {filtered && (
         <button
           type="button"
-          onClick={onClearSearch}
+          onClick={onClearAllConditions}
           className="text-[12px] font-medium px-3 py-1.5 rounded-lg border border-[var(--border-primary)] text-[var(--text-primary)] hover:bg-[var(--hover-bg)] transition-colors"
         >
-          清除搜索
+          {clearLabel}
         </button>
       )}
     </div>
