@@ -76,25 +76,37 @@ pub fn run() {
         // QuickTranslate 是系统托盘应用，窗口仅是辅助 UI，不应控制进程生命周期。
         // on_window_close_requested 返回 false 阻止关闭，改为 hide()。
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let label = window.label();
-                if label == "onboarding" {
-                    // 向导窗口关闭时预创建 popup 窗口句柄（保持隐藏，后续翻译时再显示）
-                    tracing::info!("[on_window_event] onboarding 关闭，准备隐藏态 popup 窗口");
-                    let app_h = window.app_handle();
-                    system::translation_flow::ensure_popup_window(app_h);
-                    let _ = window.close();
-                    tracing::info!("[on_window_event] onboarding 已关闭");
-                } else {
-                    // popup 窗口正常关闭（由 hide_popup command 控制），
-                    // settings/history 窗口 × 按钮 → 隐藏而非销毁
-                    tracing::info!(
-                        "[on_window_event] {} 窗口 close 请求，prevent_close+hide",
-                        label
-                    );
-                    api.prevent_close();
-                    let _ = window.hide();
+            match event {
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    let label = window.label();
+                    if label == "onboarding" {
+                        // 向导窗口关闭时预创建 popup 窗口句柄（保持隐藏，后续翻译时再显示）
+                        tracing::info!("[on_window_event] onboarding 关闭，准备隐藏态 popup 窗口");
+                        let app_h = window.app_handle();
+                        system::translation_flow::ensure_popup_window(app_h);
+                        let _ = window.close();
+                        tracing::info!("[on_window_event] onboarding 已关闭");
+                    } else {
+                        // popup 窗口正常关闭（由 hide_popup command 控制），
+                        // settings/history 窗口 × 按钮 → 隐藏而非销毁
+                        tracing::info!(
+                            "[on_window_event] {} 窗口 close 请求，prevent_close+hide",
+                            label
+                        );
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
                 }
+                tauri::WindowEvent::Moved(pos) if window.label() == "popup" => {
+                    // Windows 模态拖拽吞掉 WebView mouseup，纯拖拽无法依赖前端
+                    // 上报；统一在 Moved 里捕获用户拖动（程序性 set_position 已排除）
+                    let scale = window.scale_factor().unwrap_or(1.0);
+                    system::popup_geometry::on_window_moved((
+                        pos.x as f64 / scale,
+                        pos.y as f64 / scale,
+                    ));
+                }
+                _ => {}
             }
         })
         .setup(|app| {

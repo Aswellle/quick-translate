@@ -150,6 +150,8 @@ fn build_popup_window(
             WebviewWindowBuilder::new(app, POPUP_LABEL, WebviewUrl::App("index.html#popup".into()))
         }
     };
+    // 建窗初始位置属于程序性定位，不能被 WindowEvent::Moved 误记为用户拖拽
+    popup_geometry::note_programmatic_position(position.0, position.1);
     let window = builder
         .title("QuickTranslate")
         .additional_browser_args(crate::system::BROWSER_ARGS)
@@ -254,6 +256,7 @@ pub(crate) async fn show_popup_window(app: &AppHandle, position: &PopupPosition)
 
     if let Some(window) = app.get_webview_window(POPUP_LABEL) {
         tracing::info!("[show_popup_window] 找到 popup，设置位置={:?}", target);
+        popup_geometry::note_programmatic_position(target.0, target.1);
         if let Err(e) = window.set_position(tauri::LogicalPosition::new(target.0, target.1)) {
             // 位置失败不阻断显示：浮窗沿用上一次的位置，仍然可见
             tracing::warn!(
@@ -526,6 +529,7 @@ pub(crate) fn reposition_popup(app: &AppHandle, width: f64, height: f64) -> bool
         return false;
     };
 
+    popup_geometry::note_programmatic_position(x, y);
     if let Err(e) = window.set_position(tauri::LogicalPosition::new(x, y)) {
         tracing::warn!("[reposition_popup] 重新定位失败: {}", e);
         return false;
