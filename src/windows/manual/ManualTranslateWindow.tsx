@@ -180,10 +180,14 @@ const BTN_SECONDARY =
   "inline-flex items-center justify-center h-7 px-2.5 rounded-md text-[11.5px] font-medium " +
   "bg-[var(--surface-primary)] border border-[var(--border-primary)] " +
   "hover:bg-[var(--hover-bg)] transition-colors active:scale-95";
+const BTN_DISABLED =
+  "disabled:opacity-100 disabled:bg-[var(--surface-tertiary)] " +
+  "disabled:text-[var(--text-secondary)] disabled:shadow-none " +
+  "disabled:hover:bg-[var(--surface-tertiary)] disabled:cursor-not-allowed disabled:active:scale-100";
 const BTN_PRIMARY =
   "inline-flex items-center justify-center h-7 px-2.5 rounded-md text-[11.5px] font-medium " +
   "bg-[var(--accent-fill)] text-white hover:bg-[var(--accent-fill-hover)] " +
-  "transition-colors active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed";
+  `transition-colors active:scale-95 ${BTN_DISABLED}`;
 const BTN_DANGER =
   "inline-flex items-center justify-center h-7 px-2.5 rounded-md text-[11.5px] font-medium " +
   "text-red-700 dark:text-red-400 hover:bg-[var(--hover-bg)] transition-colors active:scale-95";
@@ -1117,7 +1121,7 @@ export function ManualTranslateWindow() {
             aria-disabled={submitting || undefined}
             className={[
               "inline-flex items-center justify-center h-9 px-5 rounded-lg text-[13px] font-medium bg-[var(--accent-fill)] text-white shadow-sm transition-all hover:bg-[var(--accent-fill-hover)] active:scale-95",
-              "disabled:opacity-40 disabled:cursor-not-allowed disabled:active:scale-100",
+              BTN_DISABLED,
               submitting ? "opacity-70 cursor-progress active:scale-100" : "",
             ].join(" ")}
           >
@@ -1391,7 +1395,7 @@ function DocumentPanel({
               onClick={onImport}
               disabled={importing}
               aria-busy={importing || undefined}
-              className="mt-4 h-8 px-4 rounded-lg text-[12.5px] font-medium bg-[var(--accent-fill)] text-white shadow-sm transition-all hover:bg-[var(--accent-fill-hover)] active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed"
+              className={`mt-4 h-8 px-4 rounded-lg text-[12.5px] font-medium bg-[var(--accent-fill)] text-white shadow-sm transition-all hover:bg-[var(--accent-fill-hover)] active:scale-95 ${BTN_DISABLED}`}
             >
               {importing ? "导入中…" : "选择文件…"}
             </button>

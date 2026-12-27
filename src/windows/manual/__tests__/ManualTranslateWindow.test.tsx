@@ -269,6 +269,15 @@ describe("ManualTranslateWindow", () => {
     expect(mockedTranslate).not.toHaveBeenCalled();
   });
 
+  it("空输入禁用态主按钮使用中性底色而非整按钮低透明度", () => {
+    render();
+    const btn = submitButton(container);
+    expect(btn.disabled).toBe(true);
+    expect(btn.className).not.toContain("disabled:opacity-40");
+    expect(btn.className).toContain("disabled:bg-[var(--surface-tertiary)]");
+    expect(btn.className).toContain("disabled:text-[var(--text-secondary)]");
+  });
+
   /** config-changed 契约回归：窗口 hide 而非销毁、store 只在挂载时加载
    *  一次 —— 带外写入若不被合并，翻译会静默译向旧目标。 */
   it("config-changed 带外写入合并进 store，翻译目标随新值", async () => {
