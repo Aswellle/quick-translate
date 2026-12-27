@@ -6,12 +6,14 @@ import {
   queryHistory,
   countHistory,
   clearHistory,
+  deleteHistoryRecord,
   exportHistory,
   exportHistoryToFile,
   getHistoryFilterOptions,
   getConfig,
   type AppError,
   type HistoryFilterOptions,
+  type TranslationRecord,
 } from "@/lib/commands";
 import { EVENTS } from "@/lib/constants";
 import { toast } from "@/components/ToastManager";
@@ -51,6 +53,9 @@ export function HistoryWindow() {
   const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const loadSeqRef = useRef(0);
   const [confirmClear, setConfirmClear] = useState(false);
+  // 单条删除确认弹窗挂在窗口根层级：遮罩覆盖整个窗口（标题栏与筛选栏一并冻结），
+  // 而不是只盖住下方列表区。
+  const [pendingDeleteRecord, setPendingDeleteRecord] = useState<TranslationRecord | null>(null);
   const [exporting, setExporting] = useState(false);
   const [exportFormat, setExportFormat] = useState<"json" | "markdown" | "html">("markdown");
   // 导出确认对话框：点「导出」先开框，确认后才落盘
@@ -455,7 +460,11 @@ export function HistoryWindow() {
           )
         ) : (
           <>
-            <HistoryList records={records} searchQuery={searchQuery} />
+            <HistoryList
+              records={records}
+              searchQuery={searchQuery}
+              onRequestDelete={setPendingDeleteRecord}
+            />
             {isLoading && (
               <div className="absolute inset-x-0 bottom-0 h-0.5 overflow-hidden pointer-events-none">
                 <div className="h-full w-1/3 bg-[var(--system-blue)] animate-refresh-bar" />
@@ -514,6 +523,28 @@ export function HistoryWindow() {
           confirmLabel="确认清空"
           onConfirm={handleClearConfirm}
           onCancel={handleClearCancel}
+        />
+      )}
+
+      {pendingDeleteRecord && (
+        <ConfirmDialog
+          title="删除这条记录？"
+          description="删除后无法恢复"
+          confirmLabel="确认删除"
+          onConfirm={() => {
+            const id = pendingDeleteRecord.id;
+            setPendingDeleteRecord(null);
+            deleteHistoryRecord(id)
+              .then(() => {
+                useHistoryStore.getState().removeRecord(id);
+                toast("已删除", "success");
+              })
+              .catch((err) => {
+                toast("删除失败，请重试", "error");
+                console.error(err);
+              });
+          }}
+          onCancel={() => setPendingDeleteRecord(null)}
         />
       )}
 
