@@ -161,6 +161,11 @@ describe("commands.ts invoke 封装参数映射", () => {
     ]);
   });
 
+  it("跨窗口同步关闭通知透传 key 参数", async () => {
+    await cmd.dismissToast("sensitive-filter");
+    expect(lastCall()).toEqual(["dismiss_toast", { key: "sensitive-filter" }]);
+  });
+
   it("浮窗几何与主题材质、配置批写与设置窗口直达参数", async () => {
     await cmd.setPopupTheme(true, false);
     expect(lastCall()).toEqual(["set_popup_theme", { dark: true, followSystem: false }]);

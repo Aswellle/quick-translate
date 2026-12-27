@@ -8,6 +8,8 @@ export const EVENTS = {
   HISTORY_CHANGED: "history-changed",
   /** 文稿任务进度/终态；payload 携带 job_id 与 revision，前端丢弃过时事件 */
   DOCUMENT_PROGRESS: "document-progress",
+  /** 跨窗口同步收起共享业务 Toast；payload 为 { key: string } */
+  TOAST_DISMISS: "toast-dismiss",
 } as const;
 
 export const SUPPORTED_LANGUAGES = [

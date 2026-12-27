@@ -210,6 +210,11 @@ export async function translateFilteredText(): Promise<boolean> {
   return invoke("translate_filtered_text");
 }
 
+/** 通知所有窗口同步移除带指定业务 key 的 Toast（前端无 allow-emit 权限，由后端广播） */
+export async function dismissToast(key: string): Promise<void> {
+  return invoke("dismiss_toast", { key });
+}
+
 // ---- 配置 Commands ----
 
 export async function getConfig(): Promise<AppConfig> {

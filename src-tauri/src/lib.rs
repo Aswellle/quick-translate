@@ -402,6 +402,7 @@ pub fn run() {
             commands::system::resize_popup,
             commands::system::get_app_version,
             commands::system::notify_toast,
+            commands::system::dismiss_toast,
             commands::system::get_autostart,
             commands::system::set_autostart,
             commands::system::check_onboarding,

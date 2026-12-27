@@ -44,6 +44,7 @@ pub async fn check_and_notify(app: &AppHandle) {
                     kind: "info".into(),
                     duration: Some(5000),
                     action: None,
+                    key: None,
                 },
             );
 

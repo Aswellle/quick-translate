@@ -15,6 +15,7 @@ const RUST_EMITS = [
   "history-changed", // system/persistence.rs
   "runtime-status-changed", // runtime/status.rs
   "toast", // commands/system.rs emit_toast
+  EVENTS.TOAST_DISMISS, // commands/system.rs emit_toast_dismiss / dismiss_toast
   "config-changed", // commands/config.rs
   "theme-changed", // commands/config.rs emit_theme_changed
   "reduce-transparency-changed", // commands/config.rs
@@ -31,6 +32,7 @@ const FRONTEND_LISTENS = [
   EVENTS.HISTORY_CHANGED,
   "runtime-status-changed", // lib/commands.ts onRuntimeStatus
   "toast", // components/ToastManager.tsx
+  EVENTS.TOAST_DISMISS, // components/ToastManager.tsx
   "config-changed", // windows/settings/SettingsWindow.tsx
   "theme-changed", // hooks/useTheme.ts
   "reduce-transparency-changed", // hooks/useTheme.ts
