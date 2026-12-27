@@ -70,9 +70,39 @@ pub fn dock_right(work_area: Rect, size: (f64, f64)) -> (f64, f64) {
 
 /// 一次算完：给定工作区返回 (x, y, w, h)。
 pub fn place_workspace(work_area: Rect) -> (f64, f64, f64, f64) {
-    let size = panel_size(work_area);
-    let (x, y) = dock_right(work_area, size);
-    (x, y, size.0, size.1)
+    place_workspace_with_chrome(work_area, (0.0, 0.0))
+}
+
+/// 计入窗口非客户区（原生标题栏 + DWM 边框）厚度的工作区定位。
+///
+/// `chrome` = `(outer_w - inner_w, outer_h - inner_h)`（逻辑像素），由窗口创建后
+/// 实测得到。返回 `(x, y, inner_w, inner_h)`：其中 `(x, y)` 是窗口**外框左上角**
+/// 逻辑坐标（与 `.position()` / `set_position()` 语义一致），`(inner_w, inner_h)`
+/// 是传给 `set_size` 的**客户区**尺寸。
+///
+/// 保证：外框矩形 `[x, x + inner_w + chrome_w] × [y, y + inner_h + chrome_h]`
+/// 完整落在 `work_area` 内，且外框右缘贴住 `work_area.right()`（避免 `.inner_size`
+/// 把面板高度顶满工作区后，原生标题栏再把外框推出工作区压到任务栏）。
+pub fn place_workspace_with_chrome(work_area: Rect, chrome: (f64, f64)) -> (f64, f64, f64, f64) {
+    let chrome_w = chrome.0.max(0.0);
+    let chrome_h = chrome.1.max(0.0);
+
+    // 客户区可用高度必须扣掉原生标题栏与上下边框厚度
+    let inner_avail_h = (work_area.height - chrome_h).max(120.0);
+    let capped_area = Rect::new(work_area.x, work_area.y, work_area.width, inner_avail_h);
+    let (w, h) = panel_size(capped_area);
+
+    // 外框宽度 = w + chrome_w，外框右缘贴住 work_area.right() → 外框左缘 = right - (w + chrome_w)
+    let outer_w = w + chrome_w;
+    let outer_h = h + chrome_h;
+    let max_x = (work_area.right() - outer_w - EDGE_GAP).max(work_area.x);
+    let x = max_x;
+
+    let centered_y = work_area.y + (work_area.height - outer_h) / 2.0;
+    let max_y = (work_area.bottom() - outer_h).max(work_area.y);
+    let y = centered_y.clamp(work_area.y, max_y);
+
+    (x, y, w, h)
 }
 
 #[cfg(test)]
@@ -158,6 +188,48 @@ mod tests {
         assert!(h <= 500.0 + 0.01);
         assert!(y >= area.y - 0.01);
         assert!(y + h <= area.bottom() + 0.01);
+    }
+
+    #[test]
+    fn outer_frame_stays_inside_work_area_with_chrome() {
+        // 150% DPI Windows 11：逻辑标题栏约 30px、左右 DWM 边框合计约 15px
+        let chrome = (15.0, 32.0);
+        for area in [
+            Rect::new(0.0, 0.0, 1280.0, 672.0),
+            hd(),
+            hd_with_taskbar(),
+            Rect::new(-1920.0, -100.0, 1920.0, 1040.0),
+            Rect::new(0.0, 0.0, 400.0, 520.0),
+        ] {
+            let (x, y, w, h) = place_workspace_with_chrome(area, chrome);
+            let outer_w = w + chrome.0;
+            let outer_h = h + chrome.1;
+            assert!(x >= area.x - 0.01, "外框左侧越界: x={x}");
+            assert!(
+                x + outer_w <= area.right() + 0.01,
+                "外框右侧越界: {}",
+                x + outer_w
+            );
+            assert!(y >= area.y - 0.01, "外框顶部越界");
+            assert!(
+                y + outer_h <= area.bottom() + 0.01,
+                "外框底部压任务栏: {}",
+                y + outer_h
+            );
+            assert!(
+                (x + outer_w - area.right()).abs() < 0.01 || area.width <= outer_w,
+                "外框右缘应贴住工作区右缘"
+            );
+        }
+    }
+
+    #[test]
+    fn chrome_zero_matches_legacy_placement() {
+        let area = hd_with_taskbar();
+        assert_eq!(
+            place_workspace(area),
+            place_workspace_with_chrome(area, (0.0, 0.0))
+        );
     }
 
     #[test]

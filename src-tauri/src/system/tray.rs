@@ -467,7 +467,8 @@ pub(crate) fn open_manual_translate_window(app: &AppHandle) {
         return;
     }
 
-    let (x, y, w, h) = workspace_placement(app);
+    let (area, scale) = workspace_work_area_and_scale(app);
+    let (pre_x, pre_y, pre_w, pre_h) = crate::system::workspace_geometry::place_workspace(area);
 
     let builder = match crate::isolated_webview_dir() {
         Some(dir) => {
@@ -481,16 +482,47 @@ pub(crate) fn open_manual_translate_window(app: &AppHandle) {
     match builder
         .title("QuickTranslate 翻译工作区")
         .additional_browser_args(crate::system::BROWSER_ARGS)
-        .inner_size(w, h)
+        .inner_size(pre_w, pre_h)
+        .position(pre_x, pre_y)
+        // 先隐藏建窗：实测外框/客户区差值（原生标题栏 + DWM 边框）后再精确停靠，
+        // 避免「先按 inner_size 顶满工作区、标题栏再把底边推出屏幕」的跳变与越界
+        .visible(false)
         .min_inner_size(
-            crate::system::workspace_geometry::MIN_WIDTH.min(w),
-            crate::system::workspace_geometry::MIN_HEIGHT.min(h),
+            crate::system::workspace_geometry::MIN_WIDTH.min(pre_w),
+            crate::system::workspace_geometry::MIN_HEIGHT.min(pre_h),
         )
-        .position(x, y)
         .resizable(true)
         .build()
     {
         Ok(window) => {
+            let mut placed = (pre_x, pre_y, pre_w, pre_h);
+            if let (Ok(outer_sz), Ok(inner_sz)) = (window.outer_size(), window.inner_size()) {
+                let chrome = (
+                    (outer_sz.width.saturating_sub(inner_sz.width)) as f64 / scale,
+                    (outer_sz.height.saturating_sub(inner_sz.height)) as f64 / scale,
+                );
+                let (x, y, w, h) =
+                    crate::system::workspace_geometry::place_workspace_with_chrome(area, chrome);
+                if let Err(e) = window.set_size(tauri::LogicalSize::new(w, h)) {
+                    tracing::warn!("[workspace] 设置客户区尺寸失败: {}", e);
+                }
+                if let Err(e) = window.set_position(tauri::LogicalPosition::new(x, y)) {
+                    tracing::warn!("[workspace] 设置外框位置失败: {}", e);
+                }
+                placed = (x, y, w, h);
+            }
+            tracing::info!(
+                event = "workspace_placed",
+                "[workspace] 工作区 ({:.0},{:.0}) {:.0}x{:.0}，外框 ({:.0},{:.0}) 客户区 {:.0}x{:.0}",
+                area.x,
+                area.y,
+                area.width,
+                area.height,
+                placed.0,
+                placed.1,
+                placed.2,
+                placed.3
+            );
             let _ = window.show();
             let _ = window.set_focus();
         }
@@ -500,44 +532,25 @@ pub(crate) fn open_manual_translate_window(app: &AppHandle) {
     }
 }
 
-/// 计算工作区窗口的落点：主显示器工作区 → 贴右边缘。
-///
-/// 取不到显示器信息时退回保守的 1920×1080 工作区 —— 宁可位置略偏，
-/// 也不要因为一次查询失败就打不开工作区。
-fn workspace_placement(app: &AppHandle) -> (f64, f64, f64, f64) {
+fn workspace_work_area_and_scale(app: &AppHandle) -> (crate::system::popup_geometry::Rect, f64) {
     use crate::system::popup_geometry::Rect;
-    use crate::system::workspace_geometry;
-
-    let area = app
-        .primary_monitor()
+    app.primary_monitor()
         .ok()
         .flatten()
         .map(|m| {
             let scale = m.scale_factor();
             let wa = m.work_area();
-            Rect::new(
-                wa.position.x as f64 / scale,
-                wa.position.y as f64 / scale,
-                wa.size.width as f64 / scale,
-                wa.size.height as f64 / scale,
+            (
+                Rect::new(
+                    wa.position.x as f64 / scale,
+                    wa.position.y as f64 / scale,
+                    wa.size.width as f64 / scale,
+                    wa.size.height as f64 / scale,
+                ),
+                scale,
             )
         })
-        .unwrap_or_else(|| Rect::new(0.0, 0.0, 1920.0, 1080.0));
-
-    let (x, y, w, h) = workspace_geometry::place_workspace(area);
-    tracing::info!(
-        event = "workspace_placed",
-        "[workspace] 工作区 ({:.0},{:.0}) {:.0}x{:.0}，面板 ({:.0},{:.0}) {:.0}x{:.0}",
-        area.x,
-        area.y,
-        area.width,
-        area.height,
-        x,
-        y,
-        w,
-        h
-    );
-    (x, y, w, h)
+        .unwrap_or_else(|| (Rect::new(0.0, 0.0, 1920.0, 1080.0), 1.0))
 }
 
 fn open_history_window(app: &AppHandle) {
