@@ -106,7 +106,7 @@ pub async fn activate_popup(app: AppHandle) -> Result<(), AppError> {
             "set_focus 失败，退回被动态: {}",
             e
         );
-        popup_watch.begin();
+        popup_watch.begin(&app);
         return Err(AppError::WindowError(e.to_string()));
     }
 
