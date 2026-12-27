@@ -621,8 +621,8 @@ html, body, #root {
   /* 字形默认隐藏，hover 任意按钮时整组显出 */
   opacity: 0;
   transition: opacity 150ms ease;
-  /* 图标语义切换（折叠↔展开 / 标准↔阅读宽）时重挂载并轻缩放入场，
-     与 hover 的 opacity 淡入叠加不冲突（transform 独立于 opacity） */
+  /* 首次挂载轻缩放入场；折叠↔展开 / 标准↔阅读宽 只换内部 <path> 不重挂载
+     <svg>，避免点击目标在 click 冒泡到 window 前脱离 DOM 触发「点外部关闭」 */
   animation: glyphSwap 160ms var(--ease-out-expo) both;
 }
 

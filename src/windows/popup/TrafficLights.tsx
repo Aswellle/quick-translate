@@ -48,7 +48,6 @@ export function TrafficLights({
         title={collapsed ? "展开" : "折叠"}
         onClick={onToggleCollapse}
         ariaExpanded={!collapsed}
-        glyphKey={collapsed ? "expand" : "collapse"}
         glyph={
           collapsed ? (
             <path
@@ -78,7 +77,6 @@ export function TrafficLights({
         onClick={onToggleWide}
         disabled={collapsed}
         ariaPressed={wide}
-        glyphKey={wide ? "wide" : "normal"}
         glyph={
           wide ? (
             <path
@@ -108,7 +106,6 @@ function TrafficLight({
   title,
   onClick,
   glyph,
-  glyphKey,
   disabled = false,
   ariaExpanded,
   ariaPressed,
@@ -117,9 +114,6 @@ function TrafficLight({
   title: string;
   onClick: () => void;
   glyph: React.ReactNode;
-  /** 字形互换动画的挂载键。与 title 解耦：title 要稳定，动画要随语义切换。
-      关闭按钮的字形恒定，不需要传。 */
-  glyphKey?: string;
   disabled?: boolean;
   /** 折叠按钮：展开/折叠是开合关系，用 aria-expanded */
   ariaExpanded?: boolean;
@@ -138,9 +132,10 @@ function TrafficLight({
    */
   ariaPressed?: boolean;
 }) {
-  // 字形按语义键重挂载：折叠 ↔ 展开、标准 ↔ 阅读宽 的图标互换
-  // 由 CSS 动画交叉淡入，而不是硬切（硬切在 150ms 的 hover 淡入
-  // 旁边显得突兀，像闪了一下）
+  // 字形直接换内部 <path>，<svg> 本身不设随状态变化的 key、绝不重挂载：
+  // 否则点击落在 <svg>/<path> 上时，React 先卸载旧节点，原生 click 冒泡到
+  // window 的「点击外部关闭」监听器时 popup.contains(e.target) 为 false，
+  // 浮窗在执行完折叠/切宽 90ms 后被误判为「点击外部」自动关闭。
   //
   // aria-label 已经写明动作（"折叠"/"展开"），aria-expanded / aria-pressed
   // 补的是**当前状态**：屏幕阅读器只读 label 时，用户无法知道现在是展开
@@ -156,12 +151,7 @@ function TrafficLight({
       disabled={disabled}
       className={`traffic-light traffic-light--${variant}`}
     >
-      <svg
-        key={glyphKey ?? variant}
-        viewBox="0 0 12 12"
-        fill="none"
-        aria-hidden="true"
-      >
+      <svg viewBox="0 0 12 12" fill="none" aria-hidden="true">
         {glyph}
       </svg>
     </button>

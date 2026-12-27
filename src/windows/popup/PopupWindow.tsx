@@ -267,7 +267,10 @@ export function PopupWindow() {
     const handleWindowClick = (e: MouseEvent) => {
       const popup = popupRef.current;
       if (!popup) return;
-      if (!popup.contains(e.target as Node)) {
+      // e.target 在冒泡到 window 前已脱离文档（如按钮内部图标随状态切换被替换）
+      // 时，不能用 popup.contains 把它当成「点击窗体外部」。
+      if (!(e.target instanceof Node) || !e.target.isConnected) return;
+      if (!popup.contains(e.target)) {
         handleClose();
       }
     };
