@@ -144,6 +144,50 @@ pub fn position_on_any_area(pos: (f64, f64), areas: &[Rect]) -> bool {
         .any(|a| pos.0 >= a.x && pos.0 < a.right() && pos.1 >= a.y && pos.1 < a.bottom())
 }
 
+/// 把浮窗左上角 `(x, y)` 收拢进指定工作区，保证给定尺寸下不越出屏幕/任务栏。
+pub fn clamp_into_work_area(pos: (f64, f64), work_area: Rect, popup: (f64, f64)) -> (f64, f64) {
+    (
+        clamp_x(pos.0, popup.0, work_area),
+        clamp_y(pos.1, popup.1, work_area),
+    )
+}
+
+fn area_containing(pos: (f64, f64), areas: &[Rect]) -> Option<Rect> {
+    areas
+        .iter()
+        .find(|a| pos.0 >= a.x && pos.0 < a.right() && pos.1 >= a.y && pos.1 < a.bottom())
+        .copied()
+}
+
+/// 尺寸变化后重新定位的目标位置（逻辑像素，纯函数）。
+///
+/// 与 `show_popup_window` 保持同一位置优先级契约：用户拖拽/点击固化的
+/// 位置优先于光标锚点。前端收到 `translation-loading` 后会立刻 `resizePopup`，
+/// 若这里只按光标锚点重算，刚恢复出来的拖拽位置会在几十毫秒内被拉回鼠标旁。
+///
+/// - `dragged` 由调用方先做「仍在可见工作区内」校验（不可见时应已清除记忆）；
+///   命中所属工作区时仅做防越界收拢，取不到对应工作区时原样保留坐标；
+/// - 无拖拽位置时才按光标锚点 `cursor`（逻辑像素）与 `cursor_area` 计算；
+/// - 两者都不可用返回 `None`（调用方不动位置）。
+pub fn reposition_target(
+    dragged: Option<(f64, f64)>,
+    cursor: Option<(f64, f64)>,
+    cursor_area: Option<Rect>,
+    areas: &[Rect],
+    popup: (f64, f64),
+) -> Option<(f64, f64)> {
+    if let Some(pos) = dragged {
+        let target = area_containing(pos, areas)
+            .map(|a| clamp_into_work_area(pos, a, popup))
+            .unwrap_or(pos);
+        return Some(target);
+    }
+    match (cursor, cursor_area) {
+        (Some(c), Some(area)) => Some(place_popup(c, area, popup)),
+        _ => None,
+    }
+}
+
 pub fn place_popup(cursor: (f64, f64), work_area: Rect, popup: (f64, f64)) -> (f64, f64) {
     let (cx, cy) = cursor;
     let (w, h) = popup;
@@ -543,5 +587,78 @@ mod tests {
         remember_anchor((123.0, 456.0));
         assert_eq!(anchor(), Some((123.0, 456.0)));
         reset_state_for_test();
+    }
+
+    // ── resize 后重定位：拖拽记忆优先于光标锚点 ──────────────────────────
+
+    #[test]
+    fn reposition_keeps_dragged_position_instead_of_jumping_to_cursor() {
+        let a = hd();
+        let dragged = (260.0, 192.0);
+        let cursor = (920.0, 257.0); // 用户点「仍然翻译」或快捷键触发处的光标
+        let target = reposition_target(
+            Some(dragged),
+            Some(cursor),
+            Some(a),
+            &[a],
+            (WIDTH_WIDE, HEIGHT_LOADING),
+        );
+        assert_eq!(target, Some(dragged), "resize 不得把拖拽位置拉回光标旁");
+    }
+
+    #[test]
+    fn reposition_clamps_growing_dragged_window_away_from_bottom_edge() {
+        let a = Rect::new(0.0, 0.0, 1920.0, 1032.0);
+        // 靠近底边的拖拽位置：Loading 160 放得下，Result 480 会把底边顶出工作区
+        let dragged = (300.0, 1000.0 - 160.0);
+        let target = reposition_target(
+            Some(dragged),
+            Some((1200.0, 300.0)),
+            Some(a),
+            &[a],
+            (WIDTH_WIDE, 480.0),
+        )
+        .expect("有拖拽位置必有目标");
+        assert!(inside(target, a, (WIDTH_WIDE, 480.0)));
+        assert!(target.0 >= a.x);
+    }
+
+    #[test]
+    fn reposition_uses_cursor_anchor_when_no_dragged_position() {
+        let a = hd();
+        let target = reposition_target(None, Some((500.0, 500.0)), Some(a), &[a], (400.0, 300.0));
+        assert_eq!(target, Some(place_popup((500.0, 500.0), a, (400.0, 300.0))));
+    }
+
+    #[test]
+    fn reposition_returns_none_without_dragged_or_anchor() {
+        let a = hd();
+        assert_eq!(
+            reposition_target(None, None, None, &[a], (400.0, 300.0)),
+            None
+        );
+        assert_eq!(
+            reposition_target(None, Some((500.0, 500.0)), None, &[a], (400.0, 300.0)),
+            None
+        );
+    }
+
+    #[test]
+    fn reposition_keeps_dragged_on_secondary_monitor_when_cursor_on_main() {
+        let main = hd();
+        let left = Rect::new(-1920.0, 0.0, 1920.0, 1080.0);
+        let dragged = (-1500.0, 200.0);
+        let target = reposition_target(
+            Some(dragged),
+            Some((900.0, 500.0)),
+            Some(main),
+            &[main, left],
+            (WIDTH_WIDE, 480.0),
+        );
+        assert_eq!(
+            target,
+            Some(dragged),
+            "副屏上的拖拽位置不能被拉进主屏工作区"
+        );
     }
 }

@@ -465,33 +465,66 @@ fn dragged_position_is_visible(app: &AppHandle, pos: (f64, f64)) -> bool {
     areas.is_empty() || popup_geometry::position_on_any_area(pos, &areas)
 }
 
-/// 尺寸变化后按原锚点重新定位。
+/// 尺寸变化后重新定位：沿用拖拽记忆位置（优先），否则按光标锚点。
 ///
-/// 前端量高 → resize_popup → 窗口变高，此时**必须重新定位**：
+/// 前端量高 → resize_popup → 窗口变高，此时**必须重新定位**（或确认仍在
+/// 工作区内）：Loading 160px 变 Result 480px 时，无论按锚点还是拖拽位置，
+/// 都不能让下半截跑到屏幕外。位置优先级与 `show_popup_window` 完全一致。
 ///
-/// ```text
-/// Loading（160px，位置合适）
-///   ↓
-/// Result（480px，位置没动）
-///   ↓
-/// 下半截跑到屏幕外
-/// ```
-///
-/// 返回 false 表示没有可用锚点（浮窗还没因翻译显示过），此时不动作。
+/// 返回 false 表示没有可用位置依据（既无拖拽记忆也无锚点），此时不动作。
 pub(crate) fn reposition_popup(app: &AppHandle, width: f64, height: f64) -> bool {
-    let Some(cursor) = popup_geometry::anchor() else {
-        return false;
-    };
     let Some(window) = app.get_webview_window(POPUP_LABEL) else {
         return false;
     };
 
-    let (scale, _, work_area) = desktop_for(app, cursor);
-    let (x, y) = popup_geometry::place_popup(
-        (cursor.0 / scale, cursor.1 / scale),
-        work_area,
+    let dragged = match popup_geometry::dragged_position() {
+        Some(pos) if dragged_position_is_visible(app, pos) => Some(pos),
+        Some(pos) => {
+            tracing::warn!(
+                event = "popup_dragged_position_off_screen",
+                "[reposition_popup] 拖拽位置 ({}, {}) 已不在任何显示器工作区，回退光标定位",
+                pos.0,
+                pos.1
+            );
+            popup_geometry::forget_dragged();
+            None
+        }
+        None => None,
+    };
+
+    let areas: Vec<popup_geometry::Rect> = app
+        .available_monitors()
+        .unwrap_or_default()
+        .iter()
+        .map(|m| {
+            let s = m.scale_factor();
+            let wa = m.work_area();
+            popup_geometry::Rect::new(
+                wa.position.x as f64 / s,
+                wa.position.y as f64 / s,
+                wa.size.width as f64 / s,
+                wa.size.height as f64 / s,
+            )
+        })
+        .collect();
+
+    let (cursor_logical, cursor_area) = match popup_geometry::anchor() {
+        Some(cursor) => {
+            let (scale, _, work_area) = desktop_for(app, cursor);
+            (Some((cursor.0 / scale, cursor.1 / scale)), Some(work_area))
+        }
+        None => (None, None),
+    };
+
+    let Some((x, y)) = popup_geometry::reposition_target(
+        dragged,
+        cursor_logical,
+        cursor_area,
+        &areas,
         (width, height),
-    );
+    ) else {
+        return false;
+    };
 
     if let Err(e) = window.set_position(tauri::LogicalPosition::new(x, y)) {
         tracing::warn!("[reposition_popup] 重新定位失败: {}", e);
