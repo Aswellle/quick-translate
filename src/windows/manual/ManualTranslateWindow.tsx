@@ -342,8 +342,8 @@ export function ManualTranslateWindow() {
   // 敏感内容拦截待确认；ref 固定「用户看到并同意放行的那一版文本」
   const [pendingSensitive, setPendingSensitive] = useState(false);
   const pendingSensitiveText = useRef<string | null>(null);
-  // 「不存历史」开关仅驻留当前窗口内存（默认关闭，不写配置、重启/重开后恢复默认），
-  // 避免用户忘记自己开过全局隐私模式。
+  // 「不存历史」开关仅驻留当前窗口内存（默认关闭，不写配置；关闭窗口只是隐藏，
+  // 重开窗口仍保留本次勾选，重启应用后恢复默认关闭），避免用户忘记自己开过隐私模式。
   const [noHistory, setNoHistory] = useState(false);
   const [lastResultEphemeral, setLastResultEphemeral] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -1139,7 +1139,7 @@ export function ManualTranslateWindow() {
           </span>
           <label
             className="ml-auto inline-flex items-center gap-1.5 text-[11.5px] text-[var(--text-secondary)] cursor-pointer select-none min-h-[24px]"
-            title="开启后不写入历史记录与本地缓存，也不更新「重新翻译上一次」；离线时仍可只读使用已有缓存。仅本次会话有效，重启后恢复默认关闭。"
+            title="开启后不写入历史记录与本地缓存，也不更新「重新翻译上一次」；离线时仍可只读使用已有缓存。关闭窗口后重开仍保留本次勾选，重启应用后恢复默认关闭。"
           >
             <input
               type="checkbox"
@@ -1153,7 +1153,7 @@ export function ManualTranslateWindow() {
             </span>
           </label>
           <span id="workspace-no-history-hint" className="sr-only">
-            开启后不写入历史记录与本地缓存，也不更新重新翻译上一次的记录；仅本次会话有效。超长文本转为文稿分段翻译时本就不写入历史。
+            开启后不写入历史记录与本地缓存，也不更新重新翻译上一次的记录；关闭窗口后重开仍保留本次勾选，重启应用后恢复默认关闭。超长文本转为文稿分段翻译时本就不写入历史。
           </span>
         </footer>
       )}

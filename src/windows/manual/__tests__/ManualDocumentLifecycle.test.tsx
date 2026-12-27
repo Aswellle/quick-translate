@@ -518,6 +518,10 @@ describe("ManualTranslateWindow 文稿生命周期补全测试", () => {
     act(() => checkbox!.click());
     expect(checkbox!.checked).toBe(true);
     expect(mockedSetConfigBatch).not.toHaveBeenCalled();
+    const hint = container.querySelector("#workspace-no-history-hint");
+    expect(hint?.textContent).toContain("关闭窗口后重开仍保留本次勾选");
+    expect(hint?.textContent).toContain("重启应用后恢复默认关闭");
+    expect(checkbox!.closest("label")?.getAttribute("title")).toContain("重启应用后恢复默认关闭");
 
     // 卸载再重新挂载（模拟关闭重开窗口组件）
     act(() => root.unmount());
