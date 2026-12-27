@@ -105,6 +105,22 @@ export function SettingsWindow({
   // 底部状态栏：最近一次配置生效动作的结果（"idle" 无话可说）
   const [saveStatus, setSaveStatus] = useState<"idle" | "ok" | "err">("idle");
   const [saveStatusText, setSaveStatusText] = useState<string>("");
+  // 底部状态栏结果提示驻留 3.5s 后恢复默认「配置更改即时生效」，避免几小时后仍挂着旧提示；
+  // 连续操作时新结果覆盖并重置计时，卸载时清理。
+  const saveStatusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scheduleSaveStatusReset = useCallback(() => {
+    if (saveStatusTimerRef.current) clearTimeout(saveStatusTimerRef.current);
+    saveStatusTimerRef.current = setTimeout(() => {
+      saveStatusTimerRef.current = null;
+      setSaveStatus("idle");
+      setSaveStatusText("");
+    }, 3500);
+  }, []);
+  useEffect(() => {
+    return () => {
+      if (saveStatusTimerRef.current) clearTimeout(saveStatusTimerRef.current);
+    };
+  }, []);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, TestConnectionResult>>({});
   const [stats, setStats] = useState<StatsResult | null>(null);
@@ -368,6 +384,7 @@ export function SettingsWindow({
           setSaveStatusText(
             `${CONFIG_LABELS[key as string] ?? String(key)}${String(value) === "true" ? "已开启" : String(value) === "false" ? "已关闭" : "已生效"}`
           );
+          scheduleSaveStatusReset();
         }
         return true;
       } catch (err) {
@@ -401,6 +418,7 @@ export function SettingsWindow({
             ? `${CONFIG_LABELS[key as string] ?? String(key)}已保存，但未生效`
             : `${CONFIG_LABELS[key as string] ?? String(key)}生效失败：已还原`
         );
+        scheduleSaveStatusReset();
         toast(
           savedButInactive
             ? `${CONFIG_LABELS[key as string] ?? String(key)}已保存，但未生效，请重试`
