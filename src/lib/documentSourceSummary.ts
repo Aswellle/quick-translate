@@ -99,7 +99,15 @@ export function segmentSourceBadge(
   };
 }
 
-/** 失败原因聚合 → 可读文案列表（按段数降序，文案与错误码表一致）。 */
+/** 文稿场景的错误提示：文稿失败段停在终态不会自动续跑，不能沿用剪贴板「自动继续工作」的说法。 */
+export function documentErrorMessage(code: string): string {
+  if (code === "ALL_PROVIDERS_FAILED") {
+    return "暂时无法连接翻译服务，网络恢复后请点击「重试失败段」";
+  }
+  return ERROR_MESSAGES[code] ?? "翻译失败，请重试";
+}
+
+/** 失败原因聚合 → 可读文案列表（按段数降序，文案按文稿场景给出可执行的恢复动作）。 */
 export function summarizeErrorReasons(
   errorReasons: DocumentErrorReasonCount[] | undefined
 ): Array<{ code: string; label: string; count: number }> {
@@ -107,7 +115,7 @@ export function summarizeErrorReasons(
     .filter((r) => r.count > 0)
     .map((r) => ({
       code: r.code,
-      label: ERROR_MESSAGES[r.code] ?? "翻译失败，请重试",
+      label: documentErrorMessage(r.code),
       count: r.count,
     }))
     .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label, "zh-CN"));

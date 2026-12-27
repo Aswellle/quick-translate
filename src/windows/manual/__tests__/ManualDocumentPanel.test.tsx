@@ -805,10 +805,25 @@ describe("ManualTranslateWindow 文稿面板", () => {
     expect(container.textContent).toContain("请求频率过高，请稍后重试：9 段");
     expect(container.textContent).toContain("翻译超时，请重试：3 段");
 
-    // 回到待开始（尚未发送）：提示请求规模与可暂停/取消
+    // ALL_PROVIDERS_FAILED 在文稿里停在终态不会自动续跑，提示手动「重试失败段」
     emitProgress(
       snap({
         revision: 3,
+        state: "partial",
+        failed: 2,
+        error_reasons: [{ code: "ALL_PROVIDERS_FAILED", count: 2 }],
+      })
+    );
+    await flush();
+    expect(container.textContent).toContain(
+      "暂时无法连接翻译服务，网络恢复后请点击「重试失败段」：2 段"
+    );
+    expect(container.textContent).not.toContain("恢复网络后会自动继续工作");
+
+    // 回到待开始（尚未发送）：提示请求规模与可暂停/取消
+    emitProgress(
+      snap({
+        revision: 4,
         state: "pending",
         total: 30_000,
         translatable: 29_950,

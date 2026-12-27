@@ -57,6 +57,7 @@ import {
   SUPPORTED_LANGUAGES,
 } from "@/lib/constants";
 import {
+  documentErrorMessage,
   segmentSourceBadge,
   summarizeErrorReasons,
   summarizeSegmentSources,
@@ -1776,8 +1777,7 @@ function DocumentPanel({
                       {seg.status === "failed" && (
                         <p className="mb-1 text-[10.5px] font-medium text-red-700 dark:text-red-400">
                           此段翻译失败：
-                          {ERROR_MESSAGES[seg.error_code ?? ""] ??
-                            ERROR_MESSAGES["UNKNOWN"]}
+                          {documentErrorMessage(seg.error_code ?? "UNKNOWN")}
                         </p>
                       )}
                       {viewMode !== "source" && seg.translated_text && (
