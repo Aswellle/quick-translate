@@ -24,7 +24,12 @@ export function toast(message: string, type: ToastType = "info", duration?: numb
   _addToast?.({ message, type, duration });
 }
 
-export function ToastManager() {
+export function ToastManager({
+  positionClassName = "bottom-4",
+}: {
+  /** Toast 栈底部偏移，可按窗口底部操作栏高度上调避免遮挡按钮 */
+  positionClassName?: string;
+} = {}) {
   const [toasts, setToasts] = useState<ToastEntry[]>([]);
 
   const addToast = useCallback((entry: Omit<ToastEntry, "id">) => {
@@ -94,7 +99,7 @@ export function ToastManager() {
   // 按规范以 assertive 播报，不被 polite 的空闲队列拖延。
   return (
     <div
-      className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 flex flex-col gap-2 items-center pointer-events-none"
+      className={`fixed ${positionClassName} left-1/2 -translate-x-1/2 z-50 flex flex-col gap-2 items-center pointer-events-none`}
       aria-live="polite"
     >
       {toasts.map((t) => (

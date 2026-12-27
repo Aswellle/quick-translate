@@ -88,7 +88,8 @@ export default function App() {
 
   return (
     <div className="w-full h-full">
-      <ToastManager />
+      {/* 向导底部有「← 修改密钥 / 重试」操作栏，Toast 上移避开，防止挡住恢复入口 */}
+      <ToastManager positionClassName={windowType === "onboarding" ? "bottom-28" : "bottom-4"} />
       {windowType === "popup"       && <PopupWindow />}
       {windowType === "settings"    && <SettingsWindow key={settingsInitialTab} initialTab={settingsInitialTab} />}
       {windowType === "history"     && <HistoryWindow />}
