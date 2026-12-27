@@ -179,27 +179,22 @@ fn build_popup_window(
     Ok(window)
 }
 
-/// 确保 popup 浮窗已创建（onboarding 关闭后调用，此时 popup 可能从未被创建）
+/// 确保 popup 浮窗已预创建且处于隐藏状态（onboarding 关闭后调用）。
+///
+/// 只预创建窗口句柄供后续翻译复用、并让 E2E 能拿到主窗口 target；绝不能
+/// 在无翻译请求时把浮窗显示在屏幕中央——否则用户跳过向导后会看到一个
+/// 空白「等待翻译…」浮窗悬在桌面上。
 pub fn ensure_popup_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(POPUP_LABEL) {
-        // popup 已存在但可能被隐藏，重新显示。
-        // 不 set_focus()：浮窗默认不抢焦点（Phase 8b）。
-        tracing::info!("[ensure_popup] popup 已存在，调用 show()");
-        if !submit_show(|| window.show()) {
-            app.state::<crate::state::AppState>().runtime.report_popup(
-                crate::runtime::ComponentState::Degraded,
-                Some("POPUP_SHOW_FAILED"),
-            );
+        tracing::info!("[ensure_popup] popup 已存在，保持隐藏待命");
+        if let Err(e) = window.hide() {
+            tracing::warn!("[ensure_popup] 隐藏已有浮窗失败: {}", e);
         }
         return;
     }
-    // 不存在，创建新的
-    tracing::info!("[ensure_popup] popup 不存在，创建新窗口");
+    tracing::info!("[ensure_popup] popup 不存在，预创建隐藏浮窗");
     let fallback_pos = compute_popup_position_dpi(app, 400.0, 400.0);
-    // 创建失败必须留痕：这条路径跑在 onboarding 关闭之后，浮窗缺失的
-    // 现场极难重现，静默吞掉 Result 会让排查无从下手（孪生路径
-    // show_popup_loading 是有 error! 的，此处此前独缺）
-    if let Err(e) = build_popup_window(app, (fallback_pos.x, fallback_pos.y), true) {
+    if let Err(e) = build_popup_window(app, (fallback_pos.x, fallback_pos.y), false) {
         tracing::error!("[ensure_popup] 创建浮窗失败: {}", e);
         app.state::<crate::state::AppState>().runtime.report_popup(
             crate::runtime::ComponentState::Degraded,

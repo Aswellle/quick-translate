@@ -79,13 +79,12 @@ pub fn run() {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let label = window.label();
                 if label == "onboarding" {
-                    // 向导窗口关闭时，确保 popup 窗口存在（首次启动时 popup 可能从未被创建）
-                    // ensure_popup_window 已调用 show()，无需再次 show/focus
-                    tracing::info!("[on_window_event] onboarding 关闭，开始 ensure_popup_window");
+                    // 向导窗口关闭时预创建 popup 窗口句柄（保持隐藏，后续翻译时再显示）
+                    tracing::info!("[on_window_event] onboarding 关闭，准备隐藏态 popup 窗口");
                     let app_h = window.app_handle();
                     system::translation_flow::ensure_popup_window(app_h);
                     let _ = window.close();
-                    tracing::info!("[on_window_event] onboarding 已关闭，popup 应该可见");
+                    tracing::info!("[on_window_event] onboarding 已关闭");
                 } else {
                     // popup 窗口正常关闭（由 hide_popup command 控制），
                     // settings/history 窗口 × 按钮 → 隐藏而非销毁
