@@ -573,7 +573,7 @@ describe("ManualTranslateWindow 文稿面板", () => {
     });
     mockedExport.mockRejectedValue({
       code: "DOCUMENT_EXPORT_FAILED",
-      message: "写入导出文件失败（请检查磁盘空间与目录权限）: 磁盘空间不足",
+      message: "无法写入导出文件：磁盘空间不足，请清理磁盘空间后重试",
     });
     // ToastManager 挂载在窗口根节点（App.tsx）；测试中一并渲染才能看到 toast。
     act(() => {
@@ -605,7 +605,7 @@ describe("ManualTranslateWindow 文稿面板", () => {
     clickByText(container, "导出 PDF");
     await flush();
 
-    expect(container.textContent).toContain("请检查磁盘空间与目录权限");
+    expect(container.textContent).toContain("磁盘空间不足，请清理磁盘空间后重试");
     expect(container.textContent).not.toContain(
       "无法导出文档，请确认原文件未被占用且字体/格式受支持"
     );

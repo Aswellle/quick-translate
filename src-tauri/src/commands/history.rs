@@ -212,7 +212,10 @@ pub(crate) async fn write_export_file<R: tauri::Runtime>(
             .set_file_name(&file_name);
         let picked = tauri::async_runtime::spawn_blocking(move || dialog.blocking_save_file())
             .await
-            .map_err(|e| AppError::DocumentExportFailed(format!("保存对话框任务失败: {}", e)))?;
+            .map_err(|e| {
+            tracing::warn!(event = "export_dialog_join_failed", error = %e, "导出保存对话框任务异常");
+            AppError::DocumentExportFailed("保存对话框未能正常打开，请稍后重试".to_string())
+        })?;
         let picked_path = match picked {
             Some(path) => path
                 .into_path()
@@ -258,7 +261,10 @@ pub(crate) async fn write_export_file<R: tauri::Runtime>(
         atomic_write_file(&write_target, contents.as_bytes())
     })
     .await
-    .map_err(|e| AppError::DocumentExportFailed(format!("导出写入任务失败: {}", e)))??;
+    .map_err(|e| {
+        tracing::warn!(event = "export_write_join_failed", error = %e, "导出写入任务异常结束");
+        AppError::DocumentExportFailed("无法写入导出文件，请稍后重试".to_string())
+    })??;
 
     let written = target.to_string_lossy().to_string();
     tracing::info!(
@@ -311,7 +317,10 @@ pub(crate) async fn write_document_export_file<R: tauri::Runtime>(
             .set_file_name(&file_name);
         let picked = tauri::async_runtime::spawn_blocking(move || dialog.blocking_save_file())
             .await
-            .map_err(|e| AppError::DocumentExportFailed(format!("保存对话框任务失败: {}", e)))?;
+            .map_err(|e| {
+            tracing::warn!(event = "export_dialog_join_failed", error = %e, "导出保存对话框任务异常");
+            AppError::DocumentExportFailed("保存对话框未能正常打开，请稍后重试".to_string())
+        })?;
         let picked_path = match picked {
             Some(path) => path
                 .into_path()
@@ -351,7 +360,10 @@ pub(crate) async fn write_document_export_file<R: tauri::Runtime>(
     let write_target = target.clone();
     tauri::async_runtime::spawn_blocking(move || atomic_write_file(&write_target, &bytes))
         .await
-        .map_err(|e| AppError::DocumentExportFailed(format!("导出写入任务失败: {}", e)))??;
+        .map_err(|e| {
+            tracing::warn!(event = "export_write_join_failed", error = %e, "导出写入任务异常结束");
+            AppError::DocumentExportFailed("无法写入导出文件，请稍后重试".to_string())
+        })??;
     tracing::info!(
         event = "document_export_written",
         bytes = bytes_len,
@@ -421,9 +433,24 @@ where
     let result = write_temp(&temp).and_then(|()| std::fs::rename(&temp, target));
     if let Err(e) = result {
         let _ = std::fs::remove_file(&temp);
+        // 不把底层 io::Error 的 "os error N" 拼给普通用户；按错误性质给出中文恢复建议，
+        // 具体系统错误只留在上方 tracing 日志与诊断链路之外（此处不写内容，仅分类）。
+        let reason = match e.kind() {
+            std::io::ErrorKind::StorageFull => "磁盘空间不足，请清理磁盘空间后重试",
+            std::io::ErrorKind::PermissionDenied => {
+                "没有写入权限或文件正被其他程序打开，请更换保存位置或关闭占用该文件的程序后重试"
+            }
+            std::io::ErrorKind::NotFound => "保存位置不存在或已被移除，请重新选择导出目录",
+            _ => "请检查磁盘空间、目录权限，或换一个保存位置后重试",
+        };
+        tracing::warn!(
+            event = "export_write_failed",
+            error_kind = ?e.kind(),
+            "导出文件写入失败"
+        );
         return Err(AppError::DocumentExportFailed(format!(
-            "写入导出文件失败（请检查磁盘空间与目录权限）: {}",
-            e
+            "无法写入导出文件：{}",
+            reason
         )));
     }
     Ok(())
@@ -799,7 +826,7 @@ mod tests {
         match err {
             AppError::DocumentExportFailed(message) => {
                 assert!(
-                    message.contains("写入导出文件失败"),
+                    message.contains("无法写入导出文件"),
                     "权限错误应带明确的导出失败说明: {message}"
                 );
             }
@@ -836,7 +863,7 @@ mod tests {
         match err {
             AppError::DocumentExportFailed(message) => {
                 assert!(
-                    message.contains("写入导出文件失败") && message.contains("磁盘空间"),
+                    message.contains("无法写入导出文件") && message.contains("磁盘空间"),
                     "磁盘写满应带明确的导出失败与磁盘空间提示: {message}"
                 );
             }

@@ -222,7 +222,10 @@ impl JobHandle {
         };
         let artifact = tokio::task::spawn_blocking(move || structured.rebuild(&results))
             .await
-            .map_err(|e| AppError::DocumentExportFailed(format!("文档重建任务失败: {}", e)))?;
+            .map_err(|e| {
+                tracing::warn!(event = "export_rebuild_join_failed", error = %e, "文档重建任务异常结束");
+                AppError::DocumentExportFailed("生成导出文件时内部处理中断，请重新导入文档后重试".to_string())
+            })?;
         match artifact {
             Ok(artifact) => Ok(Some(artifact)),
             Err(e) => Err(AppError::DocumentExportFailed(e.to_string())),
