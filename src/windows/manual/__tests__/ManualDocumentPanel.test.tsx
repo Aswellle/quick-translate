@@ -212,12 +212,14 @@ describe("ManualTranslateWindow 文稿面板", () => {
   it("空状态展示格式、大小与拖放提示", () => {
     render();
     openDocumentTab();
-    expect(container.textContent).toContain("或将文件拖放到此窗口");
-    expect(container.textContent).toContain("≤ 32 MB");
-    expect(container.textContent).toContain("HTML、EPUB、ODT、RTF、PPTX、XLSX");
-    expect(container.textContent).toContain("OCR/图像文字清理尚未启用");
-    expect(container.textContent).toContain("可保留原结构与样式导出");
+    expect(container.textContent).toContain("将文件拖放到此窗口");
+    expect(container.textContent).toContain("32 MB");
+    expect(container.textContent).toContain("Word、PDF、PPT、Excel");
+    expect(container.textContent).toContain("EPUB");
+    expect(container.textContent).toContain("扫描版 PDF 中的图片文字暂不识别");
+    expect(container.textContent).toContain("不写入历史记录");
     expect(container.textContent).toContain("选择文件…");
+    expect(container.textContent).not.toContain("OCR");
   });
 
   it("选择文件后展示文件卡片：字符数、段数、页数与状态", async () => {
@@ -235,15 +237,16 @@ describe("ManualTranslateWindow 文稿面板", () => {
     );
     expect(fileName, "文件卡片必须展示文件名").toBeTruthy();
     expect(fileName!.className, "长文件名应换行完整显示").not.toContain("truncate");
-    expect(container.textContent).toContain("1,234 字符");
-    expect(container.textContent).toContain("3 段待翻译");
-    expect(container.textContent).toContain("3 页");
-    expect(container.textContent).toContain("DOCX 源文件");
-    expect(container.textContent).toContain("译为 简体中文");
-    expect(container.textContent).toContain("导出为 DOCX");
-    expect(container.textContent).toContain("保留结构");
+    expect(container.textContent).toContain("1,234 字");
+    expect(container.textContent).toContain("0 / 3 段");
+    expect(container.textContent).not.toContain("3 段待翻译");
+    expect(container.textContent).toContain("共 3 页");
+    expect(container.textContent).toContain("DOCX 文件");
+    expect(container.textContent).toContain("译为简体中文");
+    expect(container.textContent).toContain("导出 DOCX");
+    expect(container.textContent).toContain("保留格式与排版");
     expect(container.textContent).toContain(
-      "保留文档结构与样式；译文长度变化可能造成换行/分页变化"
+      "保留字体、样式和排版结构；译文变长时换行或分页可能略有变化。"
     );
     expect(container.textContent).not.toContain("不保留原版式");
     expect(container.textContent).toContain("待开始");
@@ -394,7 +397,7 @@ describe("ManualTranslateWindow 文稿面板", () => {
     expect(sticky, "紧凑固定工具条必须存在").not.toBeNull();
     expect(sticky!.querySelector('[role="progressbar"]')).not.toBeNull();
     expect(sticky!.textContent).toContain("清除");
-    expect(sticky!.textContent).not.toContain("已知版式风险");
+    expect(sticky!.textContent).not.toContain("原文与导出说明");
     expect(sticky!.querySelector('[aria-label="翻译来源分布"]')).toBeNull();
 
     const segCopy = container.querySelector('button[aria-label="复制第 1 段译文"]');
@@ -493,7 +496,7 @@ describe("ManualTranslateWindow 文稿面板", () => {
 
     expect(container.textContent).toContain("此段翻译失败：翻译超时，请重试");
     expect(container.textContent).not.toContain("（TIMEOUT）");
-    expect(container.textContent).toContain("全部段落翻译失败");
+    expect(container.textContent).toContain("所有段落都未翻译成功");
     expect(container.textContent).toContain("重试失败段");
   });
 
@@ -501,14 +504,14 @@ describe("ManualTranslateWindow 文稿面板", () => {
     mockedPick.mockResolvedValue("C:/docs/scan.pdf");
     mockedImport.mockRejectedValue({
       code: "DOCUMENT_IMPORT_FAILED",
-      message: "这是扫描版 PDF，没有可编辑文本层；OCR 与图像文字清理尚未启用",
+      message: "这是扫描版 PDF，没有可编辑的文字内容；图片中的文字暂不支持识别",
     });
     render();
     openDocumentTab();
     clickByText(container, "选择文件…");
     await flush();
 
-    expect(container.textContent).toContain("OCR 与图像文字清理尚未启用");
+    expect(container.textContent).toContain("图片中的文字暂不支持识别");
     expect(container.textContent).not.toContain("配置错误");
   });
 
@@ -532,9 +535,10 @@ describe("ManualTranslateWindow 文稿面板", () => {
     await flush();
 
     expect(container.textContent).toContain(
-      "PDF 页面版式保留（文本型文件，译文保持原位置；非 Tagged PDF 的水平文本极长且最小缩放字号仍放不下、下方又有足够空白区域时会自动换行（最多 4 行、避开相邻文字与表格线），其余情况自动缩小字号至 60% 下限，仍可能超出页面）"
+      "译文放在原位置，较长时自动缩小字号；个别文字仍可能超出页面，导出后请核对。"
     );
-    expect(container.textContent).toContain("导出为 PDF");
+    expect(container.textContent).toContain("导出 PDF");
+    expect(container.textContent).not.toContain("Tagged PDF");
     expect(container.textContent).toContain("8 页");
 
     emitProgress(
@@ -630,12 +634,13 @@ describe("ManualTranslateWindow 文稿面板", () => {
     clickByText(container, "选择文件…");
     await flush();
 
-    expect(container.textContent).toContain("纯文本导出 · TXT");
-    expect(container.textContent).toContain("仅导出段落纯文本，不保留字体、颜色与原版式");
+    expect(container.textContent).toContain("纯文本 · 导出 TXT");
+    expect(container.textContent).toContain("仅导出文字内容，不含字体、颜色与原版式。");
     expect(container.textContent).not.toContain("仅纯文本");
     expect(container.textContent).not.toContain("输出 TXT");
-    expect(container.textContent).toContain("已知版式风险");
-    expect(container.textContent).toContain("导出为 TXT");
+    expect(container.textContent).toContain("原文与导出说明");
+    expect(container.textContent).not.toContain("已知版式风险");
+    expect(container.textContent).toContain("导出 TXT");
 
     emitProgress(
       snap({
@@ -675,14 +680,13 @@ describe("ManualTranslateWindow 文稿面板", () => {
     clickByText(container, "选择文件…");
     await flush();
 
-    expect(container.textContent).toContain("保留结构");
+    expect(container.textContent).toContain("保留格式与排版");
     expect(container.textContent).toContain(
-      "保留 RTF 字体、颜色、样式、表格与页眉页脚；译文长度变化可能造成换行/分页变化"
+      "保留字体、样式和排版结构；译文变长时换行或分页可能略有变化。"
     );
-    expect(container.textContent).toContain("输出 RTF");
-    expect(container.textContent).toContain("导出为 RTF");
+    expect(container.textContent).toContain("导出 RTF");
     expect(container.textContent).not.toContain("仅纯文本");
-    expect(container.textContent).not.toContain("纯文本导出 ·");
+    expect(container.textContent).not.toContain("纯文本 · 导出");
   });
 
   it("拖放文件：悬停显示落点提示，松开即导入并切到文稿模式", async () => {
@@ -764,11 +768,11 @@ describe("ManualTranslateWindow 文稿面板", () => {
 
     const summaryBox = container.querySelector('[aria-label="翻译来源分布"]')!;
     expect(summaryBox).not.toBeNull();
-    expect(summaryBox.textContent).toContain("主力源（DeepL） 1 段");
-    expect(summaryBox.textContent).toContain("备用源降级 1 段");
+    expect(summaryBox.textContent).not.toContain("主力源");
+    expect(summaryBox.textContent).toContain("自动切换备选翻译源 1 段");
     expect(summaryBox.textContent).toContain("Google 1");
-    expect(summaryBox.textContent).toContain("本地缓存回退 1 段");
-    expect(summaryBox.textContent).toContain("可能不是本次最新翻译");
+    expect(summaryBox.textContent).toContain("使用此前翻译结果 1 段");
+    expect(summaryBox.textContent).toContain("之前保存的翻译结果");
 
     const articles = container.querySelectorAll("#workspace-view-panel article");
     expect(articles[0].textContent).not.toContain("备用源");
@@ -813,8 +817,8 @@ describe("ManualTranslateWindow 文稿面板", () => {
 
     expect(container.textContent).toContain("第 3 / 15 组");
     expect(container.textContent).toContain("本组 212 / 2,000 段已处理");
-    expect(container.textContent).toContain("请求频率过高，请稍后重试：9 段");
-    expect(container.textContent).toContain("翻译超时，请重试：3 段");
+    expect(container.textContent).toContain("请求频率过高，请稍后重试（9 段）");
+    expect(container.textContent).toContain("翻译超时，请重试（3 段）");
 
     // ALL_PROVIDERS_FAILED 在文稿里停在终态不会自动续跑，提示手动「重试失败段」
     emitProgress(
@@ -827,7 +831,7 @@ describe("ManualTranslateWindow 文稿面板", () => {
     );
     await flush();
     expect(container.textContent).toContain(
-      "暂时无法连接翻译服务，网络恢复后请点击「重试失败段」：2 段"
+      "暂时无法连接翻译服务，网络恢复后请点击「重试失败段」（2 段）"
     );
     expect(container.textContent).not.toContain("恢复网络后会自动继续工作");
 
@@ -851,5 +855,40 @@ describe("ManualTranslateWindow 文稿面板", () => {
     await flush();
     expect(container.textContent).toContain("将按 15 组依次翻译");
     expect(container.textContent).toContain("每组最多 2,000 段");
+  });
+
+  it("全部由默认翻译源完成时不展示来源统计框，导入与任务快照的同 code 告警只保留一条", async () => {
+    mockedPick.mockResolvedValue("C:/docs/clean.docx");
+    mockedImport.mockResolvedValue({
+      ...INFO,
+      warnings: [{ code: "docx_reflow", message: "译文长度变化可能引起换行与分页变化" }],
+    });
+    render();
+    openDocumentTab();
+    clickByText(container, "选择文件…");
+    await flush();
+
+    emitProgress(
+      snap({
+        revision: 2,
+        state: "completed",
+        done: 3,
+        progress: 100,
+        primary_provider: "deepl",
+        providers: [{ provider: "deepl", count: 3 }],
+        warnings: [
+          { code: "docx_reflow", message: "译文长度变化可能引起换行与分页变化，共 3 段" },
+        ],
+      })
+    );
+    await flush();
+
+    expect(container.querySelector('[aria-label="翻译来源分布"]')).toBeNull();
+    expect(container.textContent).not.toContain("主力源");
+    const items = Array.from(container.querySelectorAll("li")).filter((li) =>
+      li.textContent?.includes("译文长度变化可能引起换行与分页变化")
+    );
+    expect(items).toHaveLength(1);
+    expect(items[0].textContent).toContain("共 3 段");
   });
 });

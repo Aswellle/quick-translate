@@ -3,7 +3,7 @@
 //
 // 覆盖（真实二进制 + 真实 IPC + 真实文件系统 + 真实 SQLite + 真实 manual 窗口 UI）：
 // - 通过 import_document_from_path 导入合成 HTML 与 RTF 文件
-// - structure_preservation 线值 = "structure_preserved"，UI 徽标显示「保留结构」
+// - structure_preservation 线值 = "structure_preserved"，UI 徽标显示「保留格式与排版」
 // - RTF 页眉页脚告警透传；HTML script/隐藏文本不进入翻译分段
 // - 真实翻译（Google 免费端点可达时收束到 completed/partial；若纯网络错误失败按环境边界显式标注）
 // - 真实导出落盘：扩展名由后端强制（HTML → .html，RTF → .rtf）、源文件字节不变、
@@ -119,10 +119,10 @@ export async function run() {
         `document.querySelector("#workspace-mode-panel-document").textContent`
       );
       assert(
-        panelText.includes("保留结构"),
-        `HTML 卡片应显示「保留结构」徽标: ${panelText.slice(0, 300)}`
+        panelText.includes("保留格式与排版"),
+        `HTML 卡片应显示「保留格式与排版」徽标: ${panelText.slice(0, 300)}`
       );
-      assert(panelText.includes("输出 HTML"), "HTML 卡片应显示「输出 HTML」徽标");
+      assert(panelText.includes("导出 HTML"), "HTML 卡片应显示「导出 HTML」格式说明");
       assert(!panelText.includes("仅纯文本"), "HTML 卡片不得落入「仅纯文本」兜底分支");
 
       await ws.invoke("start_document_job", { jobId: htmlInfo.job_id });
@@ -276,8 +276,8 @@ export async function run() {
       const rtfPanelText = await ws.evaluate(
         `document.querySelector("#workspace-mode-panel-document").textContent`
       );
-      assert(rtfPanelText.includes("保留结构"), "RTF 卡片显示「保留结构」");
-      assert(rtfPanelText.includes("页眉"), "RTF 已知版式风险区展示页眉页脚提示");
+      assert(rtfPanelText.includes("保留格式与排版"), "RTF 卡片显示「保留格式与排版」");
+      assert(rtfPanelText.includes("页眉"), "RTF 原文与导出说明区展示页眉页脚提示");
 
       await ws.invoke("start_document_job", { jobId: rtfInfo.job_id });
       const rtfFinal = await waitForJobTerminal(ws, rtfInfo.job_id);

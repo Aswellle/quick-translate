@@ -111,8 +111,7 @@ const STATE_TONES: Record<DocumentJobSnapshot["state"], string> = {
   failed: "bg-red-500/10 text-red-700 dark:text-red-400",
 };
 
-/** 工作区内的按钮样式（与设置窗口同一套圆角 / 过渡，只缩小尺寸）。 */
-/** 结构保留等级 → 对用户的明确承诺与边界说明。 */
+/** 结构保留等级 → 徽标（输出格式由徽标统一后缀展示）与一句边界说明。 */
 function preservationSummary(
   format: string,
   exportExt: string,
@@ -120,53 +119,50 @@ function preservationSummary(
 ): { badge: string; detail: string } {
   if (format === "pdf" || exportExt === "pdf") {
     return {
-      badge: "PDF 页面版式保留",
-      detail:
-        "PDF 页面版式保留（文本型文件，译文保持原位置；非 Tagged PDF 的水平文本极长且最小缩放字号仍放不下、下方又有足够空白区域时会自动换行（最多 4 行、避开相邻文字与表格线），其余情况自动缩小字号至 60% 下限，仍可能超出页面）",
+      badge: "保留原页面位置",
+      detail: "译文放在原位置，较长时自动缩小字号；个别文字仍可能超出页面，导出后请核对。",
     };
   }
   if (level === "structure_preserved") {
     if (format === "txt") {
       return {
-        badge: "保留文本结构",
-        detail: "保留原编码与换行风格；仅翻译段落文本",
-      };
-    }
-    if (format === "rtf") {
-      return {
-        badge: "保留结构",
-        detail:
-          "保留 RTF 字体、颜色、样式、表格与页眉页脚；译文长度变化可能造成换行/分页变化",
+        badge: "保留换行格式",
+        detail: "保留原编码与换行方式，仅翻译正文段落。",
       };
     }
     return {
-      badge: "保留结构",
-      detail: "保留文档结构与样式；译文长度变化可能造成换行/分页变化",
+      badge: "保留格式与排版",
+      detail: "保留字体、样式和排版结构；译文变长时换行或分页可能略有变化。",
     };
   }
   if (level === "partial") {
     return {
-      badge: "保留主要结构",
-      detail: "保留主要结构与样式；译文长度变化可能造成局部换行或缩放",
+      badge: "保留主要格式",
+      detail: "保留主要结构与样式；译文变长时可能出现局部换行或缩放。",
     };
   }
   return {
-    badge: "纯文本导出",
-    detail: "仅导出段落纯文本，不保留字体、颜色与原版式",
+    badge: "纯文本",
+    detail: "仅导出文字内容，不含字体、颜色与原版式。",
   };
 }
 
-/** 合并导入与任务快照里的已知限制提示（按 code + message 去重）。 */
+/** 合并导入与任务快照里的说明提示：同一 code（含 part）只保留最新的一条，
+ *  避免导入分析与任务快照中同一告警因补充了段数统计而重复出现两行。 */
 function mergeWarnings(
   doc: ImportedDocumentInfo | null,
   job: DocumentJobSnapshot | null
 ): DocumentWarning[] {
-  const seen = new Set<string>();
+  const indexByKey = new Map<string, number>();
   const out: DocumentWarning[] = [];
   for (const w of [...(doc?.warnings ?? []), ...(job?.warnings ?? [])]) {
-    const key = `${w.code}\u0000${w.message}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
+    const key = `${w.code}\u0001${w.part ?? ""}`;
+    const existing = indexByKey.get(key);
+    if (existing !== undefined) {
+      out[existing] = w;
+      continue;
+    }
+    indexByKey.set(key, out.length);
     out.push(w);
   }
   return out;
@@ -1386,10 +1382,11 @@ function DocumentPanel({
             <p className="mt-3 text-[13px] font-medium text-[var(--text-primary)]">
               从本机导入文档开始翻译
             </p>
-            <p className="mt-1.5 text-[11.5px] text-[var(--text-tertiary)] leading-relaxed">
-              支持 TXT、Markdown、DOCX、PDF、HTML、EPUB、ODT、RTF、PPTX、XLSX（<span className="whitespace-nowrap">≤ 32 MB</span>）
-              <br />
-              或将文件拖放到此窗口
+            <p className="mt-1.5 text-[12px] text-[var(--text-tertiary)] leading-relaxed">
+              支持 Word、PDF、PPT、Excel、TXT、Markdown、HTML、EPUB 等格式（单个文件不超过 <span className="whitespace-nowrap">32 MB</span>）
+            </p>
+            <p className="mt-0.5 text-[12px] text-[var(--text-tertiary)] leading-relaxed">
+              点击选择文件，或将文件拖放到此窗口
             </p>
             <button
               type="button"
@@ -1398,7 +1395,7 @@ function DocumentPanel({
               aria-busy={importing || undefined}
               className={`mt-4 h-8 px-4 rounded-lg text-[12.5px] font-medium bg-[var(--accent-fill)] text-white shadow-sm transition-all hover:bg-[var(--accent-fill-hover)] active:scale-95 ${BTN_DISABLED}`}
             >
-              {importing ? "导入中…" : "选择文件…"}
+              {importing ? "正在打开…" : "选择文件…"}
             </button>
             {importing && (
               <p className="mt-3 flex items-center gap-2 text-[12px] text-[var(--text-secondary)]">
@@ -1406,13 +1403,11 @@ function DocumentPanel({
                   className="w-3.5 h-3.5 rounded-full border-2 border-current border-t-transparent animate-spin"
                   aria-hidden="true"
                 />
-                正在读取并解析文档…
+                正在读取文档…
               </p>
             )}
-            <p className="mt-3 text-[11px] text-[var(--text-tertiary)] leading-relaxed">
-              Markdown / HTML / Office / EPUB 可保留原结构与样式导出；
-              <br />
-              PDF 仅处理文本层，扫描版 PDF 的 OCR/图像文字清理尚未启用
+            <p className="mt-4 max-w-[36ch] text-[11.5px] text-[var(--text-tertiary)] leading-relaxed text-pretty">
+              文稿只在内存中处理，不写入历史记录。扫描版 PDF 中的图片文字暂不识别。
             </p>
             {error && (
               <div className="mt-3 w-full max-w-[360px] text-left">
@@ -1436,13 +1431,10 @@ function DocumentPanel({
   const warnings = mergeWarnings(doc, job);
   const skipped = Math.max(0, job.total - job.translatable);
   const metaParts = [
-    sourceFormat ? `${sourceFormat.toUpperCase()} 源文件` : null,
-    `译为 ${languageLabel(job.target_lang)}`,
-    doc?.total_chars ? `${doc.total_chars.toLocaleString("en-US")} 字符` : null,
-    job.state === "pending"
-      ? `${job.translatable} 段待翻译`
-      : `共 ${job.total} 段`,
-    doc?.page_count ? `${doc.page_count} 页` : null,
+    sourceFormat && sourceFormat !== "text" ? `${sourceFormat.toUpperCase()} 文件` : null,
+    `译为${languageLabel(job.target_lang)}`,
+    doc?.page_count ? `共 ${doc.page_count} 页` : null,
+    doc?.total_chars ? `共 ${doc.total_chars.toLocaleString("en-US")} 字` : null,
   ].filter(Boolean);
 
   return (
@@ -1650,64 +1642,59 @@ function DocumentPanel({
         )}
       </div>
 
-      {/* 文稿详情（随正文滚动）：格式、保留承诺、版式风险与来源分布 */}
+      {/* 文稿详情（随正文滚动）：一行元信息 + 输出格式徽标 + 一句边界说明 + 按需提示 */}
       <div className="mt-3 rounded-xl border border-[var(--border-secondary)] bg-[var(--surface-secondary)] p-3">
-        <p className="text-[11px] text-[var(--text-tertiary)]">{metaParts.join(" · ")}</p>
-        <p className="mt-0.5 text-[10.5px] text-[var(--text-tertiary)]">
-          导出为 {exportExt.toUpperCase()}
-        </p>
+        {metaParts.length > 0 && (
+          <p className="text-[12px] text-[var(--text-tertiary)]">{metaParts.join(" · ")}</p>
+        )}
         <div className="mt-2 flex flex-wrap items-center gap-1.5">
-          {doc !== null && !doc.supports_same_format_export ? (
-            <span className="inline-flex items-center rounded-full bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-400">
-              {preservation.badge} · {exportExt.toUpperCase()}
-            </span>
-          ) : (
-            <>
-              <span className="inline-flex items-center rounded-full bg-[var(--surface-tertiary)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
-                {preservation.badge}
-              </span>
-              <span className="inline-flex items-center rounded-full border border-[var(--border-secondary)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
-                输出 {exportExt.toUpperCase()}
-              </span>
-            </>
-          )}
+          <span
+            className={[
+              "inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium",
+              doc !== null && !doc.supports_same_format_export
+                ? "bg-amber-500/10 text-amber-800 dark:text-amber-400"
+                : "bg-[var(--surface-tertiary)] text-[var(--text-secondary)]",
+            ].join(" ")}
+          >
+            {preservation.badge} · 导出 {exportExt.toUpperCase()}
+          </span>
         </div>
         <p className="mt-1.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
           {preservation.detail}
         </p>
         {warnings.length > 0 && (
-          <div className="mt-2 rounded-lg border border-[var(--border-secondary)] bg-[var(--surface-primary)] px-2.5 py-2">
+          <div className="mt-2 rounded-lg bg-[var(--surface-primary)] px-2.5 py-2">
             <p className="text-[12px] font-medium text-[var(--text-secondary)]">
-              已知版式风险
+              原文与导出说明
             </p>
-            <ul className="mt-1 space-y-0.5 pl-4 list-disc text-[12px] leading-relaxed text-[var(--text-tertiary)]">
+            <ul className="mt-1 space-y-1 pl-4 list-disc text-[12px] leading-relaxed text-[var(--text-secondary)]">
               {warnings.map((w) => (
-                <li key={`${w.code}:${w.part ?? ""}:${w.message}`}>{w.message}</li>
+                <li key={`${w.code}:${w.part ?? ""}`}>{w.message}</li>
               ))}
             </ul>
           </div>
         )}
         <DocumentSourceSummaryBlock job={job} />
         {job.state === "paused" && (
-          <p className="mt-2 text-[11px] text-[var(--text-secondary)]">
-            已暂停；继续后从下一段接着翻译，已完成的段落不会重译。
+          <p className="mt-2 text-[12px] text-[var(--text-secondary)]">
+            翻译已暂停，点「继续」将从下一段接着翻译，已完成的段落不会重译。
           </p>
         )}
         {job.state === "cancelled" && (
-          <p className="mt-2 text-[11px] text-[var(--text-secondary)]">
+          <p className="mt-2 text-[12px] text-[var(--text-secondary)]">
             {job.done + job.failed < job.translatable
-              ? "已取消；已完成的段落不会重译，点「继续翻译」可接着翻译剩余段落。"
-              : "已取消；已完成的段落仍可查看。"}
+              ? "翻译已取消。点「继续翻译」接着处理剩余段落，已完成的段落不会重译。"
+              : "翻译已取消，已完成的译文仍可查看。"}
           </p>
         )}
         {job.state === "failed" && (
-          <p className="mt-2 text-[11px] text-red-700 dark:text-red-400">
-            全部段落翻译失败；请检查翻译源设置后点击「重试失败段」。
+          <p className="mt-2 text-[12px] text-red-700 dark:text-red-400">
+            所有段落都未翻译成功。请检查网络或到「设置 → 翻译源」检查翻译源后，点「重试失败段」。
           </p>
         )}
         {job.state === "partial" && (
-          <p className="mt-2 text-[11px] text-orange-700 dark:text-orange-400">
-            部分段落未翻译成功，导出的译文会保留这些段落的原文
+          <p className="mt-2 text-[12px] text-orange-700 dark:text-orange-400">
+            部分段落翻译失败。导出时未译段落会保留原文，可点「重试失败段」补齐后再导出。
           </p>
         )}
       </div>
@@ -1758,7 +1745,7 @@ function DocumentPanel({
                       {viewMode === "translated" && !seg.translated_text && (
                         <p className="text-[12px] text-[var(--text-tertiary)]">
                           {seg.status === "preserved"
-                            ? "（结构标记，保留原文）"
+                            ? "（无需翻译的内容，保留原文）"
                             : seg.status === "failed"
                               ? "（未翻译）"
                               : "（待翻译）"}
@@ -1831,63 +1818,51 @@ function DocumentPanel({
   );
 }
 
-/** 主力源 / 备用源降级 / 本地缓存回退分布与失败原因聚合。 */
+/** 翻译来源偏离说明（仅在发生备用源接替或离线缓存结果时展示）与失败原因聚合。
+ *  全部段落正常由默认翻译源完成时不展示来源统计，避免把内部调度细节平铺给用户。 */
 function DocumentSourceSummaryBlock({ job }: { job: DocumentJobSnapshot }) {
   const summary = summarizeSegmentSources(job.providers, job.primary_provider);
   const errorReasons = summarizeErrorReasons(job.error_reasons);
-  const hasAnySource =
-    summary.primaryCount > 0 ||
-    summary.fallbackCount > 0 ||
-    summary.cacheCount > 0 ||
-    summary.noneCount > 0;
+  const hasDeviations = summary.fallbackCount > 0 || summary.cacheCount > 0;
 
   return (
     <>
-      {hasAnySource && (
+      {hasDeviations && (
         <div
           role="group"
-          className="mt-2.5 rounded-lg border border-[var(--border-secondary)] bg-[var(--surface-primary)] px-2.5 py-2 text-[11.5px]"
+          className="mt-2.5 rounded-lg bg-[var(--surface-primary)] px-2.5 py-2 text-[12px]"
           aria-label="翻译来源分布"
         >
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[var(--text-secondary)]">
-            {summary.primaryCount > 0 && (
-              <span className="tabular-nums">
-                {summary.primaryLabel
-                  ? `主力源（${summary.primaryLabel}） ${summary.primaryCount} 段`
-                  : `在线翻译 ${summary.primaryCount} 段`}
-              </span>
-            )}
+          <p className="font-medium text-[var(--text-secondary)]">部分段落使用了备选来源</p>
+          <ul className="mt-1 space-y-0.5 tabular-nums text-[var(--text-secondary)]">
             {summary.fallbackCount > 0 && (
-              <span className="tabular-nums font-medium text-blue-700 dark:text-blue-400">
-                备用源降级 {summary.fallbackCount} 段
-                <span className="ml-1 font-normal text-[var(--text-tertiary)]">
-                  （
-                  {summary.fallbackSources
-                    .map((s) => `${s.label} ${s.count}`)
-                    .join("、")}
-                  ）
-                </span>
-              </span>
+              <li>
+                自动切换备选翻译源 {summary.fallbackCount} 段（
+                {summary.fallbackSources
+                  .map((s) => `${s.label} ${s.count}`)
+                  .join("、")}
+                ）
+              </li>
             )}
             {summary.cacheCount > 0 && (
-              <span className="tabular-nums font-medium text-amber-800 dark:text-amber-400">
-                本地缓存回退 {summary.cacheCount} 段
-              </span>
+              <li className="text-amber-800 dark:text-amber-400">
+                使用此前翻译结果 {summary.cacheCount} 段
+              </li>
             )}
             {summary.noneCount > 0 && (
-              <span className="tabular-nums text-[var(--text-tertiary)]">
-                无需翻译（原文保留） {summary.noneCount} 段
-              </span>
+              <li className="text-[var(--text-tertiary)]">
+                原文已是目标语言，保持原样 {summary.noneCount} 段
+              </li>
             )}
-          </div>
+          </ul>
           {summary.fallbackCount > 0 && (
-            <p className="mt-1 text-[11px] leading-relaxed text-[var(--text-tertiary)]">
-              主力源暂时限流、额度不足或熔断的段落已自动改用备用翻译源完成。
+            <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--text-tertiary)]">
+              首选翻译源暂时繁忙或额度不足时，会自动改用其他翻译源完成翻译。
             </p>
           )}
           {summary.cacheCount > 0 && (
-            <p className="mt-1 text-[11px] leading-relaxed text-amber-800 dark:text-amber-400">
-              这些段落的在线翻译源均不可用，已改用此前缓存的译文（可能不是本次最新翻译）。
+            <p className="mt-1 text-[11.5px] leading-relaxed text-amber-800 dark:text-amber-400">
+              在线翻译暂时不可用，这些段落使用了之前保存的翻译结果，可能与本次最新翻译略有差异。
             </p>
           )}
         </div>
@@ -1896,14 +1871,14 @@ function DocumentSourceSummaryBlock({ job }: { job: DocumentJobSnapshot }) {
       {errorReasons.length > 0 && (
         <div
           role="group"
-          className="mt-2 rounded-lg border border-[var(--border-secondary)] bg-[var(--surface-primary)] px-2.5 py-2 text-[11.5px]"
+          className="mt-2 rounded-lg bg-[var(--surface-primary)] px-2.5 py-2 text-[12px]"
           aria-label="失败原因统计"
         >
           <p className="font-medium text-[var(--text-secondary)]">失败原因</p>
-          <ul className="mt-1 space-y-0.5 text-[var(--text-tertiary)]">
+          <ul className="mt-1 space-y-0.5 text-[var(--text-secondary)]">
             {errorReasons.map((r) => (
               <li key={r.code} className="tabular-nums">
-                {r.label}：{r.count} 段
+                {r.label}（{r.count} 段）
               </li>
             ))}
           </ul>
