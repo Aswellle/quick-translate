@@ -488,7 +488,7 @@ pub(crate) fn open_manual_translate_window(app: &AppHandle) {
         // 先隐藏建窗：实测外框/客户区差值（原生标题栏 + DWM 边框）后再精确停靠，
         // 避免「先按 inner_size 顶满工作区、标题栏再把底边推出屏幕」的跳变与越界
         .visible(false)
-        .min_inner_size(320.0, 320.0)
+        .min_inner_size(380.0, 420.0)
         .resizable(true)
         .build()
     {
@@ -537,11 +537,8 @@ fn place_and_dock_manual_window<R: tauri::Runtime>(
     }
 
     let (x, y, w, h) = geom::place_workspace_with_chrome(area, (chrome_w, chrome_h));
-    // 先放宽最小尺寸约束，避免旧 min_size（如 480×480）把更小的目标尺寸顶回去
-    let _ = window.set_min_size(Some(tauri::LogicalSize::new(
-        geom::MIN_USABLE_WIDTH_FLOOR.min(w).max(240.0),
-        geom::MIN_HEIGHT_FLOOR.min(h).max(240.0),
-    )));
+    // 注意：此处不调用 set_min_size —— tao 的 set_min_inner_size 会立即对当前尺寸再执行一次 set_inner_size，
+    // 与紧随其后的 set_size 叠加时可能产生异步尺寸回跳。建窗时已设定合理 min_inner_size(380, 420)。
     window
         .set_size(tauri::LogicalSize::new(w, h))
         .map_err(|e| e.to_string())?;

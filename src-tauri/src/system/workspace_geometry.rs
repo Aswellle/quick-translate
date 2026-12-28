@@ -23,9 +23,6 @@ pub const MAX_WIDTH: f64 = 560.0;
 pub const TARGET_HEIGHT: f64 = 800.0;
 /// 最小高度
 pub const MIN_HEIGHT: f64 = 480.0;
-/// 自动停靠时放宽的最小客户区尺寸下限（不卡死用户手动缩放的灵活度）
-pub const MIN_USABLE_WIDTH_FLOOR: f64 = 320.0;
-pub const MIN_HEIGHT_FLOOR: f64 = 360.0;
 /// 最大高度（防止在超长屏上拉成一条）
 pub const MAX_HEIGHT: f64 = 860.0;
 
