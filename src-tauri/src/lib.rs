@@ -97,6 +97,15 @@ pub fn run() {
                         let _ = window.hide();
                     }
                 }
+                tauri::WindowEvent::ScaleFactorChanged { .. } if window.label() == "manual" => {
+                    // 跨 DPI 显示器拖动或系统缩放变化：若窗口当前可见则重新按工作区贴右，
+                    // 防止沿用旧显示器像素尺寸导致高度超出新工作区、底部压到任务栏。
+                    if window.is_visible().unwrap_or(false) {
+                        if let Some(wv) = window.app_handle().get_webview_window("manual") {
+                            system::tray::redock_manual_window(&wv);
+                        }
+                    }
+                }
                 tauri::WindowEvent::Moved(pos) if window.label() == "popup" => {
                     // Windows 模态拖拽吞掉 WebView mouseup，纯拖拽无法依赖前端
                     // 上报；统一在 Moved 里捕获用户拖动（程序性 set_position 已排除）
