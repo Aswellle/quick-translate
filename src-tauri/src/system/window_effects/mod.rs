@@ -427,4 +427,57 @@ mod tests {
             assert_eq!(caps.preferred_material, MaterialKind::CssTintFallback);
         }
     }
+
+    #[test]
+    fn globals_css_popup_shell_follows_single_radius_and_single_edge_contract() {
+        // 直接读前端 globals.css 原文（绕过 bundler 的 CSS 模块转换，与源码契约测试同理）
+        let css = include_str!("../../../../src/styles/globals.css");
+
+        // 1. 圆角唯一 token 存在，且与 Rust 常量一致（POPUP_CORNER_RADIUS = 8px）
+        assert!(css.contains("--qt-popup-radius:     8px"));
+        assert_eq!(crate::system::popup_geometry::POPUP_CORNER_RADIUS, 8.0);
+
+        // 2. .popup-container 基础规则：唯一圆角、无 backdrop-filter、无外 box-shadow 变量
+        let start = css
+            .find(".popup-container {")
+            .expect("存在 .popup-container 基础规则");
+        let end = css[start..].find('}').expect("规则闭合") + start;
+        let rule = &css[start..end];
+        assert!(rule.contains("border-radius: var(--qt-popup-radius)"));
+        assert!(
+            !rule.contains("backdrop-filter:"),
+            ".popup-container 不应常驻 backdrop-filter"
+        );
+        assert!(!rule.contains("box-shadow: var(--popup-glass-shadow)"));
+
+        // 3. ::after 双内圈描边已关闭；::before 无 radial 强白斑与 inset 亮线
+        assert!(
+            css.contains(".popup-container::after {\n  content: none;")
+                || css.contains(".popup-container::after {\r\n  content: none;")
+        );
+        let b_start = css.find(".popup-container::before {").unwrap();
+        let b_end = css[b_start..].find('}').unwrap() + b_start;
+        let b_rule = &css[b_start..b_end];
+        assert!(!b_rule.contains("radial-gradient"));
+        assert!(!b_rule.contains("inset 0 1px"));
+
+        // 4. 红绿灯焦点环内缩 2px 不被裁切，且 reduced-motion 下关闭位移/缩放
+        assert!(css.contains("outline-offset: -2px"));
+        let rm = css.find("@media (prefers-reduced-motion: reduce)").unwrap();
+        let rm_slice: String = css[rm..].chars().take(700).collect();
+        assert!(rm_slice.contains(".traffic-light"));
+        assert!(rm_slice.contains("transform: none !important"));
+
+        // 5. 后端报告驱动的 CSS 档位规则唯一、不重复堆叠（避免改一处漏一处）
+        assert!(css.contains(
+            ":root:where([data-popup-material=\"fallback\"]):where(:not(.reduce-transparency)) .popup-container"
+        ));
+        assert_eq!(
+            css.matches(
+                ":root[data-popup-material=\"reduced\"]:not(.reduce-transparency) .popup-container"
+            )
+            .count(),
+            1
+        );
+    }
 }

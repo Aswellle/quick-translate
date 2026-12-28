@@ -12,6 +12,7 @@ import {
   rememberPopupPosition,
   setPopupTheme,
   setPopupTransparency,
+  getPopupMaterialStatus,
   type PopupGeometry,
 } from "@/lib/commands";
 import { useTauriEvent } from "@/hooks/useTauriEvent";
@@ -23,6 +24,7 @@ import { ErrorView } from "./ErrorView";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { acceptsPayloadForRequest } from "./popupRequestGate";
 import { TrafficLights } from "./TrafficLights";
+import { resolvePopupCssMode } from "./popupMaterialMode";
 import { isKeyConsumingTarget, isDragBlockingTarget } from "@/lib/domUtils";
 import type {
   TranslationResultPayload,
@@ -384,127 +386,106 @@ export function PopupWindow() {
     };
   }, []);
 
-  // ── 材质明暗跟随应用主题 ────────────────────────────────────────────
-  // Windows 的 DWM 系统 backdrop（DWMWA_SYSTEMBACKDROP_TYPE）跟随**系统**
-  // 主题而非应用主题：应用切到深色而系统是浅色时，浮窗背后是一块浅色
-  // 亚克力，深色玻璃观感全毁。把 DWMWA_USE_IMMERSIVE_DARK_MODE 同步到
-  // 与 CSS `.dark` 相同的来源（documentElement.classList），材质与着色层
-  // 才能始终是同一明暗。
+  // ── 原生材质与主题 / 减少透明同步（统一后端 window_effects 入口）────────────
+  // 单一 effect 同时管理两个原生输入（主题明暗 dark/followSystem 与减少透明 reduced），
+  // 避免「主题 effect 和透明 effect 各自调后端，互相覆盖状态」的竞态。
   //
-  // macOS 侧还要多一个信息：主题偏好是不是 `system`。system 档位下必须
-  // 清空窗口 appearance 让原生材质跟随系统，否则会把浮窗 webview 的
-  // prefers-color-scheme 钉死，此后系统主题变化再也检测不到（D3）。
+  // CSS 档位 `<html data-popup-material="native|fallback|reduced">` 由后端真实报告决定：
+  //   - native   ：原生材质请求已接受（api_accepted / requested）→ CSS 薄 tint 让桌面模糊当主角
+  //   - fallback ：系统不支持（Win10 / Win11 22000）或原生 API 失败 → CSS 更实的半透明底色
+  //   - reduced  ：减少透明效果 → CSS 近实色面板
+  //
+  // 切换顺序（不闪透明空窗）：
+  //   进入 reduced：先把 data-popup-material 置为 "reduced"（CSS 先变近实色），再撤除 native 材质；
+  //   退出 reduced：先恢复 native 材质并读报告，API 确认接受后才把 CSS 切回 native。
+  //
+  // MutationObserver 只监听 class 属性（后端 data-* 写在 documentElement 上不会触发它）；
+  // 去掉重复的 2s 定时 IPC：useTheme 已有 system 主题 matchMedia 轮询改 `.dark`，class 变化自然触发这里。
   useEffect(() => {
     const root = document.documentElement;
-    // observer 的过滤粒度是整个 class 属性而非 .dark 一位 —— 未来任何
-    // 往 <html> 挂别的 class 的代码都会触发 sync。缓存上次明暗值，
-    // 未变化时跳过 IPC，避免无谓的 DWM 调用。
-    //
-    // 缓存的是 `dark|followSystem` 组合而非单个布尔：用户在设置页把
-    // 主题从"深色"改成"跟随系统"而此刻系统正好是深色时，`.dark` 不变
-    // 但语义变了 —— 只比对 dark 会漏掉这次切换，浮窗 appearance 卡在
-    // 上一次的钉死状态。
-    let lastKey: string | null = null;
-    const sync = () => {
-      // 配置尚未加载时不能猜。config 初值是 null，而本 effect 属于子组件、
-      // 先于父组件的 getConfig() 落地执行 —— 直接读会得到
-      // `undefined === "system"` → false，把「未知」误判成「非 system」，
-      // 在 macOS 上把 appearance 钉死成 Aqua。若 getConfig 最终失败
-      // （App.tsx 只 console.error），这个错误判断会永久生效：CSS 按
-      // system 渲染成深色，原生 appearance 却是浅色，正是 D3 要避免的
-      // 「CSS 与原生各执一词」。
-      //
-      // 与 useTheme.ts 的 `config?.theme ?? "system"` 保持同一语义：
-      // 未知一律按 system 处理（不钉死）。config 落地后 setConfig 会触发
-      // 下面的 subscribe(sync)，2s 轮询也会重试。
-      const config = useConfigStore.getState().config;
-      if (!config) return;
-      const dark = root.classList.contains("dark");
-      const followSystem = config.theme === "system";
-      const key = `${dark}|${followSystem}`;
-      if (key === lastKey) return;
-      // lastKey 在 IPC **成功后**才提交：失败时保持旧值，让 2s 轮询与
-      // subscribe 还能重试。此前是调用前就写，一次失败即永久失配 ——
-      // 轮询被注释声明为「兜底」，乐观缓存让它兜不了底。
-      setPopupTheme(dark, followSystem)
-        .then(() => {
-          lastKey = key;
-        })
-        .catch(console.error);
-    };
-    sync();
-    const observer = new MutationObserver(sync);
-    observer.observe(root, { attributes: true, attributeFilter: ["class"] });
-
-    // 主题偏好本身变化（settings 窗口保存 → theme-changed 广播 →
-    // useTheme 更新 configStore）不会改 <html> 的 class 时，上面的
-    // observer 收不到。订阅 store 补上这条路径。
-    const unsubscribe = useConfigStore.subscribe(sync);
-
-    // 双保险：系统主题变化（跟随系统模式）在某些 WebView2 运行时上
-    // matchMedia 的 change 事件不可靠，主动轮询兜底 —— popup 窗口长期
-    // 驻留，用户切了系统深色后浮窗材质应尽快跟上。轮询很便宜：只是读
-    // 一次 classList，真正的 IPC 有 lastKey 守着。
-    const interval = window.setInterval(sync, 2000);
-
-    return () => {
-      observer.disconnect();
-      unsubscribe();
-      window.clearInterval(interval);
-    };
-  }, []);
-
-  // ── 降低透明度：CSS 之外还要撤掉 OS 原生材质 ──────────────────────
-  // CSS 的 @media (prefers-reduced-transparency) 只能压住 webview 自己
-  // 绘制的内容。窗口背后的 Acrylic / Liquid Glass 由系统合成，边缘反光
-  // 与亮度调制照旧 —— 只改 CSS 的话，用户开了「降低透明度」仍会觉得
-  // 浮窗是半透明的。所以这里同步把原生材质也撤掉，关掉时再恢复。
-  //
-  // 恢复复用后端同一份 popup_effects()，前端不持有材质参数。
-  // 首次挂载时也要同步一次：系统偏好可能是应用启动前就设好的，
-  // 不会触发 change 事件。
-  //
-  // ── 两个触发源，取「或」──
-  // 1. 系统级无障碍偏好（媒体查询）
-  // 2. 应用内「减少透明效果」开关（config.reduce_transparency）
-  //
-  // 为什么需要第 2 条：WKWebView 至今不支持 prefers-reduced-transparency
-  // （WebKit bug 175497，Safari 26.0 特性清单亦无此项）。macOS 上
-  // matchMedia 恒为 false，若只看媒体查询，系统偏好根本读不到，整条
-  // reduce 链路静默空操作 —— 无日志、无降级。开关是确定性回退。
-  useEffect(() => {
     const mq = window.matchMedia("(prefers-reduced-transparency: reduce)");
-    // 能力探测：区分「用户没开」与「平台不支持」。两者最终行为可能一样，
-    // 但排查时完全不是一回事。
     const mediaSupported =
       window.CSS?.supports?.("(prefers-reduced-transparency: reduce)") ?? false;
     if (!mediaSupported) {
       console.info(
-        "[PopupWindow] 本平台 WebView 不支持 prefers-reduced-transparency，系统偏好读不到；" +
-          "应用内「减少透明效果」开关仍然可用"
+        "[PopupWindow] 当前 WebView 不支持 prefers-reduced-transparency 媒体查询；应用内「减少透明效果」开关仍有效"
       );
     }
 
-    let last: boolean | null = null;
-    const sync = () => {
-      const wanted = mq.matches || (useConfigStore.getState().config?.reduce_transparency ?? false);
-      if (wanted === last) return;
-      // 与主题同步同样的约定：调用成功后才提交去重值。此前在 IPC 之前
-      // 就写 last，一次失败（投递失败 / 窗口未就绪）即永久失配 —— 而这条
-      // 路径没有轮询兜底，失败后必须等用户再切一次才能恢复。
-      setPopupTransparency(wanted)
-        .then(() => {
-          last = wanted;
-        })
-        .catch((err) => console.error("[PopupWindow] 同步降低透明度失败:", err));
+    let cancelled = false;
+    let inFlight = false;
+    let dirtyAgain = false;
+    // 去重键只在后端确认成功后提交（失败时保留旧值，后续事件到达仍可重试，不乐观缓存）。
+    let committedKey: string | null = null;
+
+    const applyCssMode = (mode: "native" | "fallback" | "reduced") => {
+      if (!cancelled && root.getAttribute("data-popup-material") !== mode) {
+        root.setAttribute("data-popup-material", mode);
+      }
     };
+
+    const sync = () => {
+      const config = useConfigStore.getState().config;
+      // config 未加载前不猜（与 useTheme 一致：未知按 system 语义不钉死，但 config 为空直接等下一轮）
+      if (!config) return;
+      const dark = root.classList.contains("dark");
+      const followSystem = config.theme === "system";
+      const reduced =
+        mq.matches || (config.reduce_transparency ?? false);
+      const key = `${dark}|${followSystem}|${reduced}`;
+      if (key === committedKey) return;
+      if (inFlight) {
+        dirtyAgain = true;
+        return;
+      }
+      inFlight = true;
+
+      const run = async () => {
+        try {
+          if (reduced) {
+            // 先让 CSS 进入安全实色态，再撤除 OS 原生材质
+            applyCssMode("reduced");
+            await setPopupTransparency(true);
+            if (cancelled) return;
+            await setPopupTheme(dark, followSystem);
+          } else {
+            // 先保持当前可读底色（若从 reduced 退出，此时 CSS 仍是实色），恢复 native 后再切薄 tint
+            await setPopupTheme(dark, followSystem);
+            await setPopupTransparency(false);
+            if (cancelled) return;
+            const report = await getPopupMaterialStatus();
+            if (cancelled) return;
+            applyCssMode(resolvePopupCssMode(report, false));
+          }
+          committedKey = key;
+        } catch (err) {
+          console.error("[PopupWindow] 同步原生材质失败，保持可读回退底色:", err);
+          // 任何同步失败都退回更实的 CSS 底色，绝不留不可读透明底
+          applyCssMode(reduced ? "reduced" : "fallback");
+        } finally {
+          inFlight = false;
+          if (dirtyAgain && !cancelled) {
+            dirtyAgain = false;
+            sync();
+          }
+        }
+      };
+      void run();
+    };
+
+    // 首帧安全默认：配置加载完成前不闪白/透明；用 CSS 默认（非 reduced 实色 tint）渲染，
+    // 待 getConfig 完成后 store subscribe 会触发 sync。
     sync();
-    mq.addEventListener("change", sync);
-    // 应用内开关变化不会触发媒体查询的 change 事件，订阅 store 补上。
+    const observer = new MutationObserver(sync);
+    observer.observe(root, { attributes: true, attributeFilter: ["class"] });
     const unsubscribe = useConfigStore.subscribe(sync);
+    mq.addEventListener("change", sync);
+
     return () => {
-      mq.removeEventListener("change", sync);
+      cancelled = true;
+      observer.disconnect();
       unsubscribe();
+      mq.removeEventListener("change", sync);
     };
   }, []);
 

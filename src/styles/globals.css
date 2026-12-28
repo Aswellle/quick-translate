@@ -109,18 +109,16 @@
   /* ── Popup / Card ── */
   /* 玻璃层与阅读层是两套独立的配方，不要合并：
        · 玻璃层（--popup-glass-*）负责「这是一块玻璃」——极薄的着色、
-         边缘高光、外阴影。它要尽量透，让 OS 原生材质当主角。
+         单条细边缘描线（不设外阴影：窗口无透明外边距，外阴影只会被窗口边界裁成灰边）。
+         它要尽量透，让 OS 原生材质当主角；正文对比度由阅读层负责。
        · 阅读层（--popup-reading-*）负责「字看得清」——只铺在正文区域，
-         不铺满整个面板。
-     把可读性压进玻璃层（提高 --popup-glass-tint）是这条链路历史上反复
-     踩的坑：0.55 闷成色块，0.22 洗成雾白板。文字对比度应当由阅读层
-     和文字色解决，而不是让整块玻璃变厚。 */
-  /* 实机对照（黑底白字探头，2026-10-20）证明 Windows DWM Acrylic
-     （DWMSBT_TRANSIENTWINDOW）本身在工作 —— 背后的文字被模糊成晕影 ——
-     0.10 让系统材质成为绝对主角。 */
-  --popup-glass-tint:    rgba(255, 255, 255, 0.10);
-  --popup-glass-edge:    rgba(255, 255, 255, 0.50);
-  --popup-glass-shadow:  0 12px 40px rgba(0, 0, 0, 0.22), 0 2px 10px rgba(0, 0, 0, 0.12), 0 0 0 0.5px rgba(0, 0, 0, 0.06);
+         不铺满整个面板。 */
+  /* 浮窗圆角唯一来源：与后端 popup_geometry::POPUP_CORNER_RADIUS (8.0) 及 Windows DWM
+     DWMWCP_ROUND 实测圆角曲率一致，不用 CSS 14px 大圆角去套 DWM 小圆角（会叠出双弧）。 */
+  --qt-popup-radius:     8px;
+  --popup-glass-tint:    rgba(255, 255, 255, 0.14);
+  --popup-glass-edge:    rgba(255, 255, 255, 0.24);
+  --popup-glass-shadow:  none;
 
   /* 阅读衬底：浅色主题用低纹理的白，正文用深色高对比文字。
      0.52 是起始值，最终以真实合成截图为准（见本地设计记录 D7，未入库：
@@ -208,9 +206,12 @@
   --warning-badge-bg:     #422006;
   --warning-badge-text:   #FDE68A;
 
-  --popup-glass-tint:    rgba(28, 28, 30, 0.16);
+  /* 深色 tint 取 0.50（实机 tint A/B：0.32 白壁纸下玻璃底约 112 灰度，次级文字只有 3.9:1；
+     0.50 白壁纸下玻璃底约 96 灰度，secondary #E4E4E8 ≈4.95:1，同时仍保留原生模糊透出的桌面色晕）。
+     根因是 DWMSBT_TRANSIENTWINDOW 为 Acrylic 最亮变体，不能只用薄 CSS tint 压白底。 */
+  --popup-glass-tint:    rgba(24, 24, 28, 0.50);
   --popup-glass-edge:    rgba(255, 255, 255, 0.14);
-  --popup-glass-shadow:  0 14px 44px rgba(0, 0, 0, 0.55), 0 2px 12px rgba(0, 0, 0, 0.38), 0 0 0 0.5px rgba(255, 255, 255, 0.10);
+  --popup-glass-shadow:  none;
 
   /* 深色阅读衬底：比浅色更需要实体感 —— 浅色文字压在深色桌面上的
      可读性比反向更差，因此起始不透明度略高于浅色主题。
@@ -295,172 +296,91 @@ html, body, #root {
    Popup Container — Liquid Glass
    ============================================================ */
 
-/* 液态玻璃的三层结构（缺一层就会退化成「半透明色块」）：
-     1. 系统材质层 —— Windows Acrylic / macOS NSVisualEffectView，
-        由 Rust 侧 set_effects 施加，负责真正的桌面模糊采样；
-     2. CSS 着色层 —— 极薄的白/黑着色 + backdrop-filter 兜底
-        （材质不可用的平台仍保有磨砂感）；
-     3. 光学层 —— ::before 顶部高光 + ::after 边缘折射描边。
-   窗口本身已 transparent(true)，三层才能叠出玻璃观感。 */
+/* 浮窗玻璃外壳层级（职责单一，避免多层描边叠加出白边与双圆角）：
+     1. OS 原生层：Windows DWM DWMSBT_TRANSIENTWINDOW / macOS Liquid Glass / Popover
+        负责桌面采样与模糊，并在背板开启时由 DWM 系统圆角裁切外轮廓；
+     2. CSS tint 层（.popup-container）：只铺一层主题色调，不使用 backdrop-filter
+        （窗口透明时 CSS backdrop-filter 采不到其他进程桌面，只会空耗 GPU），
+        也不叠加外 box-shadow（无透明外边距时外阴影只会被窗口边界裁成灰边）；
+     3. 光学层：仅 ::before 一道极轻的顶部受光渐变（无 radial 白斑、无 inset 亮线），
+        ::after 停用；边缘描线只有 border 这一条。 */
 .popup-container {
   position: relative;
+  isolation: isolate;
   background: var(--popup-glass-tint);
-  /* backdrop-filter 保留为「材质不可用平台」的兜底：Windows/macOS 上
-     系统材质已提供真实桌面模糊，30px 的 CSS 模糊在透明窗口上没有可采
-     样的内容（背后是 DWM 合成的材质，webview 采不到），等于纯空转。 */
-  backdrop-filter: blur(30px) saturate(185%) brightness(1.03);
-  -webkit-backdrop-filter: blur(30px) saturate(185%) brightness(1.03);
   border: 1px solid var(--popup-glass-edge);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--popup-glass-shadow);
+  border-radius: var(--qt-popup-radius);
+  box-shadow: none;
   overflow: hidden;
-  /* 注：不要给 width 加 transition —— 容器是 w-full（百分比），窗口级
-     resize 只改 used value 不触发 transition（死代码）；若真触发反而
-     会与 PopupWindow 的两段式量高（F6）互相打架 */
 }
 
-/* 光学层 1：顶部内高光 + 上半区渐变 —— 模拟玻璃受光面。
-   tint 减薄到 0.10 后，文字可读性主要靠这层兜底：高光从顶部压暗版
-   换成「亮顶 + 快速衰减」，让浅色背景下标题区仍亮、深色背景下顶部
-   有一道真实玻璃的反光带。 */
 .popup-container::before {
   content: "";
   position: absolute;
   inset: 0;
   pointer-events: none;
   border-radius: inherit;
-  background:
-    /* 左上角一点镜面高光 */
-    radial-gradient(120% 60% at 8% 0%, rgba(255, 255, 255, 0.38) 0%, transparent 55%),
-    /* 纵向受光渐变：顶部亮带快速衰减 */
-    linear-gradient(
-      to bottom,
-      rgba(255, 255, 255, 0.20) 0%,
-      rgba(255, 255, 255, 0.06) 22%,
-      transparent 52%
-    );
-  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.45);
-  z-index: 1;
+  background: linear-gradient(
+    to bottom,
+    rgba(255, 255, 255, 0.08) 0%,
+    rgba(255, 255, 255, 0.02) 36%,
+    transparent 64%
+  );
+  z-index: 0;
 }
 
-/* 光学层 2：边缘折射 —— 内圈一道极细的亮边，玻璃厚度感 */
 .popup-container::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  border-radius: inherit;
-  box-shadow:
-    inset 0 0 0 1px rgba(255, 255, 255, 0.28),
-    inset 0 -1px 0 0 rgba(255, 255, 255, 0.08);
-  z-index: 1;
+  content: none;
 }
 
 :root.dark .popup-container::before {
-  background:
-    radial-gradient(120% 60% at 8% 0%, rgba(255, 255, 255, 0.16) 0%, transparent 58%),
-    linear-gradient(
-      to bottom,
-      rgba(255, 255, 255, 0.10) 0%,
-      rgba(255, 255, 255, 0.03) 22%,
-      transparent 52%
-    );
-  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.18);
+  background: linear-gradient(
+    to bottom,
+    rgba(255, 255, 255, 0.04) 0%,
+    transparent 48%
+  );
 }
 
-:root.dark .popup-container::after {
-  box-shadow:
-    inset 0 0 0 1px rgba(255, 255, 255, 0.12),
-    inset 0 -1px 0 0 rgba(255, 255, 255, 0.04);
-}
-
-/* 内容必须压在光学层之上（两层伪元素都是 z-index:1） */
 .popup-container > * {
   position: relative;
-  z-index: 2;
+  z-index: 1;
 }
 
-/* ── normal 模式下浮窗内次级文字的提级（本地设计记录 D11 · 方案 A）──
+/* ── 后端原生材质状态驱动的 CSS 档位（由 window_effects 报告决定，不在前端猜 OS 版本）──
+   :where() 使属性选择器特异性为 0，层叠次序仍由文件顺序决定，不干扰 reduce 覆盖规则。 */
+:root:where([data-popup-material="fallback"]):where(:not(.reduce-transparency)) .popup-container {
+  /* 原生材质不可用（Win10 / Win11 22000–22620 / API 失败）时的更实半透明底，不谎称有模糊 */
+  background: rgba(246, 246, 249, 0.88);
+  border-color: rgba(0, 0, 0, 0.10);
+}
+:root:where([data-popup-material="fallback"]).dark:where(:not(.reduce-transparency)) .popup-container {
+  background: rgba(30, 30, 34, 0.90);
+  border-color: rgba(255, 255, 255, 0.12);
+}
 
-   为什么需要：`.popup-reading-surface` 只铺正文区，标题栏的语言方向标签、
-   操作栏的复制按钮 / 快捷键提示 / provider 名都直接压在玻璃上，可读性
-   只由 `--popup-glass-tint`（浅 0.10 / 深 0.16）保证。而 `--text-secondary`
-   是按「压在实色面板上」选的中间灰，在 Acrylic 的亮暗调制下失效。
+/* ── normal 模式下浮窗内次级文字的提级 ──
+   `.popup-reading-surface` 只铺正文区；标题栏语言方向、折叠态元信息与操作栏次级文字
+   直接压在玻璃 tint 上，不能沿用为不透明面板选定的全局 `--text-secondary`。
+   这里只排除应用内开关 `.reduce-transparency`；系统媒体查询 reduce 与后端
+   `data-popup-material="reduced"` 的恢复规则写在下方 reduce 块内（特异性同为 (0,1,0)，靠源码顺序决胜）。
 
-   2026-10-22 实机采样（六类背景 × 浅深 × normal/reduce）：修复前 normal
-   模式下这四处全部低于 4.5:1，最差 2.09:1（纹理桌面 + 深色）。按本块调整
-   后复测 168 样本：浅色侧最低 4.92:1 全部达标，深色侧提升到 2.92:1，
-   仍有 18 条未达标 —— 原因见下方「深色上限」注释。
-
-   为什么只靠 `:not(.reduce-transparency)` 而不加媒体查询：
-   本块要表达的是「非 reduce 时生效」。用 `@media not all and
-   (prefers-reduced-transparency: reduce)` 看似等价，实则依赖一条不可靠的
-   前提 —— 该写法只在引擎「认识这个特性名」时才返回 true。Chromium 认识
-   （实测 `not all and (prefers-reduced-transparency: reduce)` 为 true，
-   而 `not all and (prefers-reduced-data: reduce)` 为 false），但 WebKit
-   是否认识无从得知。MQ L4 规定未知特性求值为 unknown、`not unknown` 仍是
-   unknown、整条查询降级为 `not all`（false）—— 若 WebKit 不认识，整块
-   在 macOS 上静默失效。去掉媒体查询后只依赖 JS 挂的 class（useTheme 的
-   applyReduceTransparency），在四个窗口引擎上行为一致，且规则可被 jsdom
-   解析、能被测试覆盖。
-
-   reduce 的恢复规则写在下方 reduce 块内（两处：媒体查询块 + class 块），
-   与那里的衬底配方相邻。为什么必须恢复：reduce 把衬底提到 0.94 / 0.92，
-   那里原有 secondary 已达 6.94:1 / 7.48:1，且衬底与玻璃同色 —— 层级完全
-   靠文字色表达。把这里的深值带进去会让标签与正文几乎同色，层次塌掉。 */
-/* 浅色：最暗实测底色是黑桌面下的操作栏 (147,147,147)。
-   #515154 在那里只有 2.57:1；#262628 是 4.92:1（含 ±3 量化余量 4.73）。
-
-   为什么用 `:where(:not(...))` 而不是 `:not(...)`：`:not()` 里的类选择器
-   会参与特异性计算，` :root:not(.reduce-transparency) .popup-container`
-   是 (0,2,0)，而本文件既有约定是把 token 覆盖写成 `.popup-container`
-   (0,1,0)。特异性更高会导致将来照约定往 reduce 块补规则时被静默压掉。
-   `:where()` 的特异性恒为 0，包住 `:not()` 后整体仍是 (0,1,0)，
-   与 `.popup-container` / `:root.dark .popup-container` 完全对齐 ——
-   层叠只靠源码顺序，符合本文件原有的写法。 */
-:root:where(:not(.reduce-transparency)) .popup-container {
+   `:where()` 使 `:not()` 特异性归零，整体保持 (0,1,0)，与 `.popup-container` 层级一致。 */
+:root:where(:not(.reduce-transparency)):where(:not([data-popup-material="reduced"])) .popup-container {
   --text-secondary: #262628;
-  /* ③ 玻璃把 hover 背景稀释掉了：同样 4% 黑，压在不透明白底上是 ΔE76 3.46，
-     压在实测玻璃底 (147,147,147) 上只剩 2.30 —— 正好是 JND，等于不存在。
-     提到 0.10 后 ΔE76 5.79，恢复到「不透明窗口」的提示强度。
-     必须收窄到 .popup-container：settings / history 的 hover 是正常的。 */
+  /* tertiary 用于折叠态语言方向/元信息；黑壁纸被 Acrylic 最亮变体提亮到约 165 灰度时，
+     全局 #6E6E73 只有约 3.6:1，提级到 #3A3A3E 后为 4.6:1+。 */
+  --text-tertiary: #3A3A3E;
   --hover-bg: rgba(0, 0, 0, 0.10);
   --active-bg: rgba(0, 0, 0, 0.16);
-  /* 浅色下 --popup-text-primary 与全局 --text-primary 同为 #1D1D1F，
-     这行目前是 no-op。写上是为了让两侧语义一致 —— 将来浅色正文色若
-     调整，hover 会跟着走，而不是停在旧的全局值上。 */
   --copy-hover-text: var(--popup-text-primary);
 }
-/* 深色：最亮的实测底色是白桌面下的标题栏 (139,139,139)、纹理桌面的
-   (132,132,133) 与黄桌面的 (150,128,27)。
-
-   取 #EDEDF0 把最差值从 2.09:1 提到 2.92:1；灰/蓝/黑三类背景下的操作栏与
-   provider 名均已达标。仍有 6 类底色无法达标：其中 (139,139,139) /
-   (132,132,133) / (150,128,27) / (128,128,128) 这 4 类连纯白也只有
-   3.41–3.95:1，属于当前 tint（0.16）下的上限；另 2 类（(139,116,5) 与
-   (109,108,110)）纯白能到 4.57 / 5.22，但取纯白会与 primary 同色（见下）。
-
-   为什么不用更亮的 #F5F5F7 / #FFFFFF：`CopyButton` 的 hover 色是
-   `--copy-hover-text`，在浮窗作用域内已改为 `--popup-text-primary`
-   （深色 #FFFFFF，见下方本块的覆盖）。#EDEDF0 → #FFFFFF 的 ΔE76 是
-   6.37（改前 #C0C0C5 → #F5F5F7 是 18.82）。浅色侧 #262628 → #1D1D1F
-   的 ΔE76 是 4.39，也高于 JND 2.3，但明显弱于改前的 23.71。
-
-   注意不要用对比度比值判断近白区的可辨性：#FFFFFF vs #F5F5F7 只有
-   1.089:1，ΔE76 却有 3.46 —— 比值在近白区严重低估差异。这里的取舍
-   依据是 ΔE76，不是比值。
-
-   底色为何这么亮：Windows 11 的 Acrylic 走 DWMWA_SYSTEMBACKDROP_TYPE，
-   忽略 tint 色、跟随系统明暗（已实测 DARK_MODE=1 / BACKDROP_TYPE=3
-   均已正确施加）。要跨过上述 4 类底色只能加厚 tint 或给标题栏加局部衬底，
-   两者都越出方案 A。 */
-:root:where(:not(.reduce-transparency)).dark .popup-container {
-  --text-secondary: #EDEDF0;
-  /* ③ 深色同理：6% 白压在不透明深底是 ΔE76 6.79，压在玻璃上只剩 2.69。
-     提到 0.12 后 ΔE76 5.36。 */
+:root:where(:not(.reduce-transparency)):where(:not([data-popup-material="reduced"])).dark .popup-container {
+  /* 深色 tint 0.50 压住 DWMSBT_TRANSIENTWINDOW 亮背板，实测最差亮壁纸上玻璃底约 (96,96,98)，
+     #E4E4E8 / #DCDCE0 分别为 4.95:1 / 4.59:1（具体实测矩阵见 popup-material 验收报告）。 */
+  --text-secondary: #E4E4E8;
+  --text-tertiary: #DCDCE0;
   --hover-bg: rgba(255, 255, 255, 0.12);
   --active-bg: rgba(255, 255, 255, 0.20);
-  /* ① hover 文字色跟着 rest 一起提级，避免 rest 与 hover 撞成同色。 */
   --copy-hover-text: var(--popup-text-primary);
 }
 
@@ -496,9 +416,9 @@ html, body, #root {
   display: flex;
   align-items: center;
   gap: 0.5rem;
-  /* 32px 容纳 26px 命中区（14px 色点 + 上下各 6px padding） */
+  /* 32px 容纳 26px 命中区（14px 色点 + 上下各 6px padding）；上下对称 padding 让色点垂直居中 */
   height: 32px;
-  padding: 2px 0.75rem 0;
+  padding: 0 0.75rem;
   /* 折叠/展开时标题栏高度固定，让窗口 resize 的视觉落点稳定 */
   transition: height 180ms var(--ease-out-expo);
 }
@@ -582,7 +502,9 @@ html, body, #root {
   border-radius: var(--radius-xs);
   background: var(--surface-tertiary);
   border: 1px solid var(--border-secondary);
-  color: var(--text-tertiary);
+  /* 自带近实色胶囊底，文字用 secondary（浅 #262628 / 深 #E4E4E8）保证 ≥ 9:1；
+     原 tertiary 在 #EFEFF1 / #3A3A3C 上只有 4.42 / 3.95:1。 */
+  color: var(--text-secondary);
 }
 
 .traffic-lights {
@@ -644,8 +566,10 @@ html, body, #root {
 .traffic-light:active:not(:disabled) { transform: scale(0.9); filter: brightness(0.9); }
 
 .traffic-light:focus-visible {
+  /* 2px 实色焦点环向内画：26×26 按钮带 6px 透明 padding，内缩 2px 后轮廓恰落在
+     14px 色点外圈（半径 11px），不会被 .popup-container 的 overflow:hidden 裁切 */
   outline: 2px solid var(--focus-ring-color);
-  outline-offset: 2px;
+  outline-offset: -2px;
 }
 
 .traffic-light:disabled { cursor: default; opacity: 0.45; }
@@ -947,6 +871,14 @@ select.workspace-select:focus-visible {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
   }
+  /* 红绿灯 hover/active 缩放与字形弹动在减少动态效果下完全关闭（不依赖时长压缩） */
+  .traffic-light,
+  .traffic-light:hover:not(:disabled),
+  .traffic-light:active:not(:disabled),
+  .traffic-light svg {
+    transform: none !important;
+    animation: none !important;
+  }
 }
 
 /* 减少透明效果：系统设置里开了「降低透明度」时，用户明确要求更实的底色。
@@ -1004,12 +936,10 @@ select.workspace-select:focus-visible {
 @media (prefers-reduced-transparency: reduce) {
   .popup-container {
     background: rgba(255, 255, 255, 0.94);
-    /* 衬底已接近纯色，30px 模糊只剩开销没有收益 */
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
-    /* 文字色局部提级（浅色）。详见块末的说明 —— 必须收窄到
-       .popup-container 而不是 :root，否则会污染 settings / history
-       两个不透明窗口。 */
+    /* 文字色局部提级（浅色）。必须收窄到 .popup-container 而不是 :root，
+       否则会污染 settings / history 两个不透明窗口。 */
     --text-tertiary: #69696E;
   }
   /* 恢复 normal 块的基值。normal 块（文件上部）用
@@ -1045,15 +975,8 @@ select.workspace-select:focus-visible {
   :root.dark .popup-reading-surface {
     background: rgba(28, 28, 30, 0.92);
   }
-  /* 光学层也要一起撤。
-
-     ::before 是顶部镜面高光（浅色 0.38/0.20，深色 0.16/0.10），::after
-     是内圈亮边 —— 两者都是「玻璃受光」的模拟。原生材质撤掉之后它们仍
-     原样叠在实心衬底上，观感变成「玻璃样式贴到实心板上」：0.94 近白板
-     上尚不明显，0.92 深板上那圈白反光就相当突兀了。
-
-     reduce 的论据本来就是「可读性与视觉舒适度优先」，留着装饰性眩光与
-     这条论据自相矛盾。这里只改伪元素的 paint，不动任何结构。 */
+  /* 光学层伪元素在 reduce 下同样撤除（::after 本就 content:none，这里把 ::before 的
+     顶部受光渐变也关掉，避免近实色衬底上残留装饰性亮斑）。 */
   .popup-container::before,
   .popup-container::after,
   :root.dark .popup-container::before,
@@ -1150,3 +1073,36 @@ select.workspace-select:focus-visible {
   100% { background-color: transparent; }
 }
 .animate-success-flash { animation: successFlash 600ms ease-out forwards; }
+
+
+/* ── 后端材质状态 data-popup-material="reduced" 的兜底 ──
+   覆盖「系统媒体查询 reduced」或「应用开关 reduced」任一生效路径，且不重复伪元素
+   （::after 已由 content:none 关闭，这里同时撤掉 ::before 顶部受光渐变）。
+   同样恢复次级文字基值，避免与 reduce 近实色面板撞色或层次塌掉。 */
+:root[data-popup-material="reduced"]:not(.reduce-transparency) .popup-container {
+  background: rgba(255, 255, 255, 0.96);
+  border-color: rgba(0, 0, 0, 0.12);
+  --text-secondary: #3A3A3E;
+  --text-tertiary: #69696E;
+  --hover-bg: rgba(0, 0, 0, 0.05);
+  --active-bg: rgba(0, 0, 0, 0.10);
+  --copy-hover-text: var(--text-primary);
+}
+:root[data-popup-material="reduced"]:not(.reduce-transparency).dark .popup-container {
+  background: rgba(28, 28, 30, 0.95);
+  border-color: rgba(255, 255, 255, 0.14);
+  --text-secondary: #C0C0C5;
+  --text-tertiary: #C7C7CC;
+  --hover-bg: rgba(255, 255, 255, 0.06);
+  --active-bg: rgba(255, 255, 255, 0.10);
+  --copy-hover-text: var(--text-primary);
+}
+:root[data-popup-material="reduced"] .popup-reading-surface {
+  background: rgba(255, 255, 255, 0.96);
+}
+:root[data-popup-material="reduced"].dark .popup-reading-surface {
+  background: rgba(28, 28, 30, 0.95);
+}
+:root[data-popup-material="reduced"] .popup-container::before {
+  background: none;
+}
