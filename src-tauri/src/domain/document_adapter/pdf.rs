@@ -506,7 +506,7 @@ fn check_pdf_memory_budget_with(
         let est_mb = estimated.div_ceil(1024 * 1024);
         let budget_mb = limit.div_ceil(1024 * 1024);
         return Err(AdapterError::ParseFailed(format!(
-            "该 PDF 内部对象规模过大，解析预计需要约 {} MB 内存，超过当前安全可用预算（约 {} MB）；为避免内存耗尽导致程序崩溃已停止加载，请关闭其他占用内存的大型应用后重试，或将文档拆分后导入",
+            "该 PDF 内部对象规模过大，解析预计需要约 {} MB 内存，超过当前安全可用预算（约 {} MB）；为节省设备内存已暂停读取，请关闭其他占用内存的大型软件后重试，或将文档拆分后导入",
             est_mb, budget_mb
         )));
     }
@@ -4891,7 +4891,7 @@ impl DocumentAdapter for PdfAdapter {
         if unsupported_font_names > 0 {
             warnings.push(DocumentWarning::new(
                 "pdf_unsupported_font_preserved",
-                "部分 PDF 字体编码（如带 Differences 的编码）暂不支持安全重写，对应文字已保留原文",
+                "部分 PDF 使用的特殊字体编码暂不支持改写，对应文字已保留原文",
             ));
         }
         if !no_text_pages.is_empty() {
@@ -4939,7 +4939,7 @@ impl DocumentAdapter for PdfAdapter {
             warnings.push(DocumentWarning::new(
                 "pdf_archive_conformance_risk",
                 format!(
-                    "检测到 {}；导出会写回译文并可能替换字体，PDF/A 归档一致性可能失效，请保留原件并在导出后用 PDF/A 校验器复核",
+                    "检测到归档格式标记（{}）；导出译文并替换字体后，PDF/A 归档校验可能不再通过，请保留原件",
                     archive
                 ),
             ));
@@ -4947,7 +4947,7 @@ impl DocumentAdapter for PdfAdapter {
         if tagged {
             warnings.push(DocumentWarning::new(
                 "pdf_tagged_structure_preserved",
-                "检测到 Tagged PDF 逻辑结构（StructTreeRoot/MarkInfo）；导出会保留原结构对象，但不会重建标记内容与 StructTree 映射，译文与原标记的对应关系、阅读顺序和无障碍语义可能变化",
+                "这份 PDF 带无障碍阅读标记；导出会保留原标记结构，但译文的朗读顺序和对应关系可能有变化",
             ));
         }
         if signed {
@@ -4958,7 +4958,7 @@ impl DocumentAdapter for PdfAdapter {
         }
         warnings.push(DocumentWarning::new(
             "pdf_layout_partial",
-            "PDF 页面版式保留（文本型文件，译文保持原位置；非 Tagged PDF 的水平文本极长且最小缩放字号仍放不下、下方又有足够空白区域时会自动换行（最多 4 行、避开相邻文字与表格线），其余情况自动缩小字号至原字号的 60% 下限，仍可能超出页面或邻近文字）；原字体无法表示译文时改用 PDF 标准替代字体，不保证像素级一致",
+            "译文放在原文位置，较长时会自动缩小字号；若原字体不含中文字形会改用内置字体，导出后建议核对一下页面排版",
         ));
         let parts = vec![PackagePartSummary {
             path: String::new(),
@@ -5783,7 +5783,7 @@ impl DocumentAdapter for PdfAdapter {
             warnings.push(DocumentWarning::new(
                 "pdf_fallback_font_used",
                 format!(
-                    "有 {} 个文本单元无法用原字体表示，已改用 PDF 标准替代字体；字体样式与文字宽度可能局部变化",
+                    "有 {} 处文字无法用原字体显示，已改用内置字体，字形或宽度可能略有不同",
                     fallback_units
                 ),
             ));
@@ -5792,7 +5792,7 @@ impl DocumentAdapter for PdfAdapter {
             warnings.push(DocumentWarning::new(
                 "pdf_text_scaled",
                 format!(
-                    "有 {} 个文本单元因译文较长已自动缩小字号（最小至原字号的 {}%）",
+                    "有 {} 处译文较长，已自动缩小字号（最小至原字号的 {}%）",
                     scaled_units,
                     (min_scale * 100.0).round() as u32
                 ),
@@ -5802,7 +5802,7 @@ impl DocumentAdapter for PdfAdapter {
             warnings.push(DocumentWarning::new(
                 "pdf_text_wrapped",
                 format!(
-                    "有 {} 个文本单元因译文较长已在下方空白区域自动换行（每处最多 {} 行，不改动原图形与其它文字位置），如折行超出所在文本框边界请导出后检查版式",
+                    "有 {} 处译文较长，已在下方空白处自动换行（最多 {} 行），导出后请核对是否超出文本框",
                     wrapped_units,
                     MAX_WRAP_LINES
                 ),
@@ -5812,7 +5812,7 @@ impl DocumentAdapter for PdfAdapter {
             warnings.push(DocumentWarning::new(
                 "pdf_text_overflow_risk",
                 format!(
-                    "有 {} 个文本单元在最小字号下仍可能超出页面可用宽度，已按最小字号输出，请导出后检查版式",
+                    "有 {} 处译文即使缩小字号仍可能超出页面宽度，导出后请检查版式",
                     overflow_units
                 ),
             ));
@@ -5821,7 +5821,7 @@ impl DocumentAdapter for PdfAdapter {
             warnings.push(DocumentWarning::new(
                 "pdf_text_unscaled_risk",
                 format!(
-                    "有 {} 个文本单元因缺少有效页面边界或文本方向异常未参与自动缩小字号，译文较长时可能超出页面，请导出后检查版式",
+                    "有 {} 处文字因排版方向特殊未自动缩小字号，译文较长时可能超出页面，请导出后检查",
                     unscaled_long_units
                 ),
             ));
@@ -6140,7 +6140,7 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("解析预计需要约"), "实际错误：{}", msg);
         assert!(
-            msg.contains("为避免内存耗尽导致程序崩溃已停止加载"),
+            msg.contains("为节省设备内存已暂停读取"),
             "实际错误：{}",
             msg
         );

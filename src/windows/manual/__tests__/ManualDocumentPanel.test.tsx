@@ -817,7 +817,7 @@ describe("ManualTranslateWindow 文稿面板", () => {
 
     expect(container.textContent).toContain("第 3 / 15 组");
     expect(container.textContent).toContain("本组 212 / 2,000 段已处理");
-    expect(container.textContent).toContain("请求频率过高，请稍后重试（9 段）");
+    expect(container.textContent).toContain("请求过于频繁，请稍后再试（9 段）");
     expect(container.textContent).toContain("翻译超时，请重试（3 段）");
 
     // ALL_PROVIDERS_FAILED 在文稿里停在终态不会自动续跑，提示手动「重试失败段」

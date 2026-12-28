@@ -589,7 +589,7 @@ fn scan_rtf(source: &[u8]) -> Result<RtfScan, AdapterError> {
     if scanner.skipped_any_destination {
         warnings.push(DocumentWarning::new(
             "rtf_parts_preserved",
-            "字体表、颜色表、样式表、图片/嵌入对象、域代码、书签与批注保持原样，不参与翻译",
+            "字体、颜色、图片、书签与批注格式保持原样，不参与翻译",
         ));
     }
     if scanner.saw_header_footer {

@@ -68,7 +68,7 @@ describe("documentSourceSummary", () => {
       { code: "UNKNOWN_CODE_X", count: 0 },
     ]);
     expect(items.map((i) => i.count)).toEqual([7, 3]);
-    expect(items[0].label).toBe("请求频率过高，请稍后重试");
+    expect(items[0].label).toBe("请求过于频繁，请稍后再试");
     expect(items[1].label).toBe("翻译超时，请重试");
   });
 
@@ -78,7 +78,7 @@ describe("documentSourceSummary", () => {
     expect(documentErrorMessage("ALL_PROVIDERS_FAILED")).toBe(
       "暂时无法连接翻译服务，网络恢复后请点击「重试失败段」"
     );
-    expect(documentErrorMessage("RATE_LIMIT")).toBe("请求频率过高，请稍后重试");
+    expect(documentErrorMessage("RATE_LIMIT")).toBe("请求过于频繁，请稍后再试");
     expect(documentErrorMessage("UNKNOWN_CODE_X")).toBe("翻译失败，请重试");
   });
 });

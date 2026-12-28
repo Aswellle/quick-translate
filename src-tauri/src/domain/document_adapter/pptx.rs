@@ -948,7 +948,7 @@ impl DocumentAdapter for PptxAdapter {
         if has_smartart_drawing_cache {
             warnings.push(DocumentWarning::new(
                 "pptx_smartart_cache_preserved",
-                "SmartArt 文字已按数据模型翻译；其 drawing 缓存绘制副本保持原样，PowerPoint 打开时会自动刷新，个别预览工具在刷新前可能仍显示缓存旧文字",
+                "SmartArt 图形文字已翻译，用 PowerPoint 打开时会自动刷新显示；部分预览工具刷新前可能仍显示旧文字",
             ));
         }
         if discovered.iter().any(|(_, k)| *k == PptPartKind::Chart) {
@@ -965,7 +965,7 @@ impl DocumentAdapter for PptxAdapter {
         }
         warnings.push(DocumentWarning::new(
             "pptx_layout_reflow",
-            "翻译幻灯片形状与表格文字、演讲者备注、母版与版式非占位固定文字、批注、SmartArt 文字及图表文字；主题、几何、动画、媒体、母版占位提示与图表内嵌数据表保持原样，译文过长可能溢出文本框或备注页",
+            "幻灯片正文、表格、备注、批注与图表标签会翻译；动画、图片与配色主题保持原样，译文过长时可能超出文本框",
         ));
         let mut caps = base_capabilities(
             "pptx",

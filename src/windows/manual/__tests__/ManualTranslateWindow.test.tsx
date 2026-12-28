@@ -548,7 +548,7 @@ describe("ManualTranslateWindow", () => {
     await act(async () => {
       submitButton(container).click();
     });
-    expect(alert().textContent).toContain("API Key");
+    expect(alert().textContent).toContain("翻译服务密钥");
     expect(container.querySelectorAll('[role="status"]').length).toBe(1);
     expect(container.querySelectorAll('[role="alert"]').length).toBe(1);
 

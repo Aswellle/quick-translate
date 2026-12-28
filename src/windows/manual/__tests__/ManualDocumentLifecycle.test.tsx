@@ -252,9 +252,9 @@ describe("ManualTranslateWindow 文稿生命周期补全测试", () => {
     expect(container.textContent).toContain("current.html");
     expect(container.textContent).not.toContain("old.txt");
     expect(container.textContent).toContain("2 / 4 段");
-    expect(container.textContent).toContain("1,234 字符");
-    expect(container.textContent).toContain("HTML 源文件");
-    expect(container.textContent).toContain("保留结构");
+    expect(container.textContent).toContain("共 1,234 字");
+    expect(container.textContent).toContain("HTML 文件");
+    expect(container.textContent).toContain("保留格式与排版");
 
     // 运行中点「暂停」→ 调 pauseDocumentJob(job-running)
     clickByText(container, "暂停");
@@ -368,7 +368,7 @@ describe("ManualTranslateWindow 文稿生命周期补全测试", () => {
     expect(container.querySelector('[role="alertdialog"]')).toBeNull();
 
     // 修复 F1：取消放行后任务停在「待开始」，但卡片提供「开始翻译」恢复入口
-    expect(container.textContent).toContain("待翻译");
+    expect(container.textContent).toContain("0 / 4 段");
     const startBtn = Array.from(container.querySelectorAll("button")).find(
       (b) => (b.textContent ?? "").trim() === "开始翻译"
     );
@@ -452,7 +452,7 @@ describe("ManualTranslateWindow 文稿生命周期补全测试", () => {
     ]);
     render();
     await flush();
-    expect(container.textContent).toContain("接着翻译剩余段落");
+    expect(container.textContent).toContain("接着处理剩余段落");
     clickByText(container, "继续翻译");
     await flush();
     expect(mockedResume).toHaveBeenCalledWith("job-cancelled");

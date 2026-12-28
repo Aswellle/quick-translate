@@ -915,19 +915,19 @@ fn extract_part(
     if extractor.field_codes > 0 {
         warnings.push(DocumentWarning::new(
             "docx_fields_preserved",
-            "域代码及页码/页数/序号等自动编号域的显示结果保持原样，目录标题等普通文字正常翻译",
+            "页码、总页数等自动更新的编号保持原样，目录标题等普通文字会正常翻译",
         ));
     }
     if extractor.placeholder_controls > 0 {
         warnings.push(DocumentWarning::new(
             "docx_placeholder_preserved",
-            "内容控件中的占位提示文字保持原样，不参与翻译",
+            "表单中未填写的提示文字（如「请点击输入」）保持原样，不参与翻译",
         ));
     }
     if extractor.deleted > 0 {
         warnings.push(DocumentWarning::new(
             "docx_tracked_deletions_preserved",
-            "修订删除与移出的内容保持原样；修订插入与移入的文字正常翻译",
+            "修订中被删除的文字保持原样，新插入的文字正常翻译",
         ));
     }
     Ok((extractor.units, warnings))

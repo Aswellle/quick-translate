@@ -315,28 +315,38 @@ impl std::fmt::Display for AdapterError {
         match self {
             Self::UnsupportedFormat(ext) => write!(
                 f,
-                "不支持保留原格式的文档类型：.{}（支持 txt/md/html/docx/odt/pptx/xlsx/epub/rtf/pdf）",
+                "不支持 .{} 格式。请选择 Word、PDF、PPT、Excel、TXT、Markdown、HTML 或 EPUB 等文档",
                 ext
             ),
             Self::TooLarge { bytes } => write!(
                 f,
-                "文件过大（{} MB，上限 {} MB）",
-                bytes / (1024 * 1024),
+                "文件过大（约 {} MB），单个文件不能超过 {} MB",
+                (bytes + 512 * 1024) / (1024 * 1024),
                 MAX_IMPORT_BYTES / (1024 * 1024)
             ),
-            Self::ArchiveLimitExceeded => {
-                write!(f, "压缩包内容超出安全上限（条目数或解压体积）")
+            Self::ArchiveLimitExceeded => write!(
+                f,
+                "文档内部包含的内容过多，已超出安全处理上限，请拆分后重试"
+            ),
+            Self::MalformedArchive(msg) => {
+                write!(f, "文档已损坏或不是有效的文档文件（{}）", msg)
             }
-            Self::MalformedArchive(msg) => write!(f, "文档结构损坏：{}", msg),
-            Self::EncryptedDocument => write!(f, "文档已加密或受密码保护，请先解除保护后再导入"),
+            Self::EncryptedDocument => {
+                write!(f, "文档已加密或设有打开密码，请先解除密码保护后再导入")
+            }
             Self::ScannedDocument => write!(
                 f,
-                "这是扫描版 PDF，没有可编辑文本层；OCR 与图像文字清理尚未启用"
+                "这是扫描版 PDF，没有可直接翻译的文字；暂不支持识别图片中的文字"
             ),
-            Self::NoTextLayer => write!(f, "文档中没有可提取的文本"),
-            Self::ParseFailed(msg) => write!(f, "解析文档失败：{}", msg),
-            Self::InvalidAnchor(msg) => write!(f, "文档锚点校验失败：{}", msg),
-            Self::ExportFailed(msg) => write!(f, "导出文档失败：{}", msg),
+            Self::NoTextLayer => write!(f, "文档中没有可翻译的文字内容"),
+            Self::ParseFailed(msg) => write!(f, "无法读取文档内容：{}", msg),
+            Self::InvalidAnchor(_) => {
+                write!(
+                    f,
+                    "文档内部结构在导入后发生变化，无法按原格式导出；请重新导入原文件"
+                )
+            }
+            Self::ExportFailed(msg) => write!(f, "生成导出文件失败：{}", msg),
         }
     }
 }
@@ -350,7 +360,7 @@ impl From<ImportError> for AdapterError {
             ImportError::MalformedArchive(msg) => Self::MalformedArchive(msg),
             ImportError::NoTextLayer => Self::NoTextLayer,
             ImportError::ParseFailed(msg) => Self::ParseFailed(msg),
-            ImportError::Segment(_) => Self::ParseFailed("文本约束不满足".to_string()),
+            ImportError::Segment(e) => Self::ParseFailed(e.to_string()),
         }
     }
 }
@@ -620,7 +630,7 @@ impl StructuredDocument {
             artifact.warnings.push(DocumentWarning::new(
                 "untranslated_retained",
                 format!(
-                    "有 {} 个文本单元未翻译，导出文件中已保留原文",
+                    "有 {} 处内容未翻译，导出文件中已保留原文",
                     retained_count + failed_count
                 ),
             ));
