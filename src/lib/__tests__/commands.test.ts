@@ -179,6 +179,14 @@ describe("commands.ts invoke 封装参数映射", () => {
     expect(lastCall()).toEqual(["set_config_batch", { updates: [["target_lang", '"zh"']] }]);
 
     invokeMock.mockClear();
+    await cmd.setPopupTransparency(true);
+    expect(lastCall()).toEqual(["set_popup_transparency", { enhanced: true }]);
+
+    invokeMock.mockClear();
+    await cmd.getPopupMaterialStatus();
+    expect(invokeMock.mock.calls[0]).toEqual(["get_popup_material_status"]);
+
+    invokeMock.mockClear();
     await cmd.clearProviderCredentials("deepl");
     expect(lastCall()).toEqual(["clear_provider_credentials", { providerId: "deepl" }]);
 

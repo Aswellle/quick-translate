@@ -143,270 +143,72 @@ pub async fn remember_popup_position_now(app: AppHandle) -> Result<(), AppError>
     Ok(())
 }
 
-/// 让浮窗的系统级材质跟随应用主题明暗。
+/// 让浮窗的原生材质跟随应用主题明暗（统一走 `window_effects` 适配器）。
 ///
-/// Windows：`DWMWA_SYSTEMBACKDROP_TYPE` 施加的 Acrylic 跟随**系统**主题，
-/// 而应用的明暗由前端 `.dark` class 决定 —— 两者可以不一致（应用深色 +
-/// 系统浅色），此刻浮窗背后是一块浅色亚克力，深色玻璃观感全毁。
-/// `DWMWA_USE_IMMERSIVE_DARK_MODE` 把 DWM 对该窗口的绘制（含 backdrop
-/// 明暗）切到深色变体，与 CSS 着色层对齐。
+/// Windows：`DWMWA_USE_IMMERSIVE_DARK_MODE` 只是 DWM 窗口框架的暗色绘制提示，
+/// 不等同于完整深色 Acrylic（`DWMSBT_TRANSIENTWINDOW` 官方定义为 Acrylic 最亮变体），
+/// 应用主题的最终色调由 CSS `.dark` 对应的 tint 与阅读衬底决定。
 ///
-/// 前端在 `.dark` class 变化时调用（MutationObserver 监听
-/// documentElement），单一来源与 CSS 完全一致。失败只记 debug：
-/// 旧系统不认识该属性属正常情况，不应刷 warn。
-///
-/// macOS 侧的 appearance 同步见下方 `#[cfg(not(windows))]` 版本。
-#[cfg(windows)]
+/// macOS：只改浮窗自己的 `NSWindow` appearance，`follow_system=true` 时恢复 `nil`，
+/// 不影响设置页与历史窗口，也不会把 WebView 的 `prefers-color-scheme` 钉死。
 #[tauri::command]
 pub async fn set_popup_theme(
     app: AppHandle,
     dark: bool,
     follow_system: bool,
 ) -> Result<(), AppError> {
-    use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+    set_popup_theme_inner(&app, dark, follow_system)
+}
 
-    // Windows 的 DWM 明暗由 dark 单独决定，follow_system 只对 macOS 有意义。
-    // 显式消费掉避免 unused 告警，同时保留完整参数集 —— 前端两个平台调用
-    // 同一份 commands.ts，IPC 参数键必须一致。
-    let _ = follow_system;
+pub(crate) fn set_popup_theme_inner<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    dark: bool,
+    follow_system: bool,
+) -> Result<(), AppError> {
+    if let Some(window) = app.get_webview_window("popup") {
+        crate::system::window_effects::sync_popup_theme(&window, dark, follow_system);
+    }
+    Ok(())
+}
 
-    let Some(window) = app.get_webview_window("popup") else {
-        return Ok(());
-    };
-    let Ok(hwnd) = window.hwnd() else {
-        return Ok(());
-    };
+/// 用户开启「减少透明效果」（或系统媒体查询命中）时清除浮窗原生材质，关闭时按当前主题恢复。
+///
+/// 参数保留 `enhanced` 兼容既有 IPC 契约：`enhanced = true` 表示减少透明效果生效。
+/// 材质恢复复用 `window_effects` 同一个适配器，不再由前端或第二处代码复制材质参数。
+#[tauri::command]
+pub async fn set_popup_transparency(app: AppHandle, enhanced: bool) -> Result<(), AppError> {
+    set_popup_transparency_inner(&app, enhanced)
+}
 
-    // tauri 的 hwnd() 返回 windows crate 的 HWND（裸指针包装），
-    // windows-sys 的签名要 isize —— 按位转换，句柄值本身不变
-    let hwnd_val = hwnd.0 as isize;
-    let dark_val: i32 = if dark { 1 } else { 0 };
-    // SAFETY: 标准的 DWM 属性写入；句柄来自 Tauri 自身窗口。
-    // 旧系统返回错误码属预期（属性不存在），只记 debug 不上抛。
-    let hr = unsafe {
-        DwmSetWindowAttribute(
-            hwnd_val,
-            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
-            &dark_val as *const i32 as *const core::ffi::c_void,
-            core::mem::size_of::<i32>() as u32,
-        )
-    };
-    if hr != 0 {
+pub(crate) fn set_popup_transparency_inner<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    enhanced: bool,
+) -> Result<(), AppError> {
+    if let Some(window) = app.get_webview_window("popup") {
+        let report = crate::system::window_effects::sync_popup_transparency(&window, enhanced);
         tracing::debug!(
-            "[set_popup_theme] DWMWA_USE_IMMERSIVE_DARK_MODE 不可用: hr={}",
-            hr
+            event = "popup_transparency_toggle",
+            enhanced = enhanced,
+            status = report.status.as_str(),
+            material = report.material.as_str(),
+            hr = report.native_api_code.as_deref().unwrap_or("-"),
+            "[set_popup_transparency] 原生材质请求已提交"
         );
     }
     Ok(())
 }
 
-/// 用户开启「降低透明度」时清空浮窗的 OS 原生材质，关闭时重新施加。
+/// 查询浮窗当前原生材质报告（平台、材质类型、API 状态、HRESULT/诊断码、主题与减少透明状态）。
 ///
-/// 为什么光靠 CSS 不够：CSS 层把底色加厚只能压住 webview 自己画的东西，
-/// 而窗口背后的 Acrylic / Liquid Glass 仍由系统合成 —— 边缘反光、亮度
-/// 调制照旧。用户明确要求「减少透明效果」时，材质本身也必须撤掉，否则
-/// 观感依然是半透明的。
-///
-/// 恢复路径复用 `translation_flow::popup_effects()` 而不是另抄一份参数：
-/// 材质参数只有那一个来源，抄一份就会在两处漂移（改了建窗忘了改恢复，
-/// 用户切换一次「降低透明度」就永久丢失玻璃材质）。
-///
-/// `enhanced = true` 表示「需要更实的外观」，即 reduce 生效。
+/// 前端用它设置 `<html data-popup-material="native|fallback|reduced">`，让 CSS 只在确认原生材质
+/// 请求已被接受时切换为「薄 tint 让原生材质当主角」；若 API 失败或系统不支持，自动使用更实的
+/// CSS 半透明回退以保证可读性。返回值只代表 API 层状态，不代表实机截图视觉已验证。
 #[tauri::command]
-pub async fn set_popup_transparency(app: AppHandle, enhanced: bool) -> Result<(), AppError> {
-    let Some(window) = app.get_webview_window("popup") else {
-        return Ok(());
-    };
-    let effects = if enhanced {
-        // None → tauri 走 clear_effects()，把窗口的原生材质整个撤掉
-        None
-    } else {
-        Some(crate::system::translation_flow::popup_effects())
-    };
-    window
-        .set_effects(effects)
-        .map_err(|e| AppError::WindowError(e.to_string()))?;
-    // 日志只陈述「打算做什么」，不断言「已经生效」。
-    // tauri 的 set_effects 内层是 `let _ = vibrancy::set_window_effects(...)`
-    // （tauri-2.12.5/src/window/mod.rs），恒返回 Ok —— 上面那句 map_err 只
-    // 可能捕获主线程投递失败，材质是否真的画出来/撤掉了，这里无从得知。
-    // 写成「已清空/已恢复」就是在断言一个本函数证明不了的结论（D9）。
-    tracing::debug!(
-        event = "popup_transparency_toggle",
-        enhanced = enhanced,
-        "[set_popup_transparency] enhanced={} → 投递{}原生材质的请求",
-        enhanced,
-        if enhanced { "撤除" } else { "恢复" }
-    );
-    Ok(())
-}
-
-/// macOS：把浮窗的 `NSWindow` appearance 同步到与 CSS 一致的明暗。
-///
-/// 为什么不能用 `tauri::Window::set_theme`：它在 macOS 上落到
-/// `[NSApplication setAppearance:]`（见 tao `set_ns_theme`），是**应用级**
-/// 的 —— 用它修浮窗会连带改掉设置页与历史窗口的原生外观。这里只动浮窗
-/// 自己的 NSWindow（DECISIONS D3）。
-///
-/// `follow_system = true` 时必须 `setAppearance(nil)` 而不是设成当前明暗：
-/// 给窗口钉死 appearance 会同时钉死其 webview 的 `prefers-color-scheme`，
-/// 此后系统主题变化时浮窗自己的 matchMedia 永远读到旧值 —— 等于自断
-/// 「跟随系统」的检测链路（DECISIONS D3 里记的那个环）。
-///
-/// 参数名用 `follow_system`（不带下划线）：tauri 宏把它转成 IPC 键
-/// `followSystem`，与前端 `commands.ts` 的 `{ followSystem }` 对上。
-/// （tauri 的 `unraw()` 只处理 `r#type` 这类 raw identifier，前缀下划线
-/// 由 heck 的 `to_lower_camel_case()` 一并丢弃 —— 实测 `_follow_system`
-/// 与 `follow_system` 都得到 `followSystem`，所以不必靠下划线维持键名。）
-#[cfg(not(windows))]
-#[tauri::command]
-pub async fn set_popup_theme(
+pub fn get_popup_material_status(
     app: AppHandle,
-    dark: bool,
-    follow_system: bool,
-) -> Result<(), AppError> {
-    #[cfg(target_os = "macos")]
-    {
-        let Some(window) = app.get_webview_window("popup") else {
-            return Ok(());
-        };
-        // AppKit 的窗口操作只能在主线程做。run_on_main_thread 只是投递，
-        // 不等待 —— 同步失败也无从回报，因此内部自行记录。
-        //
-        // 必须 clone：闭包是 move 的，直接捕获 `window` 会让
-        // `window.run_on_main_thread(...)` 这个借用与闭包内的所有权
-        // 转移冲突（E0505）。WebviewWindow 的 clone 只是句柄计数递增，
-        // 代价可忽略。
-        let window_for_closure = window.clone();
-        window
-            .run_on_main_thread(move || {
-                apply_popup_appearance(&window_for_closure, dark, follow_system);
-            })
-            .map_err(|e| AppError::WindowError(e.to_string()))?;
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (app, dark, follow_system);
-    }
-    Ok(())
-}
-
-/// 在 macOS 主线程上把浮窗 NSWindow 的 appearance 设为指定明暗。
-///
-/// 拆成独立函数是为了让「传什么参数」的决策可被单测覆盖
-/// （`appearance_choice`），AppKit 调用本身留在条件编译边界内。
-#[cfg(target_os = "macos")]
-fn apply_popup_appearance(window: &tauri::WebviewWindow, dark: bool, follow_system: bool) {
-    use objc2::rc::Retained;
-    use objc2::runtime::AnyObject;
-    use objc2::MainThreadMarker;
-    use objc2_app_kit::{
-        NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
-        NSWindow,
-    };
-
-    if MainThreadMarker::new().is_none() {
-        tracing::warn!("[set_popup_theme] 不在主线程，跳过 appearance 同步");
-        return;
-    }
-    // 以下四条早退都必须留痕。D9 的全部动机就是「材质/外观决策要可观测」
-    // —— set_effects 内层 `let _ =` 吞掉结果后，日志是唯一线索。这里若
-    // 静默 return，排查「macOS 外观没跟上主题」时完全看不出是哪个环节
-    // 断的（拿不到指针 / 指针为空 / retain 失败 / 类型不符，四者表现一样）。
-    let ns_ptr = match window.ns_window() {
-        Ok(ptr) => ptr,
-        Err(e) => {
-            tracing::warn!("[set_popup_theme] ns_window() 失败，跳过 appearance 同步: {e}");
-            return;
-        }
-    };
-    if ns_ptr.is_null() {
-        tracing::warn!("[set_popup_theme] ns_window() 返回空指针，跳过 appearance 同步");
-        return;
-    }
-
-    // 用 Retained::retain + downcast 而不是 `&*(ptr as *const NSWindow)`：
-    // NSWindow 是 MainThreadOnly 类型，裸解引用绕过了它的线程约束，而且
-    // 生命周期完全靠调用方口头保证。retain 出来的 Retained 在作用域结束
-    // 时自动 release，与 tao 处理同一个 ns_window() 指针的方式一致
-    // （tao platform_impl/macos/window.rs 的 downcast::<NSWindow>()）。
-    //
-    // SAFETY: ns_window() 返回的是本窗口的有效 NSWindow 指针；retain 在
-    // 主线程上做一次 +1，函数返回时配对释放。窗口本身由 tauri 持有，
-    // 不会在这次调用期间销毁。
-    //
-    // 关于 ns_window() 内部的 expect：tauri 的实现是
-    // `view.window().expect("view to be installed in window")`
-    // （tauri-2.12.5/src/window/mod.rs）。本函数只经由已加载 webview 的
-    // 窗口调用，视图必然已装入窗口，该分支不可达；且 release profile 是
-    // panic = "abort"，真要触发就是整个进程退出 —— 所以调用点保持在
-    // 主线程回调内，不引入任何可能提前调用的路径。
-    let Some(any) = (unsafe { Retained::retain(ns_ptr as *mut AnyObject) }) else {
-        tracing::warn!("[set_popup_theme] NSWindow retain 失败，跳过 appearance 同步");
-        return;
-    };
-    let Some(ns_window) = any.downcast::<NSWindow>().ok() else {
-        tracing::warn!("[set_popup_theme] ns_window 不是 NSWindow，跳过 appearance 同步");
-        return;
-    };
-    let ns_window: &NSWindow = &ns_window;
-
-    match appearance_choice(dark, follow_system) {
-        AppearanceChoice::FollowSystem => {
-            // nil：窗口跟随系统外观，webview 的 prefers-color-scheme 也随之
-            // 保持可被系统变化刷新
-            ns_window.setAppearance(None);
-            tracing::debug!("[set_popup_theme] macOS appearance 清空（跟随系统）");
-        }
-        AppearanceChoice::ForceDark => {
-            let name = unsafe { NSAppearanceNameDarkAqua };
-            match NSAppearance::appearanceNamed(name) {
-                Some(appearance) => {
-                    ns_window.setAppearance(Some(&appearance));
-                    tracing::debug!("[set_popup_theme] macOS appearance → DarkAqua");
-                }
-                None => tracing::warn!(
-                    "[set_popup_theme] 取不到 NSAppearanceNameDarkAqua，appearance 保持不变"
-                ),
-            }
-        }
-        AppearanceChoice::ForceLight => {
-            let name = unsafe { NSAppearanceNameAqua };
-            match NSAppearance::appearanceNamed(name) {
-                Some(appearance) => {
-                    ns_window.setAppearance(Some(&appearance));
-                    tracing::debug!("[set_popup_theme] macOS appearance → Aqua");
-                }
-                None => {
-                    tracing::warn!(
-                        "[set_popup_theme] 取不到 NSAppearanceNameAqua，appearance 保持不变"
-                    )
-                }
-            }
-        }
-    }
-}
-
-/// 原生 appearance 的取值决策 —— 纯函数，可在任意平台单测。
-///
-/// `follow_system` 优先于 `dark`：system 档位下即便此刻是深色也不能钉死，
-/// 否则系统主题后续变化检测不到。
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AppearanceChoice {
-    /// 清空 appearance，让窗口跟随系统（theme = system）
-    FollowSystem,
-    ForceDark,
-    ForceLight,
-}
-
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn appearance_choice(dark: bool, follow_system: bool) -> AppearanceChoice {
-    match (follow_system, dark) {
-        (true, _) => AppearanceChoice::FollowSystem,
-        (false, true) => AppearanceChoice::ForceDark,
-        (false, false) => AppearanceChoice::ForceLight,
-    }
+) -> Option<crate::system::window_effects::PopupMaterialReport> {
+    crate::system::window_effects::get_popup_window(&app)
+        .map(|w| crate::system::window_effects::get_popup_material_status(&w))
 }
 
 /// 清除拖拽位置记忆，回到「跟随光标」的默认行为。
@@ -802,54 +604,6 @@ pub async fn open_onboarding_window(app: AppHandle) -> Result<(), AppError> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{appearance_choice, AppearanceChoice};
-
-    // 主题偏好 × 当前明暗的六种组合 —— 对应开发规格的验收矩阵。
-    // 前两行是「应用显式主题与系统相反」，最容易出错的两种。
-    #[test]
-    fn explicit_light_forces_aqua_regardless_of_system() {
-        assert_eq!(
-            appearance_choice(false, false),
-            AppearanceChoice::ForceLight
-        );
-    }
-
-    #[test]
-    fn explicit_dark_forces_dark_aqua_regardless_of_system() {
-        assert_eq!(appearance_choice(true, false), AppearanceChoice::ForceDark);
-    }
-
-    // system 档位：无论此刻系统是深是浅，都必须清空 appearance。
-    // 钉死会让 webview 的 prefers-color-scheme 不再响应系统变化，
-    // 浮窗自己的 matchMedia 轮询从此读到死值。
-    #[test]
-    fn follow_system_never_pins_appearance() {
-        assert_eq!(
-            appearance_choice(false, true),
-            AppearanceChoice::FollowSystem
-        );
-        assert_eq!(
-            appearance_choice(true, true),
-            AppearanceChoice::FollowSystem
-        );
-    }
-
-    // follow_system 必须压过 dark：否则「深色偏好 → 改成跟随系统」
-    // 且系统正好深色时，窗口会继续被钉死。
-    #[test]
-    fn follow_system_takes_precedence_over_dark() {
-        for dark in [false, true] {
-            assert_eq!(
-                appearance_choice(dark, true),
-                AppearanceChoice::FollowSystem,
-                "dark={dark} 时 follow_system 仍应胜出"
-            );
-        }
-    }
-}
-
-#[cfg(test)]
 mod toast_dismiss_tests {
     use super::*;
     use std::sync::{Arc, Mutex};
@@ -946,5 +700,92 @@ mod toast_dismiss_tests {
             &[crate::types::SENSITIVE_FILTER_TOAST_KEY.to_string()],
             "其它窗口必须收到同 key 的关闭广播"
         );
+    }
+}
+
+#[cfg(test)]
+mod popup_material_ipc_tests {
+    use super::*;
+    use serde_json::json;
+    use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
+    #[tauri::command(rename = "set_popup_transparency")]
+    async fn set_popup_transparency_for_ipc_test(
+        app: tauri::AppHandle<tauri::test::MockRuntime>,
+        enhanced: bool,
+    ) -> Result<(), AppError> {
+        super::set_popup_transparency_inner(&app, enhanced)
+    }
+
+    #[tauri::command(rename = "set_popup_theme")]
+    async fn set_popup_theme_for_ipc_test(
+        app: tauri::AppHandle<tauri::test::MockRuntime>,
+        dark: bool,
+        follow_system: bool,
+    ) -> Result<(), AppError> {
+        super::set_popup_theme_inner(&app, dark, follow_system)
+    }
+
+    #[test]
+    fn popup_material_commands_preserve_camel_case_ipc_contract() {
+        let app = mock_builder()
+            .invoke_handler(tauri::generate_handler![
+                set_popup_transparency_for_ipc_test,
+                set_popup_theme_for_ipc_test,
+            ])
+            .build(mock_context(noop_assets()))
+            .expect("build mock app");
+        let webview = tauri::WebviewWindowBuilder::new(&app, "popup", Default::default())
+            .build()
+            .expect("build popup window");
+        let url = if cfg!(windows) {
+            "http://tauri.localhost"
+        } else {
+            "tauri://localhost"
+        };
+
+        for body in [json!({"enhanced": true}), json!({"enhanced": false})] {
+            let res = get_ipc_response(
+                &webview,
+                tauri::webview::InvokeRequest {
+                    cmd: "set_popup_transparency".to_string(),
+                    callback: tauri::ipc::CallbackFn(0),
+                    error: tauri::ipc::CallbackFn(1),
+                    url: url.parse().unwrap(),
+                    body: tauri::ipc::InvokeBody::Json(body),
+                    headers: Default::default(),
+                    invoke_key: INVOKE_KEY.to_string(),
+                },
+            );
+            res.expect("set_popup_transparency IPC 应成功");
+        }
+
+        // followSystem 必须按 camelCase 接收（下划线版应失败）
+        let ok = get_ipc_response(
+            &webview,
+            tauri::webview::InvokeRequest {
+                cmd: "set_popup_theme".to_string(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: url.parse().unwrap(),
+                body: tauri::ipc::InvokeBody::Json(json!({"dark": true, "followSystem": false})),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.to_string(),
+            },
+        );
+        ok.expect("set_popup_theme 正确 followSystem 参数应成功");
+
+        let err = get_ipc_response(
+            &webview,
+            tauri::webview::InvokeRequest {
+                cmd: "set_popup_theme".to_string(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: url.parse().unwrap(),
+                body: tauri::ipc::InvokeBody::Json(json!({"dark": true, "follow_system": false})),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.to_string(),
+            },
+        );
+        assert!(err.is_err(), "错误的 snake_case IPC 参数名必须被拒绝");
     }
 }

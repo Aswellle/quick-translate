@@ -9,6 +9,7 @@ pub mod translation;
 pub mod translation_flow;
 pub mod tray;
 pub mod updater;
+pub mod window_effects;
 pub mod window_util;
 pub mod workspace_geometry;
 
