@@ -389,6 +389,14 @@ describe("ManualTranslateWindow 文稿面板", () => {
       container.querySelector('[id="workspace-view-panel"]')!.closest(".sticky")
     ).toBeNull();
 
+    // 紧凑固定工具条：主操作与阅读方式在内，版式风险/来源分布等大段详情移到可滚动正文区
+    const sticky = viewTabs.closest('[data-testid="doc-sticky-toolbar"]') as HTMLElement | null;
+    expect(sticky, "紧凑固定工具条必须存在").not.toBeNull();
+    expect(sticky!.querySelector('[role="progressbar"]')).not.toBeNull();
+    expect(sticky!.textContent).toContain("清除");
+    expect(sticky!.textContent).not.toContain("已知版式风险");
+    expect(sticky!.querySelector('[aria-label="翻译来源分布"]')).toBeNull();
+
     const segCopy = container.querySelector('button[aria-label="复制第 1 段译文"]');
     expect(segCopy, "第 1 段复制按钮必须存在").toBeTruthy();
     await act(async () => {
