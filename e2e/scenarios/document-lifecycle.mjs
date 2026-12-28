@@ -91,7 +91,7 @@ export async function run() {
       const panelText = await ws.evaluate(
         `document.querySelector("#workspace-mode-panel-document").textContent`
       );
-      assert(/\d[\d,]*\s*字符/.test(panelText), `恢复卡片元信息必须包含真实字符数: ${panelText.slice(0, 200)}`);
+      assert(/共\s*[\d,]+\s*字/.test(panelText), `恢复卡片元信息必须包含真实字数: ${panelText.slice(0, 200)}`);
       assert(
         await ws.evaluate(`!![...document.querySelectorAll("button")].find((b) => (b.textContent || "").trim() === "导入新文档")`),
         "已有任务时必须存在「导入新文档」按钮"
@@ -168,7 +168,7 @@ export async function run() {
         const b = [...document.querySelectorAll("button")].find((x) => (x.textContent || "").trim() === "开始翻译");
         b.click();
       })()`);
-      await ws.waitFor(`document.body.textContent.includes("文稿包含疑似敏感内容")`, { timeoutMs: 8000 });
+      await ws.waitFor(`document.body.textContent.includes("文稿包含疑似敏感信息")`, { timeoutMs: 8000 });
       const confirmBtnClass = await ws.evaluate(`(() => {
         const dlg = document.querySelector('[role="alertdialog"]');
         const ok = [...dlg.querySelectorAll("button")].find((b) => (b.textContent || "").trim() === "仍要翻译");
@@ -182,7 +182,7 @@ export async function run() {
       // 取消放行
       await ws.evaluate(`(() => {
         const dlg = document.querySelector('[role="alertdialog"]');
-        [...dlg.querySelectorAll("button")].find((b) => (b.textContent || "").trim() === "取消").click();
+        [...dlg.querySelectorAll("button")].find((b) => (b.textContent || "").trim() === "暂不翻译").click();
       })()`);
       await sleep(400);
 

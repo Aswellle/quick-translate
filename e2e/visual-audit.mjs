@@ -224,7 +224,7 @@ async function runVisualSteps(app) {
     await shot(ws, "05-manual-text-typed-light", { width: 520, height: 800 });
 
     await ws.evaluate(`(() => {
-      const label = [...document.querySelectorAll("label")].find((l) => (l.textContent ?? "").includes("不存历史"));
+      const label = [...document.querySelectorAll("label")].find((l) => (l.textContent ?? "").includes("不保存到历史"));
       label?.click();
     })()`);
     await sleep(200);
@@ -337,7 +337,7 @@ async function runVisualSteps(app) {
 
     await clickButton(ws, /^清除$/);
     await sleep(300);
-    await clickButton(ws, /清除任务/, `document.querySelector('[role="alertdialog"]') || document`);
+    await clickButton(ws, /^放弃翻译$/, `document.querySelector('[role="alertdialog"]') || document`);
     await sleep(600);
     const sensPath = join(workDir, "credential-notes.html");
     writeFileSync(
@@ -364,10 +364,10 @@ async function runVisualSteps(app) {
     // 点真实「开始翻译」按钮 → 触发真实 startJob → 弹出 tone="warning" 知情确认
     await clickButton(ws, /^开始翻译$/);
     try {
-      await ws.waitFor(`document.body.textContent.includes("文稿包含疑似敏感内容")`, { timeoutMs: 8000 });
+      await ws.waitFor(`document.body.textContent.includes("文稿包含疑似敏感信息")`, { timeoutMs: 8000 });
       await sleep(300);
       await shot(ws, "17c-manual-doc-sensitive-warning-dialog", { width: 520, height: 800 });
-      await clickButton(ws, /^取消$/, `document.querySelector('[role="alertdialog"]')`);
+      await clickButton(ws, /^暂不翻译$/, `document.querySelector('[role="alertdialog"]')`);
       await sleep(400);
     } catch (e) {
       console.log("  [warn] 点击开始翻译未弹敏感确认:", String(e).slice(0, 140));

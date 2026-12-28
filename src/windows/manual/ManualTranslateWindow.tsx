@@ -628,7 +628,8 @@ export function ManualTranslateWindow() {
     } catch (err) {
       if (req !== longTextReq.current) return;
       longTextPending.current = false;
-      setDocError(errorText(err));
+      // 仍停留在文本页时错误必须落在文本页可见的 error 上，否则用户点了「分段翻译」毫无反馈。
+      setError(errorText(err));
     } finally {
       if (req === longTextReq.current) {
         longTextPending.current = false;
@@ -719,7 +720,7 @@ export function ManualTranslateWindow() {
     if (!job) return;
     try {
       const ok = await retryDocumentJob(job.job_id);
-      if (!ok) toast("没有可重试的分段", "info");
+      if (!ok) toast("当前没有需要重试的段落", "info");
     } catch (err) {
       if (errorCode(err) === "SENSITIVE_CONTENT_BLOCKED") setDocSensitive(true);
       else toast(errorText(err), "error");
@@ -734,7 +735,11 @@ export function ManualTranslateWindow() {
       const ext = doc?.export_extension || job.export_extension || "txt";
       const fileName = `${base}-译文.${ext}`;
       const written = await exportDocumentToFile(job.job_id, fileName);
-      if (written) toast(`已导出到 ${written}`, "success");
+      // 只展示用户保存的文件名，不把完整磁盘目录平铺在底部浮层里。
+      if (written) {
+        const savedName = written.split(/[\\/]/).pop() || fileName;
+        toast(`已导出 ${savedName}`, "success", 5000);
+      }
     } catch (err) {
       toast(errorText(err), "error");
     } finally {
@@ -825,6 +830,7 @@ export function ManualTranslateWindow() {
   // 稳定的 live region 文案：动态插入的 role 在部分读屏里不可靠，这里始终
   // 渲染空区域、只更新文本，让状态与错误在变化时被播报。
   const liveAlert = (mode === "text" ? error : docError) ?? "";
+  const sourceLangName = SUPPORTED_LANGUAGES.find((l) => l.code === sourceLang)?.name ?? sourceLang;
   const liveStatus = dragActive
     ? "松开以导入文档"
     : mode === "text"
@@ -834,9 +840,10 @@ export function ManualTranslateWindow() {
           ? "翻译完成"
           : ""
       : importing
-        ? "正在读取并解析文档…"
+        ? "正在读取文档…"
         : job
-          ? `${STATE_LABELS[job.state]}，已完成 ${job.done} / ${job.translatable} 段`
+          ? // 只播报状态跃迁（开始/暂停/完成/失败），不逐段播报 X/Y 段，避免读屏被进度刷屏。
+            STATE_LABELS[job.state]
           : "";
 
   return (
@@ -920,13 +927,13 @@ export function ManualTranslateWindow() {
             aria-label="交换源语言与目标语言"
             title={
               sourceLang === "auto"
-                ? "先指定源语言后可交换"
-                : "交换源语言与目标语言"
+                ? "当前源语言为自动检测，选择具体源语言后可交换"
+                : `交换源语言（${sourceLangName}）与目标语言`
             }
             className={[
-              "mb-0.5 inline-flex items-center justify-center w-8 h-8 rounded-lg text-[var(--text-secondary)] transition-colors",
+              "mb-0.5 inline-flex items-center justify-center w-9 h-9 rounded-lg text-[var(--text-secondary)] transition-colors",
               sourceLang === "auto"
-                ? "opacity-30 cursor-not-allowed"
+                ? "opacity-60 cursor-not-allowed"
                 : "hover:bg-[var(--hover-bg)] hover:text-[var(--text-primary)]",
             ].join(" ")}
           >
@@ -971,7 +978,9 @@ export function ManualTranslateWindow() {
 
       {/* 交换按钮禁用原因：不依赖 title 悬停，读屏与键盘用户同样可获知 */}
       <span id="workspace-swap-hint" className="sr-only">
-        先指定源语言后可交换
+        {sourceLang === "auto"
+          ? "源语言为自动检测时不能交换；把源语言选成具体语言后即可交换"
+          : `当前源语言为${sourceLangName}，目标语言为${SUPPORTED_LANGUAGES.find((l) => l.code === targetLang)?.name ?? targetLang}`}
       </span>
 
       {/* ── 内容区：唯一滚动容器（scroll-stable 预留滚动条槽，切模式不抖动） ── */}
@@ -1018,13 +1027,13 @@ export function ManualTranslateWindow() {
                 ].join(" ")}
               >
                 {charCount} / {MANUAL_MAX_CHARS} 字符
-                {overLimit && " · 将按文稿分段处理"}
+                {overLimit && " · 将分段翻译，不截断内容"}
               </span>
               {hasSomethingToClear && (
                 <button
                   type="button"
                   onClick={clearText}
-                  className="px-2 py-1 -mr-1.5 rounded-md text-[11px] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--hover-bg)] transition-colors"
+                  className="inline-flex items-center min-h-[24px] px-2 -mr-1.5 rounded-md text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--hover-bg)] transition-colors"
                 >
                   清空
                 </button>
@@ -1045,21 +1054,21 @@ export function ManualTranslateWindow() {
 
             {!busy && result && !error && (
               <div className="rounded-lg bg-[var(--surface-secondary)] overflow-hidden animate-fade-in shrink-0">
-                <div className="flex items-center gap-2 px-3 pt-2 pb-1">
-                  <span className="text-[11px] font-semibold tracking-wide text-[var(--text-secondary)]">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-3 pt-2.5 pb-1">
+                  <span className="text-[12px] font-semibold text-[var(--text-secondary)]">
                     译文
                   </span>
-                  <span className="text-[11px] text-[var(--text-tertiary)]">
-                    → {providerLabel}
+                  <span className="text-[12px] text-[var(--text-tertiary)]">
+                    · 来自 {providerLabel}
                   </span>
                   {result.truncated && (
-                    <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-md bg-orange-50 dark:bg-orange-950/30 text-orange-700 dark:text-orange-400">
-                      超出部分未翻译
+                    <span className="text-[11px] font-medium px-1.5 py-0.5 rounded-md bg-orange-50 dark:bg-orange-950/30 text-orange-700 dark:text-orange-400">
+                      内容较长，仅翻译了前半部分
                     </span>
                   )}
                   {lastResultEphemeral && (
-                    <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-md bg-emerald-500/10 text-emerald-700 dark:text-emerald-400">
-                      未写入历史与缓存
+                    <span className="text-[11px] font-medium px-1.5 py-0.5 rounded-md bg-emerald-500/10 text-emerald-700 dark:text-emerald-400">
+                      未保存到历史
                     </span>
                   )}
                   <div className="-mr-1 ml-auto">
@@ -1128,19 +1137,17 @@ export function ManualTranslateWindow() {
                 aria-hidden="true"
               />
             )}
-            {submitting ? "处理中…" : overLimit ? "分段翻译" : "翻译"}
+            {submitting ? (overLimit ? "正在准备…" : "翻译中…") : overLimit ? "分段翻译" : "翻译"}
           </button>
-          <span className="hidden min-[440px]:flex items-center gap-1 text-[11px] text-[var(--text-tertiary)]">
+          <span className="hidden min-[440px]:flex items-center gap-1 text-[11.5px] text-[var(--text-tertiary)]">
             <kbd className={KBD_CHIP}>{isMac ? "⌘" : "Ctrl"}</kbd>
             {!isMac && <span className="opacity-60">+</span>}
             <kbd className={KBD_CHIP}>{isMac ? "↵" : "Enter"}</kbd>
-            <span className="ml-1">
-              {overLimit ? "分段翻译长文本" : "快速翻译"}
-            </span>
+            <span className="ml-1">{overLimit ? "分段翻译" : "翻译"}</span>
           </span>
           <label
-            className="ml-auto inline-flex items-center gap-1.5 text-[11.5px] text-[var(--text-secondary)] cursor-pointer select-none min-h-[24px]"
-            title="开启后不写入历史记录与本地缓存，也不更新「重新翻译上一次」；离线时仍可只读使用已有缓存。关闭窗口后重开仍保留本次勾选，重启应用后恢复默认关闭。"
+            className="ml-auto inline-flex items-center gap-1.5 text-[12px] text-[var(--text-secondary)] cursor-pointer select-none min-h-[24px]"
+            title="开启后不保存这次翻译到历史记录，关闭窗口再打开仍保留勾选，重启应用后恢复关闭"
           >
             <input
               type="checkbox"
@@ -1150,11 +1157,11 @@ export function ManualTranslateWindow() {
               className="w-3.5 h-3.5 accent-[var(--accent-fill)] cursor-pointer"
             />
             <span className={noHistory ? "font-medium text-[var(--text-primary)]" : ""}>
-              不存历史
+              不保存到历史
             </span>
           </label>
           <span id="workspace-no-history-hint" className="sr-only">
-            开启后不写入历史记录与本地缓存，也不更新重新翻译上一次的记录；关闭窗口后重开仍保留本次勾选，重启应用后恢复默认关闭。超长文本转为文稿分段翻译时本就不写入历史。
+            开启后不保存本次翻译到历史记录。关闭窗口再打开仍保留勾选，重启应用后自动关闭。超过 5000 字的分段翻译本身就不会写入历史。
           </span>
         </footer>
       )}
@@ -1185,20 +1192,18 @@ export function ManualTranslateWindow() {
       {confirm && (
         <ConfirmDialog
           title={
-            confirm.kind === "discard" ? "清除当前文稿任务？" : "导入新文档会替换当前任务"
+            confirm.kind === "discard" ? "放弃当前文稿的翻译进度？" : "用新文档替换当前文稿？"
           }
           description={
             confirm.kind === "discard"
               ? isTerminal
-                ? job && (job.done > 0 || job.failed > 0)
-                  ? "当前已翻译的段落与进度将被丢弃，无法恢复。"
-                  : "当前文稿任务记录将被移除。"
-                : "正在进行的翻译会被停止，已完成的译文不会保留。"
+                ? "当前的译文和任务记录将被清除且无法恢复。如需保留译文，请先点击导出。"
+                : "正在进行的翻译会停止，已翻译的内容不会保存到历史记录，也无法找回。"
               : jobHasWork
-                ? "当前文稿任务的进度与已完成译文将被丢弃，是否导入新文档？"
-                : "当前尚未开始翻译的文稿将被替换，是否继续？"
+                ? "当前文稿尚未导出的译文和翻译进度将被丢弃，且无法恢复。"
+                : "当前尚未开始翻译的文稿将被替换。"
           }
-          confirmLabel={confirm.kind === "discard" ? "清除任务" : "丢弃并导入"}
+          confirmLabel={confirm.kind === "discard" ? "放弃翻译" : "丢弃并导入新文档"}
           onConfirm={() => {
             const c = confirm;
             setConfirm(null);
@@ -1214,17 +1219,18 @@ export function ManualTranslateWindow() {
       {docSensitive && job && (
         <ConfirmDialog
           tone="warning"
-          title="文稿包含疑似敏感内容"
-          description="这份文稿可能包含密钥、令牌或鉴权头等敏感信息，尚未发送。仍要把它发送到翻译服务吗？"
+          title="文稿包含疑似敏感信息"
+          description="检测到这份文稿可能包含密码、密钥等敏感内容，目前尚未发送到网络。翻译需要把内容发送给第三方翻译服务，确定继续吗？"
           confirmLabel="仍要翻译"
+          cancelLabel="暂不翻译"
           onConfirm={() => {
             const jobId = job.job_id;
             setDocSensitive(false);
             void allowDocumentSensitive(jobId)
               .then((ok) => {
-                if (!ok) toast("无法放行该文稿", "error");
+                if (!ok) toast("暂时无法开始翻译，请重新点击「开始翻译」", "error");
               })
-              .catch(() => toast("放行失败，请重试", "error"));
+              .catch(() => toast("开始翻译失败，请稍后重试", "error"));
           }}
           onCancel={() => setDocSensitive(false)}
         />
@@ -1233,9 +1239,10 @@ export function ManualTranslateWindow() {
       {pendingSensitive && (
         <ConfirmDialog
           tone="warning"
-          title="疑似敏感内容"
-          description="这段内容可能包含密钥、令牌或鉴权头等敏感信息，尚未发送。仍要把它发送到翻译服务吗？"
+          title="内容包含疑似敏感信息"
+          description="检测到这段内容可能包含密码、密钥等敏感信息，目前尚未发送。翻译需要把它发送给第三方翻译服务，确定继续吗？"
           confirmLabel="仍要翻译"
+          cancelLabel="暂不翻译"
           onConfirm={() => {
             const approved = pendingSensitiveText.current;
             pendingSensitiveText.current = null;
@@ -1477,8 +1484,8 @@ function DocumentPanel({
           <button
             type="button"
             onClick={onDiscard}
-            title="清除任务并丢弃译文"
-            className="shrink-0 px-2 py-1 -mr-1 rounded-md text-[11.5px] text-[var(--text-secondary)] hover:bg-[var(--hover-bg)] hover:text-[var(--text-primary)] transition-colors"
+            title="清除当前文稿任务"
+            className="shrink-0 inline-flex items-center min-h-[28px] px-2 -mr-1 rounded-md text-[12px] text-[var(--text-secondary)] hover:bg-[var(--hover-bg)] hover:text-[var(--text-primary)] transition-colors"
           >
             清除
           </button>
@@ -1527,7 +1534,7 @@ function DocumentPanel({
         )}
 
         {/* 任务操作：紧凑按钮尺寸，保持可见可点 */}
-        <div className="mt-2 flex flex-wrap items-center gap-1.5 [&>button]:px-2.5 [&>button]:py-1 [&>button]:text-[11.5px]">
+        <div className="mt-2 flex flex-wrap items-center gap-1.5 [&>button]:px-2.5 [&>button]:text-[12px]">
           {job.state === "pending" && (
             <button type="button" onClick={onStart} className={BTN_PRIMARY}>
               开始翻译
@@ -1540,7 +1547,7 @@ function DocumentPanel({
           )}
           {job.state === "paused" && (
             <button type="button" onClick={onResume} className={BTN_PRIMARY}>
-              继续
+              继续翻译
             </button>
           )}
           {job.state === "cancelled" && job.done + job.failed < job.translatable && (
@@ -1580,7 +1587,7 @@ function DocumentPanel({
             title="导入另一份文档替换当前任务"
             className={BTN_SECONDARY}
           >
-            {importing ? "导入中…" : "导入新文档"}
+            {importing ? "正在打开…" : "导入新文档"}
           </button>
         </div>
 
@@ -1616,7 +1623,7 @@ function DocumentPanel({
                   type="button"
                   onClick={() => setViewMode(key)}
                   className={[
-                    "px-2.5 py-1 rounded-md text-[11.5px] font-medium transition-colors",
+                    "px-2.5 py-1.5 rounded-md text-[12px] font-medium transition-colors",
                     viewMode === key
                       ? "bg-[var(--surface-primary)] text-[var(--text-primary)] shadow-sm"
                       : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]",

@@ -155,7 +155,7 @@ describe("ManualTranslateWindow 敏感内容确认", () => {
 
     clickByText(container, "翻译");
     await act(async () => {});
-    clickByText(container, "取消");
+    clickByText(container, "暂不翻译");
     await act(async () => {});
 
     expect(mockedTranslate).toHaveBeenCalledTimes(1);

@@ -464,9 +464,9 @@ describe("ManualTranslateWindow 文稿面板", () => {
 
     clickByText(container, "清除");
     expect(mockedDiscard).not.toHaveBeenCalled();
-    expect(container.textContent).toContain("清除当前文稿任务？");
+    expect(container.textContent).toContain("放弃当前文稿的翻译进度？");
 
-    clickByText(container, "清除任务");
+    clickByText(container, "放弃翻译");
     await flush();
     expect(mockedDiscard).toHaveBeenCalledWith("job-1");
     expect(container.textContent).toContain("从本机导入文档开始翻译");

@@ -46,7 +46,7 @@ node e2e/run.mjs smoke        # 指定场景
 | `workspace-dock` | 工作区贴右边缘、尺寸区间、模式切换、滚动条稳定、控件可达、字符计数/清空/语言交换 |
 | `onboarding-wizard` | 向导首屏与切步无滚动条抖动、撒花 canvas 可绘制且自行清理 |
 | `document-structured` | HTML 提示属性 / RTF 页眉页脚导入、`structure_preserved` 线值、真实翻译与结构导出落盘（扩展名强制、源文件不变、去重）、文稿不入历史 |
-| `manual-privacy` | 「不存历史」IPC 与 UI 双路径（0 历史写入、徽标、不持久化配置）、文本敏感确认取消/放行 force 链路 |
+| `manual-privacy` | 「不保存到历史」IPC 与 UI 双路径（0 历史写入、徽标、不持久化配置）、文本敏感确认取消/放行 force 链路 |
 | `cross-module-sync` | 设置窗口改 `target_lang` / `sensitive_filter_enabled` 经 `config-changed` 实时同步到工作区与文稿门，历史窗口来源筛选隔离文稿记录 |
 | `document-lifecycle` | 取消任务「继续翻译」补跑剩余段且成功段不重译、挂载恢复自动切文稿页与真实字符数、敏感门取消后「开始翻译」恢复入口、知情确认主蓝按钮、未启动任务「清除」不弹误导框、「导入新文档」按钮 |
 
