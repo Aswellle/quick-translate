@@ -376,7 +376,7 @@ fn extract_part(
     if extractor.dropped_tracked_changes > 0 {
         warnings.push(DocumentWarning::new(
             "odt_tracked_changes_preserved",
-            "修订插入文字随正文翻译；修订删除的历史原文与修订记录元数据保持原样，不参与翻译",
+            "修订中新增的文字正常翻译，已删除的历史原文保持原样",
         ));
     }
     Ok((extractor.units, warnings))

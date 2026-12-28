@@ -145,4 +145,25 @@ describe("ConfirmDialog", () => {
     expect(confirmBtn.className).not.toContain("danger-fill");
     expect(dlg.querySelector("svg.text-amber-700")).toBeTruthy();
   });
+
+  it("cancelLabel 自定义取消按钮文案时保留默认「取消」以外的语义", () => {
+    const onCancel = () => {};
+    act(() => {
+      root.render(
+        <ConfirmDialog
+          tone="warning"
+          title="内容包含疑似敏感信息"
+          description="尚未发送"
+          confirmLabel="仍要翻译"
+          cancelLabel="暂不翻译"
+          onConfirm={() => {}}
+          onCancel={onCancel}
+        />
+      );
+    });
+    const labels = Array.from(container.querySelectorAll('[role="alertdialog"] button')).map(
+      (b) => (b.textContent ?? "").trim()
+    );
+    expect(labels).toEqual(["暂不翻译", "仍要翻译"]);
+  });
 });

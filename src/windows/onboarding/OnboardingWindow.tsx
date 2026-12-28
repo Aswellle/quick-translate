@@ -10,7 +10,7 @@
 import { useState, useCallback, useEffect, useRef } from "react";
 import confetti from "canvas-confetti";
 import {
-  setConfigBatch, validateProvider, completeOnboarding, openUrl,
+  setConfigBatch, validateProviderWithCredentials, completeOnboarding, openUrl,
 } from "@/lib/commands";
 import { PROVIDERS, SUPPORTED_LANGUAGES, type ProviderId } from "@/lib/constants";
 import { isMacPlatform } from "@/lib/hotkeys";
@@ -234,18 +234,20 @@ export function OnboardingWindow() {
 
   const handleTest = useCallback(async () => {
     setState(prev => ({ ...prev, testStatus: "testing" }));
-    const updates: [string, string][] = Object.entries(state.credentials).map(([k, v]) => [k, v]);
-    updates.push(["provider", state.selectedProvider]);
     try {
-      await setConfigBatch(updates);
-      const ok = await validateProvider(state.selectedProvider);
-      setState(prev => ({ ...prev, testStatus: ok ? "ok" : "fail" }));
+      // 先用候选凭证临时验证（不落盘、不改默认源），验证通过后才持久化配置
+      const ok = await validateProviderWithCredentials(state.selectedProvider, state.credentials);
       if (!ok) {
+        setState(prev => ({ ...prev, testStatus: "fail" }));
         toast("凭证验证失败，请检查后重试", "error");
-      } else {
-        // 验证成功：稍作停留让用户看到绿色对勾，随后自动进入完成页撒花
-        autoAdvanceTimer.current = setTimeout(() => setStep("done"), 750);
+        return;
       }
+      const updates: [string, string][] = Object.entries(state.credentials).map(([k, v]) => [k, v]);
+      updates.push(["provider", state.selectedProvider]);
+      await setConfigBatch(updates);
+      setState(prev => ({ ...prev, testStatus: "ok" }));
+      // 验证成功：稍作停留让用户看到绿色对勾，随后自动进入完成页撒花
+      autoAdvanceTimer.current = setTimeout(() => setStep("done"), 750);
     } catch {
       setState(prev => ({ ...prev, testStatus: "fail" }));
       toast("连接测试失败，请检查网络或凭证", "error");
@@ -267,10 +269,11 @@ export function OnboardingWindow() {
 
   const handleFinish = useCallback(async () => {
     try {
-      if (Object.keys(state.credentials).length > 0) {
-        const updates: [string, string][] = Object.entries(state.credentials).map(([k, v]) => [k, v]);
-        updates.push(["provider", state.selectedProvider]);
-        await setConfigBatch(updates);
+      // 只有本次向导已验证通过（凭证在验证时已落盘）或免密钥源才允许进入完成页；
+      // 这里不再把未验证的 state.credentials 二次写库。
+      if (state.selectedProvider !== "google" && state.testStatus !== "ok") {
+        toast("请先完成连接验证后再开始使用", "warning");
+        return;
       }
       // 必须先等待 onboarding 标记持久化，再关闭窗口
       await completeOnboarding();
@@ -279,7 +282,7 @@ export function OnboardingWindow() {
       console.error("[onboarding] 完成配置失败:", e);
       toast("保存配置失败，请重试", "error");
     }
-  }, [state.credentials, state.selectedProvider]);
+  }, [state.selectedProvider, state.testStatus]);
 
   return (
     <div className="flex flex-col h-screen bg-[var(--surface-primary)] text-[var(--text-primary)] select-none overflow-hidden relative">
@@ -569,7 +572,7 @@ function StepChoose({
                     </span>
                   )}
                 </div>
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex items-center gap-3 shrink-0">
                   <span className="text-[12px] text-[var(--text-secondary)]">{p.freeQuota}</span>
                   {/* 选中对勾 */}
                   <span

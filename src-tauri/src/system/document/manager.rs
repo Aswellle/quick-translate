@@ -222,7 +222,10 @@ impl JobHandle {
         };
         let artifact = tokio::task::spawn_blocking(move || structured.rebuild(&results))
             .await
-            .map_err(|e| AppError::DocumentExportFailed(format!("文档重建任务失败: {}", e)))?;
+            .map_err(|e| {
+                tracing::warn!(event = "export_rebuild_join_failed", error = %e, "文档重建任务异常结束");
+                AppError::DocumentExportFailed("生成导出文件时内部处理中断，请重新导入文档后重试".to_string())
+            })?;
         match artifact {
             Ok(artifact) => Ok(Some(artifact)),
             Err(e) => Err(AppError::DocumentExportFailed(e.to_string())),
@@ -1119,6 +1122,81 @@ mod tests {
         );
         assert_eq!(snap.done, 4);
         assert_eq!(snap.failed, 0);
+    }
+
+    #[tokio::test]
+    async fn resume_after_cancel_keeps_failed_count_and_reason_buckets_consistent() {
+        let (sink, _events) = collect_sink();
+        let mgr = DocumentJobManager::new(sink);
+        let handle = mgr.register(job_with(5)).await;
+
+        // 前 1 段失败（NETWORK_ERROR），第 2 段在飞时取消：Cancelled 且保留 1 个 Failed 段。
+        struct FailFirstThenHang(Arc<AtomicUsize>);
+        #[async_trait::async_trait]
+        impl SegmentTranslator for FailFirstThenHang {
+            async fn translate_segment(
+                &self,
+                text: &str,
+                _t: &str,
+                _s: Option<&str>,
+            ) -> Result<SegmentOutcome, AppError> {
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    return Err(AppError::NetworkError("offline".into()));
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok(SegmentOutcome {
+                    translated: text.to_string(),
+                    provider: None,
+                })
+            }
+        }
+        let m1 = mgr.run_job(
+            handle.clone(),
+            Arc::new(FailFirstThenHang(Arc::new(AtomicUsize::new(0)))),
+        );
+        let h = handle.clone();
+        let cancel_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            h.cancel().await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), m1)
+            .await
+            .expect("cancel returns");
+        cancel_task.await.unwrap();
+        let before = handle.snapshot().await;
+        assert_eq!(before.state, JobState::Cancelled);
+        assert_eq!(before.failed, 1);
+        assert_eq!(
+            before.error_reasons.iter().map(|r| r.count).sum::<usize>(),
+            1
+        );
+
+        // 「继续翻译」只补跑剩余 Pending 段，保留的 Failed 段不重跑；
+        // 续跑段再次失败时，失败总数与失败原因桶合计必须一致。
+        assert!(handle.resume().await);
+        mgr.run_job(handle.clone(), Arc::new(FailingAll)).await;
+
+        let after = handle.snapshot().await;
+        assert_eq!(after.failed, 5);
+        assert_eq!(
+            after.error_reasons.iter().map(|r| r.count).sum::<usize>(),
+            after.failed,
+            "失败原因桶合计必须等于失败段总数"
+        );
+    }
+
+    struct FailingAll;
+    #[async_trait::async_trait]
+    impl SegmentTranslator for FailingAll {
+        async fn translate_segment(
+            &self,
+            _text: &str,
+            _t: &str,
+            _s: Option<&str>,
+        ) -> Result<SegmentOutcome, AppError> {
+            Err(AppError::NetworkError("offline".into()))
+        }
     }
 
     #[tokio::test]

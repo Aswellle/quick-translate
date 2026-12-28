@@ -463,11 +463,14 @@ fn open_settings_at(app: &AppHandle, tab: Option<&str>) {
 /// 居中。居中会把工作区甩到屏幕中间，打断用户正在看的右侧内容。
 pub(crate) fn open_manual_translate_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("manual") {
+        // 复用已存在窗口时也重新按当前屏幕工作区校正尺寸与停靠位置：
+        // 用户可能拖动/缩放过窗口、切换了分辨率或 DPI、或把任务栏挪到了别的边。
+        if let Err(e) = place_and_dock_manual_window(&window, true) {
+            tracing::warn!("[workspace] 复用窗口重新停靠失败: {}", e);
+        }
         super::window_util::show_and_focus(&window);
         return;
     }
-
-    let (x, y, w, h) = workspace_placement(app);
 
     let builder = match crate::isolated_webview_dir() {
         Some(dir) => {
@@ -481,16 +484,18 @@ pub(crate) fn open_manual_translate_window(app: &AppHandle) {
     match builder
         .title("QuickTranslate 翻译工作区")
         .additional_browser_args(crate::system::BROWSER_ARGS)
-        .inner_size(w, h)
-        .min_inner_size(
-            crate::system::workspace_geometry::MIN_WIDTH.min(w),
-            crate::system::workspace_geometry::MIN_HEIGHT.min(h),
-        )
-        .position(x, y)
+        .inner_size(520.0, 800.0)
+        // 先隐藏建窗：实测外框/客户区差值（原生标题栏 + DWM 边框）后再精确停靠，
+        // 避免「先按 inner_size 顶满工作区、标题栏再把底边推出屏幕」的跳变与越界
+        .visible(false)
+        .min_inner_size(380.0, 420.0)
         .resizable(true)
         .build()
     {
         Ok(window) => {
+            if let Err(e) = place_and_dock_manual_window(&window, false) {
+                tracing::warn!("[workspace] 新建窗口停靠失败: {}", e);
+            }
             let _ = window.show();
             let _ = window.set_focus();
         }
@@ -500,34 +505,50 @@ pub(crate) fn open_manual_translate_window(app: &AppHandle) {
     }
 }
 
-/// 计算工作区窗口的落点：主显示器工作区 → 贴右边缘。
+/// 按窗口所在显示器（或复用前未移动时的光标所在显示器）的工作区，重算客户区尺寸与外框位置。
 ///
-/// 取不到显示器信息时退回保守的 1920×1080 工作区 —— 宁可位置略偏，
-/// 也不要因为一次查询失败就打不开工作区。
-fn workspace_placement(app: &AppHandle) -> (f64, f64, f64, f64) {
-    use crate::system::popup_geometry::Rect;
-    use crate::system::workspace_geometry;
+/// `use_cursor_monitor`：复用已存在窗口时优先选光标所在显示器（用户在哪块屏幕操作就在哪块屏幕贴右）；
+/// 新建窗口或 DPI 变化回调里则优先留在窗口当前所在显示器，避免无谓跳屏。
+fn place_and_dock_manual_window<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    use_cursor_monitor: bool,
+) -> Result<(), String> {
+    use crate::system::workspace_geometry as geom;
 
-    let area = app
-        .primary_monitor()
-        .ok()
-        .flatten()
-        .map(|m| {
-            let scale = m.scale_factor();
-            let wa = m.work_area();
-            Rect::new(
-                wa.position.x as f64 / scale,
-                wa.position.y as f64 / scale,
-                wa.size.width as f64 / scale,
-                wa.size.height as f64 / scale,
-            )
-        })
-        .unwrap_or_else(|| Rect::new(0.0, 0.0, 1920.0, 1080.0));
+    // 若窗口处于最大化，先退出最大化，否则 set_size/set_position 会被系统忽略
+    if window.is_maximized().unwrap_or(false) {
+        let _ = window.unmaximize();
+    }
 
-    let (x, y, w, h) = workspace_geometry::place_workspace(area);
+    let (area, scale) = manual_target_work_area(window, use_cursor_monitor);
+    // 用窗口当前的 DPI scale 计算 chrome（逻辑像素），不要用显示器 scale 硬除
+    let win_scale = window.scale_factor().unwrap_or(scale).max(0.1);
+    let (mut chrome_w, mut chrome_h) = (15.0_f64, 37.0_f64);
+    if let (Ok(outer_sz), Ok(inner_sz)) = (window.outer_size(), window.inner_size()) {
+        chrome_w = (outer_sz.width.saturating_sub(inner_sz.width)) as f64 / win_scale;
+        chrome_h = (outer_sz.height.saturating_sub(inner_sz.height)) as f64 / win_scale;
+    }
+    // 隐藏建窗时测得的 chrome 若异常偏小（如 0），回退合理估值
+    if chrome_w < 1.0 {
+        chrome_w = 15.0;
+    }
+    if chrome_h < 1.0 {
+        chrome_h = 37.0;
+    }
+
+    let (x, y, w, h) = geom::place_workspace_with_chrome(area, (chrome_w, chrome_h));
+    // 注意：此处不调用 set_min_size —— tao 的 set_min_inner_size 会立即对当前尺寸再执行一次 set_inner_size，
+    // 与紧随其后的 set_size 叠加时可能产生异步尺寸回跳。建窗时已设定合理 min_inner_size(380, 420)。
+    window
+        .set_size(tauri::LogicalSize::new(w, h))
+        .map_err(|e| e.to_string())?;
+    // tao 的 set_position 是异步 SWP_ASYNCWINDOWPOS，但随后 show() 会保证落位；
+    // 这里再做一次外框实测微调，消除尺寸取整带来的右/下边缘偏差
+    let _ = window.set_position(tauri::LogicalPosition::new(x, y));
+
     tracing::info!(
         event = "workspace_placed",
-        "[workspace] 工作区 ({:.0},{:.0}) {:.0}x{:.0}，面板 ({:.0},{:.0}) {:.0}x{:.0}",
+        "[workspace] 工作区 ({:.0},{:.0}) {:.0}x{:.0}，外框 ({:.0},{:.0}) 客户区 {:.0}x{:.0} chrome=({:.1},{:.1})",
         area.x,
         area.y,
         area.width,
@@ -535,9 +556,67 @@ fn workspace_placement(app: &AppHandle) -> (f64, f64, f64, f64) {
         x,
         y,
         w,
-        h
+        h,
+        chrome_w,
+        chrome_h
     );
-    (x, y, w, h)
+    Ok(())
+}
+
+/// 供窗口事件（DPI 缩放比变化）调用：窗口所在屏或工作区变化后重新贴右停靠。
+pub(crate) fn redock_manual_window<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
+    if let Err(e) = place_and_dock_manual_window(window, false) {
+        tracing::warn!("[workspace] DPI 变化重新停靠失败: {}", e);
+    }
+}
+
+fn manual_target_work_area<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    use_cursor_monitor: bool,
+) -> (crate::system::popup_geometry::Rect, f64) {
+    use crate::system::popup_geometry::Rect;
+
+    let to_rect = |m: &tauri::Monitor| {
+        let scale = m.scale_factor().max(0.1);
+        let wa = m.work_area();
+        (
+            Rect::new(
+                wa.position.x as f64 / scale,
+                wa.position.y as f64 / scale,
+                wa.size.width as f64 / scale,
+                wa.size.height as f64 / scale,
+            ),
+            scale,
+        )
+    };
+
+    let app = window.app_handle();
+    // 光标所在显示器优先：get_cursor_position() 返回物理像素
+    if use_cursor_monitor {
+        let (cx, cy) = crate::system::clipboard::get_cursor_position();
+        if let Ok(monitors) = app.available_monitors() {
+            if let Some(m) = monitors.iter().find(|m| {
+                let pos = m.position();
+                let size = m.size();
+                (cx >= pos.x as f64)
+                    && (cx < (pos.x + size.width as i32) as f64)
+                    && (cy >= pos.y as f64)
+                    && (cy < (pos.y + size.height as i32) as f64)
+            }) {
+                return to_rect(m);
+            }
+        }
+    }
+
+    if let Ok(Some(m)) = window.current_monitor() {
+        return to_rect(&m);
+    }
+
+    app.primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| to_rect(&m))
+        .unwrap_or_else(|| (Rect::new(0.0, 0.0, 1920.0, 1080.0), 1.0))
 }
 
 fn open_history_window(app: &AppHandle) {

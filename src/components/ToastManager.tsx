@@ -5,7 +5,8 @@
 import { useState, useCallback, useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { ToastItem, type ToastType, type ToastAction } from "./Toast";
-import { translateFilteredText } from "@/lib/commands";
+import { translateFilteredText, dismissToast } from "@/lib/commands";
+import { EVENTS } from "@/lib/constants";
 
 interface ToastEntry {
   id: number;
@@ -13,6 +14,8 @@ interface ToastEntry {
   type: ToastType;
   duration?: number;
   action?: ToastAction;
+  /** 后端下发的跨窗口业务标识：同 key 覆盖旧条目、收到 toast-dismiss 时同步移除 */
+  key?: string;
 }
 
 let _nextId = 1;
@@ -24,17 +27,41 @@ export function toast(message: string, type: ToastType = "info", duration?: numb
   _addToast?.({ message, type, duration });
 }
 
-export function ToastManager() {
+export function ToastManager({
+  positionClassName = "bottom-4",
+}: {
+  /** Toast 栈底部偏移，可按窗口底部操作栏高度上调避免遮挡按钮 */
+  positionClassName?: string;
+} = {}) {
   const [toasts, setToasts] = useState<ToastEntry[]>([]);
 
   const addToast = useCallback((entry: Omit<ToastEntry, "id">) => {
     const id = _nextId++;
-    setToasts((prev) => [...prev.slice(-4), { ...entry, id }]); // 最多同时显示 5 条
+    setToasts((prev) => {
+      // 带业务 key 的通知（如敏感拦截「仍然翻译」）对应后端单份状态：
+      // 重复触发只替换同 key 旧条目，不在各窗口越堆越多。
+      const rest = entry.key ? prev.filter((t) => t.key !== entry.key) : prev;
+      return [...rest.slice(-4), { ...entry, id }]; // 最多同时显示 5 条
+    });
   }, []);
 
   const removeToast = useCallback((id: number) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
+
+  // 用户显式关闭或点击动作时：本窗口立即收起；共享 key 的通知同时通知
+  // 其它窗口同步移除，避免在其它窗口留下「点了已失效」的僵尸提示。
+  const dismissEntry = useCallback(
+    (id: number, key?: string) => {
+      removeToast(id);
+      if (key) {
+        dismissToast(key).catch((err) => {
+          console.error("[ToastManager] 同步关闭通知失败:", err);
+        });
+      }
+    },
+    [removeToast]
+  );
 
   // Toast 动作分发：目前唯一动作是敏感过滤拦截后的「仍然翻译」。
   // 只把**用户点击**这一件事转成后端命令调用 —— 命令本身消费的是
@@ -70,13 +97,14 @@ export function ToastManager() {
       kind: string;
       duration?: number;
       action?: ToastAction;
+      key?: string;
     }>("toast", (event) => {
-      const { message, kind, duration, action } = event.payload;
+      const { message, kind, duration, action, key } = event.payload;
       const validTypes: ToastType[] = ["error", "success", "warning", "info"];
       const type: ToastType = validTypes.includes(kind as ToastType)
         ? (kind as ToastType)
         : "info";
-      addToast({ message, type, duration, action });
+      addToast({ message, type, duration, action, key });
     }).then((fn) => {
       if (cancelled) fn();
       else unlisten = fn;
@@ -88,13 +116,33 @@ export function ToastManager() {
     };
   }, [addToast]);
 
+  // 跨窗口同步关闭（后端在任一窗口点掉共享通知，或拦截暂存被消费/作废时广播）
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+
+    listen<{ key: string }>(EVENTS.TOAST_DISMISS, (event) => {
+      const key = event.payload?.key;
+      if (!key) return;
+      setToasts((prev) => prev.filter((t) => t.key !== key));
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
   // live region 必须常驻挂载：与首条内容同帧插入的区域读屏不可靠播报
   // （live region 的规则是「节点先存在，内容后变化」—— 此前空队列时
   // return null，第一条 toast 常被漏播）。error 条目自带 role="alert"，
   // 按规范以 assertive 播报，不被 polite 的空闲队列拖延。
   return (
     <div
-      className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 flex flex-col gap-2 items-center pointer-events-none"
+      className={`fixed ${positionClassName} left-1/2 -translate-x-1/2 z-50 flex flex-col gap-2 items-center pointer-events-none`}
       aria-live="polite"
     >
       {toasts.map((t) => (
@@ -106,7 +154,7 @@ export function ToastManager() {
           duration={t.duration}
           action={t.action}
           onAction={handleAction}
-          onClose={removeToast}
+          onClose={(id) => dismissEntry(id, t.key)}
           role={t.type === "error" ? "alert" : undefined}
         />
       ))}

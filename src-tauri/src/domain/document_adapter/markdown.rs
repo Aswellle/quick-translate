@@ -229,7 +229,7 @@ fn extract(source: &str) -> Result<Extracted, AdapterError> {
     if skipped_frontmatter > 0 {
         warnings.push(DocumentWarning::new(
             "markdown_frontmatter_preserved",
-            "Frontmatter 元数据保持原样，不参与翻译",
+            "文档开头的元数据（标题、标签等配置块）保持原样，不参与翻译",
         ));
     }
     if skipped_image > 0 {

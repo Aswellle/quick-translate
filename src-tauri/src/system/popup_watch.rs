@@ -86,15 +86,67 @@ fn foreground_window() -> isize {
     0
 }
 
+/// 被动态下用于识别「浮窗自身短暂持焦」的标识。
+///
+/// Windows：`GetForegroundWindow` 是窗口句柄粒度，隐藏态浮窗 `show()` 后
+/// 系统会让浮窗自己短暂持有前台约 100ms 再退回原窗口 —— 只有 HWND 能精确
+/// 认出这段抖动。macOS 前台标识是进程 pid，被动态 `focusable(false)` 不会
+/// 改变 NSWorkspace 最前应用；若把本进程 pid 豁免掉，用户在浮窗显示期间
+/// 切回设置窗口反而不会关。因此非 Windows 平台返回 `None`。
+#[cfg(target_os = "windows")]
+fn passive_popup_self(app: &AppHandle) -> Option<isize> {
+    popup_identity(app)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn passive_popup_self(_app: &AppHandle) -> Option<isize> {
+    None
+}
+
 /// 是否应因「用户切走了」而关闭浮窗。
 ///
 /// 抽成纯函数：Win32 那半边在单元测试里跑不起来，但这套判定可以 ——
 /// 而判错的代价是浮窗莫名其妙消失，或者永远不消失。
 ///
 /// `foreground == 0`（查询失败）时**不关**：查询失败是本地问题，
-/// 不该让用户的浮窗凭空消失。
-fn should_close(foreground: isize, baseline: isize) -> bool {
-    foreground != 0 && baseline != 0 && foreground != baseline
+/// 不该让用户的浮窗凭空消失。`foreground` 命中 `popup`（浮窗自己短暂
+/// 持有前台）时同样不关 —— 与交互态 `should_close_interactive` 对称。
+fn should_close(foreground: isize, baseline: isize, popup: Option<isize>) -> bool {
+    if foreground == 0 || baseline == 0 {
+        return false;
+    }
+    if matches!(popup, Some(p) if p != 0 && foreground == p) {
+        return false;
+    }
+    foreground != baseline
+}
+
+/// `begin()` 采样到的瞬时前台能否直接作为基线。
+///
+/// 若 `begin` 恰好落在 `show()` 引发的自激活窗口内，`sampled` 就是浮窗
+/// 自己的句柄 —— 把它记为基线会让下一次轮询看到「前台退回原窗口」时误判
+/// 用户已切走。此时返回 0 表示基线暂缺，由下一次非浮窗前台补齐。
+fn baseline_at_begin(sampled: isize, popup: Option<isize>) -> isize {
+    if sampled == 0 || matches!(popup, Some(p) if p != 0 && sampled == p) {
+        0
+    } else {
+        sampled
+    }
+}
+
+/// 被动态单轮轮询的纯函数决策：返回 `(下一轮基线, 是否关闭)`。
+///
+/// 顺序与实机时间线对应：原窗口 →（show 后 ~90ms）浮窗自己 →（~190ms）
+/// 退回原窗口。命中浮窗自己时不关、基线不变；基线暂缺（0）时吸收第一个
+/// 非浮窗前台作为基线，本轮不关；基线就绪后按 `should_close` 判定。
+fn passive_poll_decision(current: isize, baseline: isize, popup: Option<isize>) -> (isize, bool) {
+    if current == 0 || matches!(popup, Some(p) if p != 0 && current == p) {
+        return (baseline, false);
+    }
+    if baseline == 0 {
+        return (current, false);
+    }
+    (baseline, should_close(current, baseline, popup))
 }
 
 /// 交互态判定：浮窗自己持有前台时**绝不**关 —— 用户刚点完浮窗正准备
@@ -271,13 +323,21 @@ impl PopupWatch {
                     w.stop();
                     hide_popup_now(&app);
                 }
-            } else if should_close(current, w.baseline.load(Ordering::SeqCst)) {
-                tracing::info!(
-                    event = "popup_closed_by_foreground_change",
-                    "[popup_watch] 用户已切走，关闭被动态浮窗"
-                );
-                w.stop();
-                hide_popup_now(&app);
+            } else {
+                let popup = passive_popup_self(&app);
+                let baseline = w.baseline.load(Ordering::SeqCst);
+                let (next_baseline, close) = passive_poll_decision(current, baseline, popup);
+                if next_baseline != baseline {
+                    w.baseline.store(next_baseline, Ordering::SeqCst);
+                }
+                if close {
+                    tracing::info!(
+                        event = "popup_closed_by_foreground_change",
+                        "[popup_watch] 用户已切走，关闭被动态浮窗"
+                    );
+                    w.stop();
+                    hide_popup_now(&app);
+                }
             }
         });
 
@@ -287,8 +347,12 @@ impl PopupWatch {
     /// 浮窗以被动方式显示之后调用：记录当前前台窗口作为基线。
     ///
     /// **必须在窗口显示之后调用** —— 基线要反映「浮窗出现时用户正在用谁」。
-    pub fn begin(&self) {
-        self.baseline.store(foreground_window(), Ordering::SeqCst);
+    /// 若此刻前台是浮窗自己（`show()` 后短暂自激活）或查询失败，基线暂记 0，
+    /// 由轮询线程吸收第一个非浮窗前台补齐，绝不把浮窗句柄记成基线。
+    pub fn begin(&self, app: &AppHandle) {
+        let sampled = foreground_window();
+        let baseline = baseline_at_begin(sampled, passive_popup_self(app));
+        self.baseline.store(baseline, Ordering::SeqCst);
         self.interactive.store(false, Ordering::SeqCst);
         self.ever_held_foreground.store(false, Ordering::SeqCst);
         self.watching.store(true, Ordering::SeqCst);
@@ -328,13 +392,16 @@ mod tests {
 
     #[test]
     fn closing_when_the_foreground_window_changes() {
-        assert!(should_close(1234, 5678), "前台换了 → 用户切走，应关闭");
+        assert!(
+            should_close(1234, 5678, Some(777)),
+            "前台换了 → 用户切走，应关闭"
+        );
     }
 
     #[test]
     fn staying_open_while_the_foreground_is_unchanged() {
         assert!(
-            !should_close(1234, 1234),
+            !should_close(1234, 1234, Some(777)),
             "前台没变 → 用户还在原处，不该关闭"
         );
     }
@@ -342,22 +409,86 @@ mod tests {
     /// 查询失败（返回 0）时绝不能关闭 —— 那会让浮窗凭空消失
     #[test]
     fn a_failed_query_never_closes_the_popup() {
-        assert!(!should_close(0, 1234), "查询失败不该被当成「用户切走了」");
+        assert!(
+            !should_close(0, 1234, Some(777)),
+            "查询失败不该被当成「用户切走了」"
+        );
     }
 
     /// 基线为 0（显示时就没查到前台窗口）时同样不关
     #[test]
     fn a_zero_baseline_never_closes_the_popup() {
-        assert!(!should_close(1234, 0), "没有基线就无法判断，宁可不关");
-        assert!(!should_close(0, 0));
+        assert!(
+            !should_close(1234, 0, Some(777)),
+            "没有基线就无法判断，宁可不关"
+        );
+        assert!(!should_close(0, 0, Some(777)));
     }
 
     /// 本应用为前台时显示浮窗（baseline = 本进程 pid），切到别的应用后
     /// 必须正常关闭 —— 这是 QT-038 的核心回归。
     #[test]
     fn own_app_baseline_closes_after_switching_away() {
-        assert!(!should_close(777, 777), "仍在原应用 → 不关");
-        assert!(should_close(999, 777), "切到别的应用 → 关");
+        assert!(!should_close(777, 777, None), "仍在原应用 → 不关");
+        assert!(should_close(999, 777, None), "切到别的应用 → 关");
+    }
+
+    // ── 被动态浮窗自激活抖动豁免（show 后 ~100ms 持焦）─────────────────
+
+    #[test]
+    fn passive_popup_itself_in_foreground_never_closes() {
+        assert!(
+            !should_close(777, 1234, Some(777)),
+            "被动态浮窗自己短暂持焦 ≠ 用户切走，绝不能关闭"
+        );
+        assert!(
+            !should_close(777, 777, Some(777)),
+            "浮窗句柄绝不当基线豁免失效的对象"
+        );
+    }
+
+    #[test]
+    fn begin_never_stores_popup_window_as_baseline() {
+        assert_eq!(baseline_at_begin(777, Some(777)), 0, "浮窗句柄不能当基线");
+        assert_eq!(baseline_at_begin(0, Some(777)), 0, "查询失败时基线记 0");
+        assert_eq!(
+            baseline_at_begin(1234, Some(777)),
+            1234,
+            "正常外部前台照常记为基线"
+        );
+    }
+
+    #[test]
+    fn passive_timeline_show_flutter_before_begin_survives_and_closes_on_real_switch() {
+        // begin() 恰落在自激活窗口（采样到浮窗自己）→ 基线暂缺
+        let mut baseline = baseline_at_begin(777, Some(777));
+        // 下一次轮询：前台退回原窗口 1234 → 只补基线，不关
+        let (b, close) = passive_poll_decision(1234, baseline, Some(777));
+        baseline = b;
+        assert!(!close, "自激活后退回原窗口不能关");
+        assert_eq!(baseline, 1234);
+        // 再一轮：仍在原窗口 → 不关
+        assert_eq!(
+            passive_poll_decision(1234, baseline, Some(777)),
+            (1234, false)
+        );
+        // 用户真切到别的窗口 9999 → 关
+        assert_eq!(
+            passive_poll_decision(9999, baseline, Some(777)),
+            (1234, true)
+        );
+    }
+
+    #[test]
+    fn passive_timeline_poll_lands_on_flutter_after_begin_survives() {
+        // begin() 记在自激活前（baseline=1234），自由相位轮询撞上 92ms 自激活
+        let baseline = baseline_at_begin(1234, Some(777));
+        let (b1, close1) = passive_poll_decision(777, baseline, Some(777));
+        assert!(!close1, "自由相位轮询撞上自激活不能关");
+        assert_eq!(b1, 1234, "浮窗自己不会污染基线");
+        let (b2, close2) = passive_poll_decision(1234, b1, Some(777));
+        assert!(!close2, "退回原窗口也不能关");
+        assert_eq!(b2, 1234);
     }
 
     #[test]

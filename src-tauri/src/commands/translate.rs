@@ -395,6 +395,41 @@ pub async fn validate_provider(
         .await
 }
 
+/// 用候选凭证临时验证指定翻译源，不写入配置、不切换默认源、不影响熔断状态。
+///
+/// 首次向导在验证通过前绝不能持久化密钥或改默认源：否则假密钥一旦验证
+/// 失败就已经污染了用户正在使用的配置。缺失的凭证字段按空串处理。
+#[tauri::command]
+pub async fn validate_provider_with_credentials(
+    state: State<'_, AppState>,
+    provider_id: String,
+    credentials: std::collections::HashMap<String, String>,
+) -> Result<bool, AppError> {
+    // 只接受 CREDENTIAL_KEYS 声明过的凭证键名，拒绝任意键注入
+    let allowed: &[&str] = crate::domain::translator::CREDENTIAL_KEYS
+        .iter()
+        .find(|(id, _)| *id == provider_id)
+        .map(|(_, keys)| *keys)
+        .ok_or_else(|| AppError::ConfigError(format!("未知翻译源: {}", provider_id)))?;
+
+    let mut filtered = std::collections::HashMap::new();
+    for key in allowed {
+        if let Some(val) = credentials.get(*key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && !crate::domain::config::is_masked_credential(key, trimmed) {
+                filtered.insert((*key).to_string(), trimmed.to_string());
+            }
+        }
+    }
+
+    let provider = crate::domain::translator::build_provider(
+        &provider_id,
+        &filtered,
+        state.http_client.clone(),
+    )?;
+    provider.validate_credentials().await
+}
+
 /// 枚举调试名 → 前端契约的 snake_case。
 ///
 /// `ProviderStatus.health_state` / `last_error_class` 的前端契约是小写
@@ -645,5 +680,103 @@ mod tests {
             Some("normal again")
         );
         rig.teardown().await;
+    }
+}
+
+#[cfg(test)]
+mod credential_validation_ipc_tests {
+    use serde_json::{json, Value};
+    use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
+
+    #[test]
+    fn validate_with_credentials_uses_temp_instance_without_touching_config() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let rig = rt.block_on(crate::test_support::build_ephemeral_rig());
+        let state = rig.state.clone();
+
+        rt.block_on(async {
+            let mut cfg = state.config.write().await;
+            cfg.set("deepl_api_key", "saved-key-1234").await.unwrap();
+            cfg.set("provider", "google").await.unwrap();
+        });
+
+        let app = mock_builder()
+            .manage(state.clone())
+            .invoke_handler(tauri::generate_handler![
+                crate::commands::translate::validate_provider_with_credentials,
+                crate::commands::config::get_config,
+            ])
+            .build(mock_context(noop_assets()))
+            .expect("build mock app");
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("build mock webview");
+
+        let call_cmd = |cmd: &str, args: Value| {
+            let url = if cfg!(windows) {
+                "http://tauri.localhost"
+            } else {
+                "tauri://localhost"
+            };
+            get_ipc_response(
+                &webview,
+                tauri::webview::InvokeRequest {
+                    cmd: cmd.to_string(),
+                    callback: tauri::ipc::CallbackFn(0),
+                    error: tauri::ipc::CallbackFn(1),
+                    url: url.parse().unwrap(),
+                    body: tauri::ipc::InvokeBody::Json(args),
+                    headers: Default::default(),
+                    invoke_key: INVOKE_KEY.to_string(),
+                },
+            )
+            .map(|b| b.deserialize::<Value>().unwrap())
+        };
+        let call = |args: Value| call_cmd("validate_provider_with_credentials", args);
+
+        // camelCase 参数映射正确（snake_case provider_id 应报参数缺失）
+        assert!(call(json!({ "provider_id": "deepl", "credentials": {} })).is_err());
+
+        // 空凭证 -> false，且绝不回退到已保存的 Key 去发请求（否则真实 Key 非空会走网络）
+        assert_eq!(
+            call(json!({ "providerId": "deepl", "credentials": { "deepl_api_key": "" } })).unwrap(),
+            json!(false)
+        );
+        // 掩码值不当作真实 Key 发送 -> 同样判空返回 false（即便含尾部 1234）
+        assert_eq!(
+            call(
+                json!({ "providerId": "deepl", "credentials": { "deepl_api_key": "********1234" } })
+            )
+            .unwrap(),
+            json!(false)
+        );
+        // 未知 provider 拒绝并返回 CONFIG_ERROR
+        let e = call(json!({ "providerId": "nope", "credentials": {} }))
+            .expect_err("未知翻译源必须报错");
+        assert_eq!(e.get("code").and_then(Value::as_str), Some("CONFIG_ERROR"));
+
+        // 配置未被修改：get_config 返回的 deepl_api_key 仍是已保存 Key 的掩码
+        let masked_cfg = call_cmd("get_config", json!({})).unwrap();
+        let deepl_masked = masked_cfg
+            .get("deepl_api_key")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(
+            deepl_masked.ends_with("1234") && deepl_masked.contains('*'),
+            "已保存 Key 不应被覆盖: {deepl_masked}"
+        );
+        assert_eq!(
+            masked_cfg.get("provider").and_then(Value::as_str),
+            Some("google")
+        );
+
+        drop(webview);
+        drop(app);
+        rt.block_on(async { rig.teardown().await });
     }
 }

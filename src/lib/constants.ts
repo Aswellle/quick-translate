@@ -8,6 +8,8 @@ export const EVENTS = {
   HISTORY_CHANGED: "history-changed",
   /** 文稿任务进度/终态；payload 携带 job_id 与 revision，前端丢弃过时事件 */
   DOCUMENT_PROGRESS: "document-progress",
+  /** 跨窗口同步收起共享业务 Toast；payload 为 { key: string } */
+  TOAST_DISMISS: "toast-dismiss",
 } as const;
 
 export const SUPPORTED_LANGUAGES = [
@@ -154,36 +156,36 @@ export const PROVIDER_LABELS: Record<string, string> = {
 };
 
 export const ERROR_MESSAGES: Record<string, string> = {
-  EMPTY_TEXT:          "未检测到选中文本",
-  NON_TEXT_CONTENT:    "仅支持文本翻译",
-  SAME_LANGUAGE:       "源语言与目标语言相同",
-  SENSITIVE_CONTENT_BLOCKED: "内容疑似包含密钥、令牌或鉴权头等敏感信息，未发送到翻译服务",
-  NETWORK_ERROR:       "网络连接失败，请检查网络设置",
-  AUTH_ERROR:          "API Key 无效，请在设置中检查",
-  RATE_LIMIT:          "请求频率过高，请稍后重试",
-  QUOTA_EXHAUSTED:     "翻译额度已用尽",
+  EMPTY_TEXT:          "请先输入要翻译的内容",
+  NON_TEXT_CONTENT:    "暂只支持翻译文字内容",
+  SAME_LANGUAGE:       "源语言与目标语言相同，无需翻译",
+  SENSITIVE_CONTENT_BLOCKED: "内容可能包含密码、密钥等敏感信息，未发送到翻译服务",
+  NETWORK_ERROR:       "网络连接失败，请检查网络后重试",
+  AUTH_ERROR:          "翻译服务密钥无效，请到「设置 → 翻译源」检查",
+  RATE_LIMIT:          "请求过于频繁，请稍后再试",
+  QUOTA_EXHAUSTED:     "当前翻译服务的免费额度已用完，请更换翻译源或稍后再试",
   TIMEOUT:             "翻译超时，请重试",
-  PROVIDER_REJECTED:   "翻译服务不支持该内容或语言",
+  PROVIDER_REJECTED:   "翻译服务暂不支持这段内容或语言组合",
   // 计划第 31 节：不要把 DeepL timeout / Tencent 429 / Baidu 503 这类
   // 内部细节丢给普通用户。用户只需知道"暂时连不上、会自己恢复"。
-  ALL_PROVIDERS_FAILED:"暂时无法连接翻译服务，恢复网络后会自动继续工作",
-  CLIPBOARD_ERROR:     "剪贴板操作失败",
-  DATABASE_ERROR:      "数据存储错误",
-  CONFIG_ERROR:        "配置错误",
+  ALL_PROVIDERS_FAILED:"暂时无法连接翻译服务，请检查网络后重试",
+  CLIPBOARD_ERROR:     "无法读取剪贴板，请重试",
+  DATABASE_ERROR:      "读写本地数据失败，请重启应用后重试",
+  CONFIG_ERROR:        "操作未能完成，请重试",
   // 后端导入失败的具体原因（格式不支持、文件过大、扫描件无文本层等）
   // 会随 message 一并下发，工作区优先展示它；这里是缺失时的兜底文案。
-  DOCUMENT_IMPORT_FAILED: "无法导入文档，请确认文件格式与大小后重试",
-  DOCUMENT_EXPORT_FAILED: "无法导出文档，请确认原文件未被占用且字体/格式受支持",
-  CONFIG_SIDE_EFFECT_FAILED: "设置已保存，但部分项未能生效，请重试",
+  DOCUMENT_IMPORT_FAILED: "无法导入文档，请确认文件格式正确且不超过 32 MB",
+  DOCUMENT_EXPORT_FAILED: "无法保存文件，请检查保存位置是否可写、文件是否正被其他程序打开",
+  CONFIG_SIDE_EFFECT_FAILED: "设置已保存，但部分项目未生效，请重试",
   // 计划第 52 节：error code ≠ user message。以下错误码原先缺席，
   // 会把 Rust 的 to_string() 原样漏进浮窗/设置面板。
-  STORAGE_UNAVAILABLE: "本地存储暂不可用，历史记录功能已降级",
-  DB_MIGRATION_FAILED: "数据存储需要修复，请重启应用",
+  STORAGE_UNAVAILABLE: "本地历史记录暂时无法使用，翻译功能不受影响",
+  DB_MIGRATION_FAILED: "本地数据需要修复，请重启应用",
   WINDOW_ERROR:        "窗口操作失败，请重试",
-  CRYPTO_ERROR:        "本地数据解密失败，请重新配置凭证",
-  SERDE_ERROR:         "内部数据异常，请重试",
-  CONNECT_ERROR:       "无法连接翻译服务器，请检查网络",
-  PROTOCOL_ERROR:      "翻译服务响应异常，请稍后重试",
+  CRYPTO_ERROR:        "已保存的密钥无法读取，请到「设置 → 翻译源」重新输入",
+  SERDE_ERROR:         "数据读取异常，请重试",
+  CONNECT_ERROR:       "无法连接翻译服务，请检查网络",
+  PROTOCOL_ERROR:      "翻译服务暂时异常，请稍后重试",
   UNKNOWN:             "翻译失败，请重试",
 };
 

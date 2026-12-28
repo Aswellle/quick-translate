@@ -76,26 +76,46 @@ pub fn run() {
         // QuickTranslate 是系统托盘应用，窗口仅是辅助 UI，不应控制进程生命周期。
         // on_window_close_requested 返回 false 阻止关闭，改为 hide()。
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let label = window.label();
-                if label == "onboarding" {
-                    // 向导窗口关闭时，确保 popup 窗口存在（首次启动时 popup 可能从未被创建）
-                    // ensure_popup_window 已调用 show()，无需再次 show/focus
-                    tracing::info!("[on_window_event] onboarding 关闭，开始 ensure_popup_window");
-                    let app_h = window.app_handle();
-                    system::translation_flow::ensure_popup_window(app_h);
-                    let _ = window.close();
-                    tracing::info!("[on_window_event] onboarding 已关闭，popup 应该可见");
-                } else {
-                    // popup 窗口正常关闭（由 hide_popup command 控制），
-                    // settings/history 窗口 × 按钮 → 隐藏而非销毁
-                    tracing::info!(
-                        "[on_window_event] {} 窗口 close 请求，prevent_close+hide",
-                        label
-                    );
-                    api.prevent_close();
-                    let _ = window.hide();
+            match event {
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    let label = window.label();
+                    if label == "onboarding" {
+                        // 向导窗口关闭时预创建 popup 窗口句柄（保持隐藏，后续翻译时再显示）
+                        tracing::info!("[on_window_event] onboarding 关闭，准备隐藏态 popup 窗口");
+                        let app_h = window.app_handle();
+                        system::translation_flow::ensure_popup_window(app_h);
+                        let _ = window.close();
+                        tracing::info!("[on_window_event] onboarding 已关闭");
+                    } else {
+                        // popup 窗口正常关闭（由 hide_popup command 控制），
+                        // settings/history 窗口 × 按钮 → 隐藏而非销毁
+                        tracing::info!(
+                            "[on_window_event] {} 窗口 close 请求，prevent_close+hide",
+                            label
+                        );
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
                 }
+                tauri::WindowEvent::ScaleFactorChanged { .. } if window.label() == "manual" => {
+                    // 跨 DPI 显示器拖动或系统缩放变化：若窗口当前可见则重新按工作区贴右，
+                    // 防止沿用旧显示器像素尺寸导致高度超出新工作区、底部压到任务栏。
+                    if window.is_visible().unwrap_or(false) {
+                        if let Some(wv) = window.app_handle().get_webview_window("manual") {
+                            system::tray::redock_manual_window(&wv);
+                        }
+                    }
+                }
+                tauri::WindowEvent::Moved(pos) if window.label() == "popup" => {
+                    // Windows 模态拖拽吞掉 WebView mouseup，纯拖拽无法依赖前端
+                    // 上报；统一在 Moved 里捕获用户拖动（程序性 set_position 已排除）
+                    let scale = window.scale_factor().unwrap_or(1.0);
+                    system::popup_geometry::on_window_moved((
+                        pos.x as f64 / scale,
+                        pos.y as f64 / scale,
+                    ));
+                }
+                _ => {}
             }
         })
         .setup(|app| {
@@ -376,10 +396,12 @@ pub fn run() {
             commands::translate::list_providers,
             commands::translate::get_provider_status,
             commands::translate::validate_provider,
+            commands::translate::validate_provider_with_credentials,
             commands::config::get_config,
             commands::config::get_credential_recovery_needed,
             commands::config::set_config,
             commands::config::set_config_batch,
+            commands::config::clear_provider_credentials,
             commands::history::query_history,
             commands::history::count_history,
             commands::history::get_history_filter_options,
@@ -402,6 +424,7 @@ pub fn run() {
             commands::system::resize_popup,
             commands::system::get_app_version,
             commands::system::notify_toast,
+            commands::system::dismiss_toast,
             commands::system::get_autostart,
             commands::system::set_autostart,
             commands::system::check_onboarding,

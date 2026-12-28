@@ -150,6 +150,8 @@ fn build_popup_window(
             WebviewWindowBuilder::new(app, POPUP_LABEL, WebviewUrl::App("index.html#popup".into()))
         }
     };
+    // 建窗初始位置属于程序性定位，不能被 WindowEvent::Moved 误记为用户拖拽
+    popup_geometry::note_programmatic_position(position.0, position.1);
     let window = builder
         .title("QuickTranslate")
         .additional_browser_args(crate::system::BROWSER_ARGS)
@@ -179,27 +181,22 @@ fn build_popup_window(
     Ok(window)
 }
 
-/// 确保 popup 浮窗已创建（onboarding 关闭后调用，此时 popup 可能从未被创建）
+/// 确保 popup 浮窗已预创建且处于隐藏状态（onboarding 关闭后调用）。
+///
+/// 只预创建窗口句柄供后续翻译复用、并让 E2E 能拿到主窗口 target；绝不能
+/// 在无翻译请求时把浮窗显示在屏幕中央——否则用户跳过向导后会看到一个
+/// 空白「等待翻译…」浮窗悬在桌面上。
 pub fn ensure_popup_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(POPUP_LABEL) {
-        // popup 已存在但可能被隐藏，重新显示。
-        // 不 set_focus()：浮窗默认不抢焦点（Phase 8b）。
-        tracing::info!("[ensure_popup] popup 已存在，调用 show()");
-        if !submit_show(|| window.show()) {
-            app.state::<crate::state::AppState>().runtime.report_popup(
-                crate::runtime::ComponentState::Degraded,
-                Some("POPUP_SHOW_FAILED"),
-            );
+        tracing::info!("[ensure_popup] popup 已存在，保持隐藏待命");
+        if let Err(e) = window.hide() {
+            tracing::warn!("[ensure_popup] 隐藏已有浮窗失败: {}", e);
         }
         return;
     }
-    // 不存在，创建新的
-    tracing::info!("[ensure_popup] popup 不存在，创建新窗口");
+    tracing::info!("[ensure_popup] popup 不存在，预创建隐藏浮窗");
     let fallback_pos = compute_popup_position_dpi(app, 400.0, 400.0);
-    // 创建失败必须留痕：这条路径跑在 onboarding 关闭之后，浮窗缺失的
-    // 现场极难重现，静默吞掉 Result 会让排查无从下手（孪生路径
-    // show_popup_loading 是有 error! 的，此处此前独缺）
-    if let Err(e) = build_popup_window(app, (fallback_pos.x, fallback_pos.y), true) {
+    if let Err(e) = build_popup_window(app, (fallback_pos.x, fallback_pos.y), false) {
         tracing::error!("[ensure_popup] 创建浮窗失败: {}", e);
         app.state::<crate::state::AppState>().runtime.report_popup(
             crate::runtime::ComponentState::Degraded,
@@ -259,6 +256,7 @@ pub(crate) async fn show_popup_window(app: &AppHandle, position: &PopupPosition)
 
     if let Some(window) = app.get_webview_window(POPUP_LABEL) {
         tracing::info!("[show_popup_window] 找到 popup，设置位置={:?}", target);
+        popup_geometry::note_programmatic_position(target.0, target.1);
         if let Err(e) = window.set_position(tauri::LogicalPosition::new(target.0, target.1)) {
             // 位置失败不阻断显示：浮窗沿用上一次的位置，仍然可见
             tracing::warn!(
@@ -470,34 +468,68 @@ fn dragged_position_is_visible(app: &AppHandle, pos: (f64, f64)) -> bool {
     areas.is_empty() || popup_geometry::position_on_any_area(pos, &areas)
 }
 
-/// 尺寸变化后按原锚点重新定位。
+/// 尺寸变化后重新定位：沿用拖拽记忆位置（优先），否则按光标锚点。
 ///
-/// 前端量高 → resize_popup → 窗口变高，此时**必须重新定位**：
+/// 前端量高 → resize_popup → 窗口变高，此时**必须重新定位**（或确认仍在
+/// 工作区内）：Loading 160px 变 Result 480px 时，无论按锚点还是拖拽位置，
+/// 都不能让下半截跑到屏幕外。位置优先级与 `show_popup_window` 完全一致。
 ///
-/// ```text
-/// Loading（160px，位置合适）
-///   ↓
-/// Result（480px，位置没动）
-///   ↓
-/// 下半截跑到屏幕外
-/// ```
-///
-/// 返回 false 表示没有可用锚点（浮窗还没因翻译显示过），此时不动作。
+/// 返回 false 表示没有可用位置依据（既无拖拽记忆也无锚点），此时不动作。
 pub(crate) fn reposition_popup(app: &AppHandle, width: f64, height: f64) -> bool {
-    let Some(cursor) = popup_geometry::anchor() else {
-        return false;
-    };
     let Some(window) = app.get_webview_window(POPUP_LABEL) else {
         return false;
     };
 
-    let (scale, _, work_area) = desktop_for(app, cursor);
-    let (x, y) = popup_geometry::place_popup(
-        (cursor.0 / scale, cursor.1 / scale),
-        work_area,
-        (width, height),
-    );
+    let dragged = match popup_geometry::dragged_position() {
+        Some(pos) if dragged_position_is_visible(app, pos) => Some(pos),
+        Some(pos) => {
+            tracing::warn!(
+                event = "popup_dragged_position_off_screen",
+                "[reposition_popup] 拖拽位置 ({}, {}) 已不在任何显示器工作区，回退光标定位",
+                pos.0,
+                pos.1
+            );
+            popup_geometry::forget_dragged();
+            None
+        }
+        None => None,
+    };
 
+    let areas: Vec<popup_geometry::Rect> = app
+        .available_monitors()
+        .unwrap_or_default()
+        .iter()
+        .map(|m| {
+            let s = m.scale_factor();
+            let wa = m.work_area();
+            popup_geometry::Rect::new(
+                wa.position.x as f64 / s,
+                wa.position.y as f64 / s,
+                wa.size.width as f64 / s,
+                wa.size.height as f64 / s,
+            )
+        })
+        .collect();
+
+    let (cursor_logical, cursor_area) = match popup_geometry::anchor() {
+        Some(cursor) => {
+            let (scale, _, work_area) = desktop_for(app, cursor);
+            (Some((cursor.0 / scale, cursor.1 / scale)), Some(work_area))
+        }
+        None => (None, None),
+    };
+
+    let Some((x, y)) = popup_geometry::reposition_target(
+        dragged,
+        cursor_logical,
+        cursor_area,
+        &areas,
+        (width, height),
+    ) else {
+        return false;
+    };
+
+    popup_geometry::note_programmatic_position(x, y);
     if let Err(e) = window.set_position(tauri::LogicalPosition::new(x, y)) {
         tracing::warn!("[reposition_popup] 重新定位失败: {}", e);
         return false;

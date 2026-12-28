@@ -367,10 +367,13 @@ pub async fn execute_at_position(app: &AppHandle, cursor_x: f64, cursor_y: f64, 
     }
 
     // 通过过滤、即将实际发起 —— 记为「上一次翻译」，供快捷键重试。
+    // 这次正常复制同时作废了之前的暂存拦截（下方 supersede 清空），
+    // 必须把各窗口残留的「仍然翻译」提示一并收掉，否则点了只会提示已失效。
     coordinator.remember_text(&text);
 
     // 先开新一代：上一代的任务被就地 abort，其迟到结果也会因 id 不匹配被丢弃
     let id = coordinator.supersede();
+    crate::commands::system::emit_toast_dismiss(app, crate::types::SENSITIVE_FILTER_TOAST_KEY);
     dispatch_at_position(app, &state, id, cursor_x, cursor_y, text).await;
 }
 
@@ -385,9 +388,17 @@ pub async fn translate_filtered_text(app: &AppHandle) -> bool {
     let state = app.state::<AppState>();
     let coordinator = state.coordinator.clone();
 
-    let Some((text, (cursor_x, cursor_y))) = coordinator.take_filtered() else {
+    let Some((text, _)) = coordinator.take_filtered() else {
         return false;
     };
+    // 定位用用户点击「仍然翻译」时的当前光标位置，而不是剪贴板被拦截那一刻
+    // 缓存的旧光标坐标 —— 拦截后用户往往已把鼠标移到别的窗口/位置，
+    // 按旧坐标会把浮窗弹在离用户视线很远的地方（甚至屏幕角落）。
+    let (cursor_x, cursor_y) = crate::system::clipboard::get_cursor_position();
+    // 暂存已被本路径取走（单次消费），通知其它仍展示同 key 提示的窗口收起，
+    // 避免用户稍后点到残留副本只得到「已失效」。点「仍然翻译」的那一侧窗口
+    // 自己已经关闭提示，再收一次幂等无害。
+    crate::commands::system::emit_toast_dismiss(app, crate::types::SENSITIVE_FILTER_TOAST_KEY);
 
     // 手动覆盖就是一次正常翻译：开新代、走同一套 show/loading/结果闸门。
     // 过滤开关在此**不生效** —— 用户已显式授权发送这段内容。
@@ -451,7 +462,7 @@ async fn dispatch_at_position(
         ShowCommit::Committed => {
             // 浮窗已显示才记录基线：被动态的关闭看守要拿「浮窗出现时用户
             // 正在用谁」当参照物（Phase 8b）
-            state.popup_watch.begin();
+            state.popup_watch.begin(app);
             state
                 .runtime
                 .report_popup(crate::runtime::ComponentState::Healthy, None);

@@ -91,11 +91,11 @@ function setSelect(container: HTMLElement, index: number, value: string) {
   });
 }
 
-/** 底部主操作按钮：精确匹配「翻译」/「翻译中…」/「分段翻译」/「处理中…」。
+/** 底部主操作按钮：精确匹配「翻译」/「翻译中…」/「分段翻译」/「正在准备…」。
  *  不能只用 /翻译$/ —— 顶部两个模式标签「文本翻译」「文稿翻译」也以此结尾。 */
 function submitButton(container: HTMLElement): HTMLButtonElement {
   const btn = Array.from(container.querySelectorAll("footer button")).find((b) =>
-    /^(翻译|翻译中…|分段翻译|处理中…)$/.test((b.textContent ?? "").trim())
+    /^(翻译|翻译中…|分段翻译|正在准备…)$/.test((b.textContent ?? "").trim())
   );
   expect(btn, "底部翻译按钮必须存在").toBeTruthy();
   return btn as HTMLButtonElement;
@@ -166,7 +166,7 @@ describe("ManualTranslateWindow", () => {
     expect(mockedTranslate).toHaveBeenCalledWith("hello", "zh", undefined, undefined, undefined);
     expect(container.textContent).toContain("你好");
     expect(container.textContent).toContain("DeepL");
-    expect(container.textContent).not.toContain("未写入历史与缓存");
+    expect(container.textContent).not.toContain("未保存到历史");
   });
 
   it("开启「不存历史」后翻译请求携带 noHistory=true 并显示徽标，关闭后恢复默认", async () => {
@@ -197,7 +197,7 @@ describe("ManualTranslateWindow", () => {
       submitButton(container).click();
     });
     expect(mockedTranslate).toHaveBeenLastCalledWith("secret", "zh", undefined, undefined, true);
-    expect(container.textContent).toContain("未写入历史与缓存");
+    expect(container.textContent).toContain("未保存到历史");
 
     // 关闭开关后再次翻译：不再传 noHistory，也不贴「未写入」徽标
     act(() => {
@@ -208,7 +208,37 @@ describe("ManualTranslateWindow", () => {
       submitButton(container).click();
     });
     expect(mockedTranslate).toHaveBeenLastCalledWith("normal", "zh", undefined, undefined, undefined);
-    expect(container.textContent).not.toContain("未写入历史与缓存");
+    expect(container.textContent).not.toContain("未保存到历史");
+  });
+
+  it("修改原文或切换目标语言后清掉旧译文，不再展示与当前输入不符的结果", async () => {
+    mockedTranslate.mockResolvedValue({
+      source_text: "Knowledge is power.",
+      translated_text: "知识就是力量。",
+      detected_source_lang: "en",
+      target_lang: "zh",
+      provider: "deepl",
+      duration_ms: 120,
+      truncated: false,
+    });
+    render();
+    setInput(container, "Knowledge is power.");
+    await act(async () => {
+      submitButton(container).click();
+    });
+    expect(container.textContent).toContain("知识就是力量。");
+
+    // 修改原文后旧译文立即清空
+    setInput(container, "Climbing mountains.");
+    expect(container.textContent).not.toContain("知识就是力量。");
+
+    // 重新翻译出结果后切换目标语言，旧语言译文同样清空
+    await act(async () => {
+      submitButton(container).click();
+    });
+    expect(container.textContent).toContain("知识就是力量。");
+    setSelect(container, 1, "en");
+    expect(container.textContent).not.toContain("知识就是力量。");
   });
 
   it("选择显式源语言后随翻译请求下发", async () => {
@@ -237,6 +267,15 @@ describe("ManualTranslateWindow", () => {
       submitButton(container).click();
     });
     expect(mockedTranslate).not.toHaveBeenCalled();
+  });
+
+  it("空输入禁用态主按钮使用中性底色而非整按钮低透明度", () => {
+    render();
+    const btn = submitButton(container);
+    expect(btn.disabled).toBe(true);
+    expect(btn.className).not.toContain("disabled:opacity-40");
+    expect(btn.className).toContain("disabled:bg-[var(--surface-tertiary)]");
+    expect(btn.className).toContain("disabled:text-[var(--text-secondary)]");
   });
 
   /** config-changed 契约回归：窗口 hide 而非销毁、store 只在挂载时加载
@@ -320,7 +359,7 @@ describe("ManualTranslateWindow", () => {
     await act(async () => {
       submitButton(container).click();
     });
-    expect(container.textContent).toContain("超出部分未翻译");
+    expect(container.textContent).toContain("内容较长，仅翻译了前半部分");
   });
 
   it("错误按契约文案展示，不透传上游原始消息", async () => {
@@ -369,7 +408,7 @@ describe("ManualTranslateWindow", () => {
     await act(async () => {
       submitButton(container).click();
     });
-    expect(container.textContent).toContain("疑似敏感内容");
+    expect(container.textContent).toContain("疑似敏感信息");
 
     const confirm = Array.from(container.querySelectorAll("button")).find((b) =>
       /仍要翻译/.test(b.textContent ?? "")
@@ -460,7 +499,7 @@ describe("ManualTranslateWindow", () => {
     );
     expect(swap()!.getAttribute("aria-describedby")).toBe("workspace-swap-hint");
     expect(container.querySelector('[id="workspace-swap-hint"]')!.textContent).toContain(
-      "先指定源语言"
+      "不能交换"
     );
     // 可聚焦但点击无效：语言保持不变
     act(() => {
@@ -509,7 +548,7 @@ describe("ManualTranslateWindow", () => {
     await act(async () => {
       submitButton(container).click();
     });
-    expect(alert().textContent).toContain("API Key");
+    expect(alert().textContent).toContain("翻译服务密钥");
     expect(container.querySelectorAll('[role="status"]').length).toBe(1);
     expect(container.querySelectorAll('[role="alert"]').length).toBe(1);
 
@@ -657,5 +696,19 @@ describe("ManualTranslateWindow", () => {
 
     expect(mockedDiscard).toHaveBeenCalledWith("job-stale");
     expect(container.querySelector("textarea"), "仍停留在文本模式").toBeTruthy();
+  });
+
+  it("超长文本创建分段任务失败时在文本页内联显示错误，不静默留在无反馈状态", async () => {
+    mockedCreateJob.mockRejectedValueOnce({ code: "CONFIG_ERROR", message: "bad" });
+    render();
+    setInput(container, "a".repeat(MANUAL_MAX_CHARS + 10));
+    const btn = submitButton(container);
+    expect(btn.textContent).toContain("分段翻译");
+    await act(async () => {
+      btn.click();
+    });
+    expect(mockedCreateJob).toHaveBeenCalledTimes(1);
+    expect(container.querySelector("textarea"), "失败后仍停留在文本页").toBeTruthy();
+    expect(container.textContent).toContain("操作未能完成，请重试");
   });
 });

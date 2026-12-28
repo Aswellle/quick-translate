@@ -958,7 +958,7 @@ impl DocumentAdapter for XlsxAdapter {
         if !chart_paths.is_empty() {
             warnings.push(DocumentWarning::new(
                 "xlsx_chart_cache_preserved",
-                "图表标题、系列名与分类标签已按图表缓存文字翻译；公式引用与数值缓存保持原样，在 Excel 中刷新或编辑数据后图表标签可能按单元格内容刷新",
+                "图表标题与标签已翻译，公式与数值保持原样；在 Excel 中刷新数据后图表标签可能按单元格内容更新",
             ));
         }
         if !comment_paths.is_empty() || !threaded_comment_paths.is_empty() {

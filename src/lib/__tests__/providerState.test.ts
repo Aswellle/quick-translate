@@ -3,7 +3,12 @@
 // 混淆」）。词表是设置页用户看到的全部健康信息，映射关系必须有契约锁定。
 
 import { describe, expect, it } from "vitest";
-import { providerStateLabel, STATE_TONE_CLASS } from "../providerState";
+import {
+  providerStateLabel,
+  STATE_TONE_CLASS,
+  testConnectionResultFromError,
+  testResultBadge,
+} from "../providerState";
 import type { ProviderStatus } from "../commands";
 
 const status = (over: Partial<ProviderStatus> = {}): ProviderStatus => ({
@@ -84,5 +89,29 @@ describe("STATE_TONE_CLASS", () => {
     for (const tone of ["ok", "warn", "err", "muted"] as const) {
       expect(STATE_TONE_CLASS[tone].length).toBeGreaterThan(0);
     }
+  });
+});
+
+describe("测试连接结果分类与徽标", () => {
+  it("网络不可达、超时、限流、配额异常归为未能连通，不当成凭证无效", () => {
+    for (const code of [
+      "CONNECT_ERROR",
+      "NETWORK_ERROR",
+      "TIMEOUT",
+      "RATE_LIMIT",
+      "QUOTA_EXHAUSTED",
+      "PROTOCOL_ERROR",
+      "ALL_PROVIDERS_FAILED",
+    ]) {
+      expect(testConnectionResultFromError({ code, message: "x" })).toBe("unreachable");
+    }
+    expect(testConnectionResultFromError(new Error("network down"))).toBe("unreachable");
+  });
+
+  it("AUTH_ERROR 与 ok=false 归为无效凭证；三态徽标文案互不混用", () => {
+    expect(testConnectionResultFromError({ code: "AUTH_ERROR" })).toBe("invalid_key");
+    expect(testResultBadge("ok").text).toBe("验证通过");
+    expect(testResultBadge("invalid_key").text).toBe("凭证无效");
+    expect(testResultBadge("unreachable").text).toBe("未能连通");
   });
 });

@@ -4,7 +4,7 @@
 // 覆盖（真实 IPC + 真实 SQLite + 真实 manual 窗口内 React 状态）：
 // - translate_text(noHistory=true) 返回译文但历史表 0 写入；
 // - 随后正常 translate_text（noHistory 省略）写入历史且 source="manual"；
-// - 在真实 UI 勾选「不存历史」→ 翻译 → 出现「未写入历史与缓存」徽标、历史条数不变、
+// - 在真实 UI 勾选「不存历史」→ 翻译 → 出现「未保存到历史」徽标、历史条数不变、
 //   配置中不出现 no_history 键、重挂载后复选框恢复默认关闭；
 // - 合成敏感串经 UI 提交：弹「疑似敏感内容」确认框（未发送），取消后历史不增加；
 //   再提交 → 点「仍要翻译」→ force 放行出译文。
@@ -22,7 +22,7 @@ import {
 const SYNTHETIC_SECRET = "Authorization: Bearer sk-test-1234567890abcdef";
 
 const NO_HISTORY_CB_EXPR = `[...document.querySelectorAll('input[type="checkbox"]')].find(
-  (el) => ((el.closest("label") || el.parentElement)?.textContent ?? "").includes("不存历史")
+  (el) => ((el.closest("label") || el.parentElement)?.textContent ?? "").includes("不保存到历史")
 )`;
 
 export async function run() {
@@ -99,7 +99,7 @@ export async function run() {
 
       await ws.evaluate(`(() => {
         const label = [...document.querySelectorAll("label")].find(
-          (l) => (l.textContent ?? "").includes("不存历史")
+          (l) => (l.textContent ?? "").includes("不保存到历史")
         );
         label.click();
       })()`);
@@ -131,10 +131,10 @@ export async function run() {
           // 注意工作区有一个常驻的 <div class="sr-only" role="alert"> 播报节点（空闲时为空），
           // 只判断节点存在会第一帧就误通过。必须等「徽标出现」或「role=alert 非空错误文案」。
           await ws.waitFor(
-            `document.body.textContent.includes("未写入历史与缓存") || [...document.querySelectorAll('[role="alert"]')].some((el) => (el.textContent || "").trim().length > 0)`,
+            `document.body.textContent.includes("未保存到历史") || [...document.querySelectorAll('[role="alert"]')].some((el) => (el.textContent || "").trim().length > 0)`,
             { timeoutMs: 12000 }
           );
-          badgeOk = await ws.evaluate(`document.body.textContent.includes("未写入历史与缓存")`);
+          badgeOk = await ws.evaluate(`document.body.textContent.includes("未保存到历史")`);
           if (!badgeOk) uiNetworkDown = true;
         } catch {
           if (attempt < 2) await ws.evaluate(clickTranslate);
@@ -144,12 +144,12 @@ export async function run() {
         await sleep(1200);
         const uiCount = await ws.invoke("count_history", {});
         assert(uiCount === normalCount, `UI「不存历史」不得写历史（期望 ${normalCount}，实际 ${uiCount}）`);
-        console.log("    [通过] UI 勾选「不存历史」显示「未写入历史与缓存」徽标且 0 历史写入");
+        console.log("    [通过] UI 勾选「不存历史」显示「未保存到历史」徽标且 0 历史写入");
       } else {
         await sleep(1000);
         const uiFailCount = await ws.invoke("count_history", {});
         assert(uiFailCount === normalCount, `UI「不存历史」即使翻译失败也不得写历史（期望 ${normalCount}，实际 ${uiFailCount}）`);
-        console.log("    [环境跳过] Google 不可达：UI「未写入历史与缓存」成功徽标本轮未出现（在线轮已实测通过）；已验证 UI「不存历史」在请求失败时同样 0 历史写入");
+        console.log("    [环境跳过] Google 不可达：UI「未保存到历史」成功徽标本轮未出现（在线轮已实测通过）；已验证 UI「不存历史」在请求失败时同样 0 历史写入");
       }
 
       const cfg = await ws.invoke("get_config");
@@ -179,7 +179,7 @@ export async function run() {
       const dialogTitle = await ws.evaluate(
         `document.querySelector('[role="alertdialog"]').textContent`
       );
-      assert(dialogTitle.includes("疑似敏感内容"), `敏感确认弹窗标题正确: ${dialogTitle}`);
+      assert(dialogTitle.includes("疑似敏感信息"), `敏感确认弹窗标题正确: ${dialogTitle}`);
       assert(!dialogTitle.includes(SYNTHETIC_SECRET), "弹窗文案不得回显敏感令牌本身");
       const txtOkClass = await ws.evaluate(`(() => {
         const dlg = document.querySelector('[role="alertdialog"]');
@@ -191,7 +191,7 @@ export async function run() {
 
       await ws.evaluate(`(() => {
         const dlg = document.querySelector('[role="alertdialog"]');
-        const cancel = [...dlg.querySelectorAll("button")].find((b) => (b.textContent ?? "").trim() === "取消");
+        const cancel = [...dlg.querySelectorAll("button")].find((b) => (b.textContent ?? "").trim() === "暂不翻译");
         cancel.click();
       })()`);
       await ws.waitFor(`!document.querySelector('[role="alertdialog"]')`, { timeoutMs: 4000 });

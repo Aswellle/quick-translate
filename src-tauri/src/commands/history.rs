@@ -102,10 +102,20 @@ pub async fn toggle_star_record(
     Ok(starred)
 }
 
-/// 导出全部历史记录为 JSON 字符串
+/// 导出历史记录为 JSON 字符串。
+///
+/// 传入 `params` 时按当前搜索 / 来源 / 语言对 / 翻译源 / 收藏筛选导出全部
+/// 匹配记录（忽略分页参数），与前端列表同一筛选口径，保证确认框里的条数与
+/// 实际写出的记录一致；不传 `params` 保持导出全部，兼容旧调用。
 #[tauri::command]
-pub async fn export_history(state: State<'_, AppState>) -> Result<String, AppError> {
-    let records = state.history.export_all().await?;
+pub async fn export_history(
+    state: State<'_, AppState>,
+    params: Option<HistoryQuery>,
+) -> Result<String, AppError> {
+    let records = match params {
+        Some(query) => state.history.export_filtered(&query).await?,
+        None => state.history.export_all().await?,
+    };
     serde_json::to_string_pretty(&records).map_err(|e| AppError::SerdeError(e.to_string()))
 }
 
@@ -202,7 +212,10 @@ pub(crate) async fn write_export_file<R: tauri::Runtime>(
             .set_file_name(&file_name);
         let picked = tauri::async_runtime::spawn_blocking(move || dialog.blocking_save_file())
             .await
-            .map_err(|e| AppError::DocumentExportFailed(format!("保存对话框任务失败: {}", e)))?;
+            .map_err(|e| {
+            tracing::warn!(event = "export_dialog_join_failed", error = %e, "导出保存对话框任务异常");
+            AppError::DocumentExportFailed("保存对话框未能正常打开，请稍后重试".to_string())
+        })?;
         let picked_path = match picked {
             Some(path) => path
                 .into_path()
@@ -248,7 +261,10 @@ pub(crate) async fn write_export_file<R: tauri::Runtime>(
         atomic_write_file(&write_target, contents.as_bytes())
     })
     .await
-    .map_err(|e| AppError::DocumentExportFailed(format!("导出写入任务失败: {}", e)))??;
+    .map_err(|e| {
+        tracing::warn!(event = "export_write_join_failed", error = %e, "导出写入任务异常结束");
+        AppError::DocumentExportFailed("无法写入导出文件，请稍后重试".to_string())
+    })??;
 
     let written = target.to_string_lossy().to_string();
     tracing::info!(
@@ -301,7 +317,10 @@ pub(crate) async fn write_document_export_file<R: tauri::Runtime>(
             .set_file_name(&file_name);
         let picked = tauri::async_runtime::spawn_blocking(move || dialog.blocking_save_file())
             .await
-            .map_err(|e| AppError::DocumentExportFailed(format!("保存对话框任务失败: {}", e)))?;
+            .map_err(|e| {
+            tracing::warn!(event = "export_dialog_join_failed", error = %e, "导出保存对话框任务异常");
+            AppError::DocumentExportFailed("保存对话框未能正常打开，请稍后重试".to_string())
+        })?;
         let picked_path = match picked {
             Some(path) => path
                 .into_path()
@@ -341,7 +360,10 @@ pub(crate) async fn write_document_export_file<R: tauri::Runtime>(
     let write_target = target.clone();
     tauri::async_runtime::spawn_blocking(move || atomic_write_file(&write_target, &bytes))
         .await
-        .map_err(|e| AppError::DocumentExportFailed(format!("导出写入任务失败: {}", e)))??;
+        .map_err(|e| {
+            tracing::warn!(event = "export_write_join_failed", error = %e, "导出写入任务异常结束");
+            AppError::DocumentExportFailed("无法写入导出文件，请稍后重试".to_string())
+        })??;
     tracing::info!(
         event = "document_export_written",
         bytes = bytes_len,
@@ -411,9 +433,24 @@ where
     let result = write_temp(&temp).and_then(|()| std::fs::rename(&temp, target));
     if let Err(e) = result {
         let _ = std::fs::remove_file(&temp);
+        // 不把底层 io::Error 的 "os error N" 拼给普通用户；按错误性质给出中文恢复建议，
+        // 具体系统错误只留在上方 tracing 日志与诊断链路之外（此处不写内容，仅分类）。
+        let reason = match e.kind() {
+            std::io::ErrorKind::StorageFull => "磁盘空间不足，请清理磁盘空间后重试",
+            std::io::ErrorKind::PermissionDenied => {
+                "没有写入权限或文件正被其他程序打开，请更换保存位置或关闭占用该文件的程序后重试"
+            }
+            std::io::ErrorKind::NotFound => "保存位置不存在或已被移除，请重新选择导出目录",
+            _ => "请检查磁盘空间、目录权限，或换一个保存位置后重试",
+        };
+        tracing::warn!(
+            event = "export_write_failed",
+            error_kind = ?e.kind(),
+            "导出文件写入失败"
+        );
         return Err(AppError::DocumentExportFailed(format!(
-            "写入导出文件失败（请检查磁盘空间与目录权限）: {}",
-            e
+            "无法写入导出文件：{}",
+            reason
         )));
     }
     Ok(())
@@ -789,7 +826,7 @@ mod tests {
         match err {
             AppError::DocumentExportFailed(message) => {
                 assert!(
-                    message.contains("写入导出文件失败"),
+                    message.contains("无法写入导出文件"),
                     "权限错误应带明确的导出失败说明: {message}"
                 );
             }
@@ -826,7 +863,7 @@ mod tests {
         match err {
             AppError::DocumentExportFailed(message) => {
                 assert!(
-                    message.contains("写入导出文件失败") && message.contains("磁盘空间"),
+                    message.contains("无法写入导出文件") && message.contains("磁盘空间"),
                     "磁盘写满应带明确的导出失败与磁盘空间提示: {message}"
                 );
             }
@@ -883,5 +920,132 @@ mod tests {
         assert_ne!(second, first, "第二次去重不能复用已存在的兄弟文件");
         assert!(!second.exists(), "返回的路径必须尚不存在");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 走真实 MockRuntime IPC 链验证 `export_history` 的筛选导出契约：
+    /// 传 `params` 时按搜索/来源/语言对/翻译源/收藏过滤且忽略分页；
+    /// 不传 `params` 时保持导出全部，与列表计数口径一致。
+    #[test]
+    fn export_history_ipc_respects_filters_and_defaults_to_all() {
+        use serde_json::{json, Value};
+        use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let rig = rt.block_on(crate::test_support::build_ephemeral_rig());
+        let state = rig.state.clone();
+        let app = mock_builder()
+            .manage(state.clone())
+            .invoke_handler(tauri::generate_handler![super::export_history])
+            .build(mock_context(noop_assets()))
+            .expect("build mock app");
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("build mock webview");
+        let url = if cfg!(windows) {
+            "http://tauri.localhost"
+        } else {
+            "tauri://localhost"
+        };
+
+        let mk = |id: &str, src: &str, lang: &str, provider: &str, starred: bool, source: &str| {
+            crate::types::TranslationRecord {
+                id: id.to_string(),
+                source_text: src.to_string(),
+                translated_text: format!("[译]{src}"),
+                source_lang: lang.split('→').next().unwrap_or("en").to_string(),
+                target_lang: lang.split('→').nth(1).unwrap_or("zh").to_string(),
+                provider: provider.to_string(),
+                created_at: 1_700_000_000_000,
+                duration_ms: Some(10),
+                is_starred: starred,
+                source: source.to_string(),
+            }
+        };
+        rt.block_on(async {
+            state
+                .history
+                .insert(&mk(
+                    "r1",
+                    "Knowledge mountain",
+                    "en→zh",
+                    "deepl",
+                    true,
+                    "clipboard",
+                ))
+                .await
+                .unwrap();
+            state
+                .history
+                .insert(&mk(
+                    "r2",
+                    "Knowledge river",
+                    "en→zh",
+                    "google",
+                    false,
+                    "manual",
+                ))
+                .await
+                .unwrap();
+            state
+                .history
+                .insert(&mk("r3", "Sunshine", "ja→zh", "deepl", false, "clipboard"))
+                .await
+                .unwrap();
+        });
+
+        let call = |args: Value| -> Vec<Value> {
+            let body = get_ipc_response(
+                &webview,
+                tauri::webview::InvokeRequest {
+                    cmd: "export_history".to_string(),
+                    callback: tauri::ipc::CallbackFn(0),
+                    error: tauri::ipc::CallbackFn(1),
+                    url: url.parse().unwrap(),
+                    body: tauri::ipc::InvokeBody::Json(args),
+                    headers: Default::default(),
+                    invoke_key: INVOKE_KEY.to_string(),
+                },
+            )
+            .unwrap_or_else(|e| panic!("export_history IPC 失败: {e}"));
+            let text: String = body.deserialize().unwrap();
+            serde_json::from_str(&text).unwrap()
+        };
+
+        assert_eq!(call(json!({})).len(), 3, "不传 params 仍导出全库");
+        assert_eq!(
+            call(json!({ "params": { "search": "knowledge", "limit": 0, "offset": 0 } })).len(),
+            2
+        );
+        let manual = call(json!({
+            "params": { "limit": 0, "offset": 0, "source_type": "manual" }
+        }));
+        assert_eq!(manual.len(), 1);
+        assert_eq!(manual[0]["id"], "r2");
+        let starred = call(json!({
+            "params": { "limit": 0, "offset": 0, "starred_only": true }
+        }));
+        assert_eq!(starred.len(), 1);
+        assert_eq!(starred[0]["id"], "r1");
+        // 分页参数被忽略：limit=1 仍导出全部匹配项
+        let all_deepl = call(json!({
+            "params": { "limit": 1, "offset": 0, "provider": "deepl" }
+        }));
+        assert_eq!(all_deepl.len(), 2);
+        let count = rt
+            .block_on(
+                state
+                    .history
+                    .count(Some("knowledge"), false, None, None, Some("deepl")),
+            )
+            .unwrap();
+        let matched = call(json!({
+            "params": { "limit": 0, "offset": 0, "search": "knowledge", "provider": "deepl" }
+        }));
+        assert_eq!(matched.len() as i64, count);
+
+        rt.block_on(rig.teardown());
     }
 }

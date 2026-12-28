@@ -18,6 +18,8 @@ interface ExportDialogProps {
   onFormatChange: (fmt: "markdown" | "html" | "json") => void;
   /** 将被导出的记录条数 */
   count: number;
+  /** 当前是否处于搜索/筛选/收藏条件之下（提示只导出匹配结果而非全库） */
+  filtered?: boolean;
   /** 按当前配置解析出的保存位置说明（后端 export_dir / 每次询问） */
   destination: string;
   /** 默认文件名（含日期与扩展名） */
@@ -41,6 +43,7 @@ export function ExportDialog({
   format,
   onFormatChange,
   count,
+  filtered = false,
   destination,
   fileName,
   onConfirm,
@@ -88,7 +91,9 @@ export function ExportDialog({
           <div>
             <p className="text-[13.5px] font-semibold text-[var(--text-primary)]">导出翻译历史</p>
             <p className="text-[12px] text-[var(--text-secondary)] mt-0.5">
-              将导出 {count} 条记录
+              {filtered
+                ? `将导出当前筛选匹配的 ${count} 条记录（不受当前分页限制）`
+                : `将导出全部 ${count} 条记录`}
             </p>
           </div>
         </div>

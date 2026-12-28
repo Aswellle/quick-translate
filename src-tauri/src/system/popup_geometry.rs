@@ -14,6 +14,7 @@
 // （估算高度 300、底部留白 60），与真实窗口尺寸和工作区都无关。
 
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -144,6 +145,50 @@ pub fn position_on_any_area(pos: (f64, f64), areas: &[Rect]) -> bool {
         .any(|a| pos.0 >= a.x && pos.0 < a.right() && pos.1 >= a.y && pos.1 < a.bottom())
 }
 
+/// 把浮窗左上角 `(x, y)` 收拢进指定工作区，保证给定尺寸下不越出屏幕/任务栏。
+pub fn clamp_into_work_area(pos: (f64, f64), work_area: Rect, popup: (f64, f64)) -> (f64, f64) {
+    (
+        clamp_x(pos.0, popup.0, work_area),
+        clamp_y(pos.1, popup.1, work_area),
+    )
+}
+
+fn area_containing(pos: (f64, f64), areas: &[Rect]) -> Option<Rect> {
+    areas
+        .iter()
+        .find(|a| pos.0 >= a.x && pos.0 < a.right() && pos.1 >= a.y && pos.1 < a.bottom())
+        .copied()
+}
+
+/// 尺寸变化后重新定位的目标位置（逻辑像素，纯函数）。
+///
+/// 与 `show_popup_window` 保持同一位置优先级契约：用户拖拽/点击固化的
+/// 位置优先于光标锚点。前端收到 `translation-loading` 后会立刻 `resizePopup`，
+/// 若这里只按光标锚点重算，刚恢复出来的拖拽位置会在几十毫秒内被拉回鼠标旁。
+///
+/// - `dragged` 由调用方先做「仍在可见工作区内」校验（不可见时应已清除记忆）；
+///   命中所属工作区时仅做防越界收拢，取不到对应工作区时原样保留坐标；
+/// - 无拖拽位置时才按光标锚点 `cursor`（逻辑像素）与 `cursor_area` 计算；
+/// - 两者都不可用返回 `None`（调用方不动位置）。
+pub fn reposition_target(
+    dragged: Option<(f64, f64)>,
+    cursor: Option<(f64, f64)>,
+    cursor_area: Option<Rect>,
+    areas: &[Rect],
+    popup: (f64, f64),
+) -> Option<(f64, f64)> {
+    if let Some(pos) = dragged {
+        let target = area_containing(pos, areas)
+            .map(|a| clamp_into_work_area(pos, a, popup))
+            .unwrap_or(pos);
+        return Some(target);
+    }
+    match (cursor, cursor_area) {
+        (Some(c), Some(area)) => Some(place_popup(c, area, popup)),
+        _ => None,
+    }
+}
+
 pub fn place_popup(cursor: (f64, f64), work_area: Rect, popup: (f64, f64)) -> (f64, f64) {
     let (cx, cy) = cursor;
     let (w, h) = popup;
@@ -221,8 +266,9 @@ pub fn anchor() -> Option<(f64, f64)> {
 
 /// 记住用户拖拽后的窗口位置（逻辑像素）。
 ///
-/// 由 `activate_popup` / 拖拽结束路径调用。一旦记录，后续浮窗出现优先
-/// 使用它而不是光标重算 —— 用户摆好的位置比「跟着光标跑」更符合预期。
+/// 由 `on_window_moved`（窗口移动事件）与 `activate_popup` / 拖拽结束路径调用。
+/// 一旦记录，后续浮窗出现优先使用它而不是光标重算 —— 用户摆好的位置比
+/// 「跟着光标跑」更符合预期。
 pub fn remember_dragged(x: f64, y: f64) {
     *lock(&DRAGGED) = Some((x, y));
 }
@@ -237,15 +283,113 @@ pub fn forget_dragged() {
     *lock(&DRAGGED) = None;
 }
 
+// ── 用户拖拽位置捕获（WindowEvent::Moved）─────────────────────────────────
+//
+// 背景：前端只在 WebView 的 `mouseup` 里调 `remember_popup_position_now`，
+// 但 Windows 的 `startDragging()` 进入 OS 模态窗口移动循环后，松开左键的
+// `WM_LBUTTONUP` 被模态循环直接消费，WebView 根本收不到 `mouseup`（实机
+// 事件追踪只有 `mousedown` 和若干 `mousemove`）。结果纯拖拽（拖完不点浮窗）
+// 从不写 DRAGGED，下一次触发又回到光标旁。
+//
+// 因此在后端直接监听浮窗 `WindowEvent::Moved`：凡是真实移动（非后端自己
+// set_position / 建窗定位）都写入 DRAGGED。难点是排除程序性定位的移动事件，
+// 且 tao 用 `SWP_ASYNCWINDOWPOS` 异步移动窗口、同一目标可能派发多条 Moved，
+// 若只消费一次匹配项，紧随的重复 Moved 就会把程序性定位误写成用户拖拽，
+// 让浮窗永远卡在原地不再跟随光标。
+
+/// 程序性定位抑制窗口时长：覆盖主线程消息队列延迟与 resize 重定位回波。
+const PROGRAMMATIC_MOVE_TTL: Duration = Duration::from_millis(1500);
+/// 命中程序性目标的容差（逻辑像素）：吸收「逻辑×缩放四舍五入成物理像素」误差。
+const PROGRAMMATIC_MATCH_TOLERANCE: f64 = 2.0;
+/// 拖拽记忆日志的最小步长（逻辑像素），避免 OS 模态拖拽逐帧刷日志。
+const DRAGGED_LOG_STEP: f64 = 24.0;
+
+static PROGRAMMATIC_GUARD: Mutex<ProgrammaticMoveGuard> = Mutex::new(ProgrammaticMoveGuard::new());
+static LAST_DRAG_LOG: Mutex<Option<(f64, f64)>> = Mutex::new(None);
+
+/// 区分「后端程序性定位」与「用户拖动窗口」的状态（可注入时钟，便于纯单测）。
+struct ProgrammaticMoveGuard {
+    target: Option<((f64, f64), Instant)>,
+}
+
+impl ProgrammaticMoveGuard {
+    const fn new() -> Self {
+        Self { target: None }
+    }
+
+    fn note(&mut self, target: (f64, f64), now: Instant) {
+        self.target = Some((target, now));
+    }
+
+    /// 判断一次 `Moved` 是否属于程序性定位：
+    /// - 命中未过期目标（容差内）→ `true`，并**保留**目标记录直到过期，
+    ///   以吸收同一程序性定位派发的多条 Moved；
+    /// - 偏离目标或已过期 → `false`（视为用户移动），同时清除目标记录，
+    ///   保证用户一开始拖动后续位置立刻被记忆。
+    fn is_programmatic(&mut self, pos: (f64, f64), now: Instant) -> bool {
+        match self.target {
+            Some((target, at))
+                if now.saturating_duration_since(at) <= PROGRAMMATIC_MOVE_TTL
+                    && (pos.0 - target.0).abs() <= PROGRAMMATIC_MATCH_TOLERANCE
+                    && (pos.1 - target.1).abs() <= PROGRAMMATIC_MATCH_TOLERANCE =>
+            {
+                true
+            }
+            _ => {
+                self.target = None;
+                false
+            }
+        }
+    }
+}
+
+/// 后端调用 `set_position` / 建窗指定位置前登记预期目标（逻辑像素）。
+pub fn note_programmatic_position(x: f64, y: f64) {
+    lock(&PROGRAMMATIC_GUARD).note((x, y), Instant::now());
+}
+
+/// 处理浮窗 `WindowEvent::Moved`（`pos` 为换算后的逻辑像素坐标）。
+///
+/// 非程序性定位的移动写入拖拽位置记忆并按位移步长限频记录日志。
+pub fn on_window_moved(pos: (f64, f64)) {
+    on_window_moved_at(pos, Instant::now());
+}
+
+fn on_window_moved_at(pos: (f64, f64), now: Instant) {
+    if lock(&PROGRAMMATIC_GUARD).is_programmatic(pos, now) {
+        return;
+    }
+    remember_dragged(pos.0, pos.1);
+
+    let mut last_log = lock(&LAST_DRAG_LOG);
+    let should_log = match *last_log {
+        Some(prev) => {
+            (prev.0 - pos.0).abs() >= DRAGGED_LOG_STEP || (prev.1 - pos.1).abs() >= DRAGGED_LOG_STEP
+        }
+        None => true,
+    };
+    if should_log {
+        *last_log = Some(pos);
+        tracing::info!(
+            event = "popup_position_remembered",
+            "[popup] 记住拖拽位置 ({:.0}, {:.0})",
+            pos.0,
+            pos.1
+        );
+    }
+}
+
 /// 测试用：清掉跨用例残留的全局状态。
 ///
-/// 这两个 static 是进程级的，测试并行跑时互相污染 —— 每个涉及它们的用例
+/// 这些 static 是进程级的，测试并行跑时互相污染 —— 每个涉及它们的用例
 /// 开头都要清一次。
 #[cfg(test)]
 pub fn reset_state_for_test() {
     *lock(&ACTUAL_SIZE) = None;
     *lock(&ANCHOR) = None;
     *lock(&DRAGGED) = None;
+    *lock(&PROGRAMMATIC_GUARD) = ProgrammaticMoveGuard::new();
+    *lock(&LAST_DRAG_LOG) = None;
 }
 
 #[cfg(test)]
@@ -543,5 +687,138 @@ mod tests {
         remember_anchor((123.0, 456.0));
         assert_eq!(anchor(), Some((123.0, 456.0)));
         reset_state_for_test();
+    }
+
+    // ── resize 后重定位：拖拽记忆优先于光标锚点 ──────────────────────────
+
+    #[test]
+    fn reposition_keeps_dragged_position_instead_of_jumping_to_cursor() {
+        let a = hd();
+        let dragged = (260.0, 192.0);
+        let cursor = (920.0, 257.0); // 用户点「仍然翻译」或快捷键触发处的光标
+        let target = reposition_target(
+            Some(dragged),
+            Some(cursor),
+            Some(a),
+            &[a],
+            (WIDTH_WIDE, HEIGHT_LOADING),
+        );
+        assert_eq!(target, Some(dragged), "resize 不得把拖拽位置拉回光标旁");
+    }
+
+    #[test]
+    fn reposition_clamps_growing_dragged_window_away_from_bottom_edge() {
+        let a = Rect::new(0.0, 0.0, 1920.0, 1032.0);
+        // 靠近底边的拖拽位置：Loading 160 放得下，Result 480 会把底边顶出工作区
+        let dragged = (300.0, 1000.0 - 160.0);
+        let target = reposition_target(
+            Some(dragged),
+            Some((1200.0, 300.0)),
+            Some(a),
+            &[a],
+            (WIDTH_WIDE, 480.0),
+        )
+        .expect("有拖拽位置必有目标");
+        assert!(inside(target, a, (WIDTH_WIDE, 480.0)));
+        assert!(target.0 >= a.x);
+    }
+
+    #[test]
+    fn reposition_uses_cursor_anchor_when_no_dragged_position() {
+        let a = hd();
+        let target = reposition_target(None, Some((500.0, 500.0)), Some(a), &[a], (400.0, 300.0));
+        assert_eq!(target, Some(place_popup((500.0, 500.0), a, (400.0, 300.0))));
+    }
+
+    #[test]
+    fn reposition_returns_none_without_dragged_or_anchor() {
+        let a = hd();
+        assert_eq!(
+            reposition_target(None, None, None, &[a], (400.0, 300.0)),
+            None
+        );
+        assert_eq!(
+            reposition_target(None, Some((500.0, 500.0)), None, &[a], (400.0, 300.0)),
+            None
+        );
+    }
+
+    // ── WindowEvent::Moved 区分程序性定位与用户拖拽 ─────────────────────────
+
+    #[test]
+    fn programmatic_guard_ignores_target_and_its_duplicate_echoes() {
+        let mut guard = ProgrammaticMoveGuard::new();
+        let t0 = Instant::now();
+        guard.note((699.0, 374.0), t0);
+
+        // 同一程序性定位在窗口期内派发多条 Moved（含物理像素取整 ±1 偏差）
+        // 都必须忽略，且不能把目标记录提前消费掉。
+        assert!(guard.is_programmatic((699.0, 374.0), t0 + Duration::from_millis(10)));
+        assert!(guard.is_programmatic((700.0, 373.0), t0 + Duration::from_millis(40)));
+        assert!(guard.is_programmatic((699.0, 374.0), t0 + Duration::from_millis(800)));
+        // 没有用户拖动时拖拽记忆保持为空
+        assert!(guard.is_programmatic((700.0, 375.0), t0 + Duration::from_millis(1499)));
+    }
+
+    #[test]
+    fn programmatic_guard_releases_immediately_when_user_drags_away() {
+        let mut guard = ProgrammaticMoveGuard::new();
+        let t0 = Instant::now();
+        guard.note((699.0, 374.0), t0);
+
+        // 用户在抑制窗口期内开始拖动：偏离目标超过容差即视为用户移动，
+        // 且后续位置即使回到目标附近也不再被当作程序性回波忽略。
+        assert!(!guard.is_programmatic((710.0, 374.0), t0 + Duration::from_millis(30)));
+        assert!(!guard.is_programmatic((699.0, 374.0), t0 + Duration::from_millis(60)));
+        assert!(!guard.is_programmatic((701.0, 375.0), t0 + Duration::from_millis(80)));
+    }
+
+    #[test]
+    fn programmatic_guard_expires_after_ttl() {
+        let mut guard = ProgrammaticMoveGuard::new();
+        let t0 = Instant::now();
+        guard.note((100.0, 200.0), t0);
+
+        assert!(guard.is_programmatic((100.0, 200.0), t0 + PROGRAMMATIC_MOVE_TTL));
+        assert!(!guard.is_programmatic(
+            (100.0, 200.0),
+            t0 + PROGRAMMATIC_MOVE_TTL + Duration::from_millis(1)
+        ));
+    }
+
+    #[test]
+    fn on_window_moved_records_user_drag_but_not_programmatic_set_position() {
+        reset_state_for_test();
+        let t0 = Instant::now();
+
+        // 后端 set_position 到光标锚点 → 不写入 DRAGGED
+        lock(&PROGRAMMATIC_GUARD).note((1090.0, 690.0), t0);
+        on_window_moved_at((1090.0, 690.0), t0 + Duration::from_millis(5));
+        assert_eq!(dragged_position(), None);
+
+        // 用户纯拖拽到另一处（OS 模态循环吞掉前端 mouseup，也没有 activate）→ 写入 DRAGGED
+        on_window_moved_at((538.0, 259.0), t0 + Duration::from_millis(600));
+        assert_eq!(dragged_position(), Some((538.0, 259.0)));
+
+        reset_state_for_test();
+    }
+
+    #[test]
+    fn reposition_keeps_dragged_on_secondary_monitor_when_cursor_on_main() {
+        let main = hd();
+        let left = Rect::new(-1920.0, 0.0, 1920.0, 1080.0);
+        let dragged = (-1500.0, 200.0);
+        let target = reposition_target(
+            Some(dragged),
+            Some((900.0, 500.0)),
+            Some(main),
+            &[main, left],
+            (WIDTH_WIDE, 480.0),
+        );
+        assert_eq!(
+            target,
+            Some(dragged),
+            "副屏上的拖拽位置不能被拉进主屏工作区"
+        );
     }
 }

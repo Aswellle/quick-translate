@@ -333,6 +333,10 @@ pub struct ToastPayload {
     /// 可选动作按钮（目前只有敏感过滤拦截使用）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<ToastAction>,
+    /// 跨窗口去重/同步关闭的业务标识。带同一 `key` 的新 toast 在各窗口
+    /// 替换旧条目（不叠加），收到 `toast-dismiss` 时各窗口同步移除。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
 }
 
 /// Toast 上的动作按钮：前端按 `id` 分发，`label` 是按钮文案。
@@ -347,6 +351,9 @@ pub struct ToastAction {
     pub label: String,
 }
 
+/// 敏感过滤「仍然翻译」提示的全局业务 key（各窗口共用，保证去重与同步关闭）
+pub const SENSITIVE_FILTER_TOAST_KEY: &str = "sensitive-filter";
+
 impl ToastPayload {
     pub fn error(message: impl Into<String>) -> Self {
         ToastPayload {
@@ -354,6 +361,7 @@ impl ToastPayload {
             kind: "error".into(),
             duration: None,
             action: None,
+            key: None,
         }
     }
     pub fn warning(message: impl Into<String>) -> Self {
@@ -362,6 +370,7 @@ impl ToastPayload {
             kind: "warning".into(),
             duration: None,
             action: None,
+            key: None,
         }
     }
     pub fn success(message: impl Into<String>) -> Self {
@@ -370,6 +379,7 @@ impl ToastPayload {
             kind: "success".into(),
             duration: None,
             action: None,
+            key: None,
         }
     }
     pub fn info(message: impl Into<String>) -> Self {
@@ -378,6 +388,7 @@ impl ToastPayload {
             kind: "info".into(),
             duration: None,
             action: None,
+            key: None,
         }
     }
 
@@ -389,14 +400,23 @@ impl ToastPayload {
         action_id: impl Into<String>,
         action_label: impl Into<String>,
     ) -> Self {
+        let action_id = action_id.into();
+        // translate_filtered 对应后端全局单份的暂存文本：所有窗口只保留
+        // 一条同 key 提示，点掉或处理后各窗口一起消失，不再留下僵尸副本。
+        let key = if action_id == "translate_filtered" {
+            Some(SENSITIVE_FILTER_TOAST_KEY.to_string())
+        } else {
+            None
+        };
         ToastPayload {
             message: message.into(),
             kind: "warning".into(),
             duration: Some(8000),
             action: Some(ToastAction {
-                id: action_id.into(),
+                id: action_id,
                 label: action_label.into(),
             }),
+            key,
         }
     }
 }

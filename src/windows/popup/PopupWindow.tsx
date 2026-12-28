@@ -21,6 +21,7 @@ import { LoadingView } from "./LoadingView";
 import { ResultView } from "./ResultView";
 import { ErrorView } from "./ErrorView";
 import { ErrorBoundary } from "./ErrorBoundary";
+import { acceptsPayloadForRequest } from "./popupRequestGate";
 import { TrafficLights } from "./TrafficLights";
 import { isKeyConsumingTarget, isDragBlockingTarget } from "@/lib/domUtils";
 import type {
@@ -142,10 +143,16 @@ export function PopupWindow() {
   // ── 监听翻译结果事件（latest-wins 前端防线）──
   const handleResult = useCallback(
     (event: { payload: TranslationResultPayload }) => {
-      if (event.payload.request_id !== requestIdRef.current) {
+      if (!acceptsPayloadForRequest(requestIdRef.current, event.payload.request_id)) {
         // 迟到的旧结果：新请求早已接管 UI，直接丢弃
         console.info("[PopupWindow] 丢弃迟到的翻译结果（request_id 不匹配）");
         return;
+      }
+      // 浮窗为本次翻译新建时 loading 事件早于监听器注册丢失，补上加载态宽度对齐
+      if (requestIdRef.current === null) {
+        requestIdRef.current = event.payload.request_id;
+        setCollapsed(false);
+        setActivated(false);
       }
       setResult(event.payload.result);
     },
@@ -156,9 +163,14 @@ export function PopupWindow() {
   // ── 监听翻译错误事件（同样过 latest-wins 校验）──
   const handleError = useCallback(
     (event: { payload: TranslationErrorPayload }) => {
-      if (event.payload.request_id !== requestIdRef.current) {
+      if (!acceptsPayloadForRequest(requestIdRef.current, event.payload.request_id)) {
         console.info("[PopupWindow] 丢弃迟到的翻译错误（request_id 不匹配）");
         return;
+      }
+      if (requestIdRef.current === null) {
+        requestIdRef.current = event.payload.request_id;
+        setCollapsed(false);
+        setActivated(false);
       }
       setError(event.payload.code, event.payload.message);
     },
@@ -267,7 +279,10 @@ export function PopupWindow() {
     const handleWindowClick = (e: MouseEvent) => {
       const popup = popupRef.current;
       if (!popup) return;
-      if (!popup.contains(e.target as Node)) {
+      // e.target 在冒泡到 window 前已脱离文档（如按钮内部图标随状态切换被替换）
+      // 时，不能用 popup.contains 把它当成「点击窗体外部」。
+      if (!(e.target instanceof Node) || !e.target.isConnected) return;
+      if (!popup.contains(e.target)) {
         handleClose();
       }
     };

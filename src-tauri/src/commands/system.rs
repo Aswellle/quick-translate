@@ -106,7 +106,7 @@ pub async fn activate_popup(app: AppHandle) -> Result<(), AppError> {
             "set_focus 失败，退回被动态: {}",
             e
         );
-        popup_watch.begin();
+        popup_watch.begin(&app);
         return Err(AppError::WindowError(e.to_string()));
     }
 
@@ -487,6 +487,29 @@ pub fn emit_toast(app: &AppHandle, payload: ToastPayload) {
     let _ = app.emit("toast", &payload);
 }
 
+/// 向所有窗口广播移除某个业务 key 的 Toast（后端内部路径也会调用）。
+pub fn emit_toast_dismiss(app: &AppHandle, key: &str) {
+    let _ = app.emit("toast-dismiss", serde_json::json!({ "key": key }));
+}
+
+/// 用户在一个窗口点掉或处理了带 `key` 的共享 Toast：广播给所有窗口同步移除。
+///
+/// 前端没有 `core:event:allow-emit` 权限，跨窗口广播必须经后端转发。
+/// 这里只移除提示 UI；敏感拦截暂存内容的单次消费语义仍由
+/// `translate_filtered_text` 自身保证（重复触发返回 `false`）。
+#[tauri::command]
+pub async fn dismiss_toast(app: AppHandle, key: String) -> Result<(), AppError> {
+    dismiss_toast_inner(&app, &key)
+}
+
+pub(crate) fn dismiss_toast_inner<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    key: &str,
+) -> Result<(), AppError> {
+    let _ = app.emit("toast-dismiss", serde_json::json!({ "key": key }));
+    Ok(())
+}
+
 /// 获取开机自启动状态
 #[tauri::command]
 pub async fn get_autostart(app: AppHandle) -> Result<bool, AppError> {
@@ -823,5 +846,105 @@ mod tests {
                 "dark={dark} 时 follow_system 仍应胜出"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod toast_dismiss_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tauri::test::{mock_builder, mock_context, noop_assets, INVOKE_KEY};
+    use tauri::Listener;
+
+    #[test]
+    fn sensitive_filter_toast_carries_global_key_while_plain_toasts_do_not() {
+        let warn =
+            ToastPayload::warning_with_action("命中敏感规则", "translate_filtered", "仍然翻译");
+        assert_eq!(
+            warn.key.as_deref(),
+            Some(crate::types::SENSITIVE_FILTER_TOAST_KEY)
+        );
+        assert!(ToastPayload::info("普通提示").key.is_none());
+
+        let json = serde_json::to_value(&warn).unwrap();
+        assert_eq!(
+            json.get("key").and_then(|v| v.as_str()),
+            Some(crate::types::SENSITIVE_FILTER_TOAST_KEY)
+        );
+        // 普通提示不输出 key 字段，前端按 undefined 处理
+        let plain = serde_json::to_value(ToastPayload::info("普通提示")).unwrap();
+        assert!(plain.get("key").is_none());
+    }
+
+    #[tauri::command(rename = "dismiss_toast")]
+    async fn dismiss_toast_for_ipc_test(
+        app: tauri::AppHandle<tauri::test::MockRuntime>,
+        key: String,
+    ) -> Result<(), AppError> {
+        super::dismiss_toast_inner(&app, &key)
+    }
+
+    #[test]
+    fn dismiss_toast_broadcasts_key_to_all_windows_over_ipc() {
+        let app = mock_builder()
+            .invoke_handler(tauri::generate_handler![dismiss_toast_for_ipc_test])
+            .build(mock_context(noop_assets()))
+            .expect("build mock app");
+        let webview_a = tauri::WebviewWindowBuilder::new(&app, "settings", Default::default())
+            .build()
+            .expect("build settings window");
+        let webview_b = tauri::WebviewWindowBuilder::new(&app, "popup", Default::default())
+            .build()
+            .expect("build popup window");
+
+        let received_a: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let received_b: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let a_clone = received_a.clone();
+        let b_clone = received_b.clone();
+        let _h1 = webview_a.listen_any("toast-dismiss", move |ev| {
+            let v: serde_json::Value = serde_json::from_str(ev.payload()).unwrap();
+            a_clone
+                .lock()
+                .unwrap()
+                .push(v["key"].as_str().unwrap().to_string());
+        });
+        let _h2 = webview_b.listen_any("toast-dismiss", move |ev| {
+            let v: serde_json::Value = serde_json::from_str(ev.payload()).unwrap();
+            b_clone
+                .lock()
+                .unwrap()
+                .push(v["key"].as_str().unwrap().to_string());
+        });
+
+        let url = if cfg!(windows) {
+            "http://tauri.localhost"
+        } else {
+            "tauri://localhost"
+        };
+        let res = tauri::test::get_ipc_response(
+            &webview_a,
+            tauri::webview::InvokeRequest {
+                cmd: "dismiss_toast".to_string(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: url.parse().unwrap(),
+                body: tauri::ipc::InvokeBody::Json(serde_json::json!({
+                    "key": crate::types::SENSITIVE_FILTER_TOAST_KEY
+                })),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.to_string(),
+            },
+        );
+        res.expect("dismiss_toast IPC 应成功");
+
+        assert_eq!(
+            received_a.lock().unwrap().as_slice(),
+            &[crate::types::SENSITIVE_FILTER_TOAST_KEY.to_string()]
+        );
+        assert_eq!(
+            received_b.lock().unwrap().as_slice(),
+            &[crate::types::SENSITIVE_FILTER_TOAST_KEY.to_string()],
+            "其它窗口必须收到同 key 的关闭广播"
+        );
     }
 }

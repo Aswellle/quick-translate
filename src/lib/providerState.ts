@@ -52,3 +52,44 @@ export const STATE_TONE_CLASS: Record<ProviderStateTone, string> = {
   err: "text-[var(--status-danger-text)]",
   muted: "text-[var(--text-secondary)]",
 };
+
+/** 「测试连接」结果三态：区分凭证被服务商拒绝与网络/限流等未能完成验证。 */
+export type TestConnectionResult = "ok" | "invalid_key" | "unreachable";
+
+/**
+ * 把 `validate_provider` 抛出的错误归类为测试结果。
+ * 后端 `validate_credentials` 契约：凭证无效（401/403、AuthError、空密钥）返回 `Ok(false)`，
+ * 因此 `Err` 中的 `AUTH_ERROR` 兜底按无效凭证处理，其余（网络不可达、超时、限流、配额）
+ * 一律是「未能连通」——服务商并没有否定这把密钥。
+ */
+export function testConnectionResultFromError(err: unknown): TestConnectionResult {
+  if (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    String((err as { code?: unknown }).code) === "AUTH_ERROR"
+  ) {
+    return "invalid_key";
+  }
+  return "unreachable";
+}
+
+/** 测试结果徽标的文案与色调。 */
+export function testResultBadge(result: TestConnectionResult): {
+  text: string;
+  tone: ProviderStateTone;
+  title: string;
+} {
+  switch (result) {
+    case "ok":
+      return { text: "验证通过", tone: "ok", title: "凭证有效，连接测试通过" };
+    case "invalid_key":
+      return { text: "凭证无效", tone: "err", title: "服务商拒绝了该密钥，请检查凭证是否正确或有权限" };
+    case "unreachable":
+      return {
+        text: "未能连通",
+        tone: "warn",
+        title: "未能连上翻译服务（网络不可达、超时或限流），无法判定密钥是否有效，请检查网络后重试",
+      };
+  }
+}

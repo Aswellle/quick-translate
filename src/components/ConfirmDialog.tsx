@@ -13,6 +13,8 @@ interface ConfirmDialogProps {
   title: string;
   description: string;
   confirmLabel: string;
+  /** 取消按钮文字：默认「取消」；安全拒绝类确认可写成「暂不翻译」等明确动作。 */
+  cancelLabel?: string;
   onConfirm: () => void;
   onCancel: () => void;
   /**
@@ -27,6 +29,7 @@ export function ConfirmDialog({
   title,
   description,
   confirmLabel,
+  cancelLabel = "取消",
   onConfirm,
   onCancel,
   tone = "danger",
@@ -51,12 +54,12 @@ export function ConfirmDialog({
         className="mx-6 p-5 rounded-2xl shadow-macos-lg w-full max-w-xs animate-scale-in bg-[var(--surface-primary)] dark:bg-[var(--surface-secondary)] border border-[var(--border-secondary)]"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center gap-3">
+        <div className="flex items-start gap-3">
           <div
             className={
               isWarning
-                ? "w-10 h-10 rounded-full bg-amber-500/10 flex items-center justify-center shrink-0"
-                : "w-10 h-10 rounded-full bg-red-50 dark:bg-red-950/30 flex items-center justify-center shrink-0"
+                ? "w-9 h-9 rounded-full bg-amber-500/10 flex items-center justify-center shrink-0"
+                : "w-9 h-9 rounded-full bg-red-50 dark:bg-red-950/30 flex items-center justify-center shrink-0"
             }
           >
             {isWarning ? (
@@ -80,25 +83,27 @@ export function ConfirmDialog({
               </svg>
             )}
           </div>
-          <div>
-            <p id={titleId} className="text-[13px] font-semibold text-[var(--text-primary)]">{title}</p>
-            <p id={descriptionId} className="text-[12px] text-[var(--text-secondary)] mt-0.5">{description}</p>
+          <div className="min-w-0 pt-0.5">
+            <p id={titleId} className="text-[13.5px] font-semibold leading-snug text-[var(--text-primary)] text-balance">{title}</p>
+            <p id={descriptionId} className="text-[12.5px] leading-relaxed text-[var(--text-secondary)] mt-1.5 text-pretty">{description}</p>
           </div>
         </div>
-        <div className="flex gap-2 justify-end mt-4">
+        <div className="flex flex-wrap gap-2 justify-end mt-4">
           <button
             ref={cancelRef}
+            type="button"
             onClick={onCancel}
-            className="px-4 py-1.5 rounded-lg text-[12.5px] font-medium border border-[var(--border-primary)] text-[var(--text-secondary)] hover:bg-[var(--hover-bg)] transition-colors"
+            className="px-3.5 py-2 min-h-[32px] rounded-lg text-[12.5px] font-medium border border-[var(--border-primary)] text-[var(--text-secondary)] hover:bg-[var(--hover-bg)] transition-colors"
           >
-            取消
+            {cancelLabel}
           </button>
           <button
+            type="button"
             onClick={onConfirm}
             className={
               isWarning
-                ? "px-4 py-1.5 rounded-lg text-[12.5px] font-medium bg-[var(--accent-fill)] hover:bg-[var(--accent-fill-hover)] text-white transition-all active:scale-95 shadow-sm"
-                : "px-4 py-1.5 rounded-lg text-[12.5px] font-medium bg-[var(--danger-fill)] hover:bg-[var(--danger-fill-hover)] text-white transition-all active:scale-95 shadow-sm"
+                ? "px-3.5 py-2 min-h-[32px] rounded-lg text-[12.5px] font-medium bg-[var(--accent-fill)] hover:bg-[var(--accent-fill-hover)] text-white transition-[background-color,transform] active:scale-95 shadow-sm"
+                : "px-3.5 py-2 min-h-[32px] rounded-lg text-[12.5px] font-medium bg-[var(--danger-fill)] hover:bg-[var(--danger-fill-hover)] text-white transition-[background-color,transform] active:scale-95 shadow-sm"
             }
           >
             {confirmLabel}

@@ -286,14 +286,17 @@ const RecordCard = memo(function RecordCard({
 export function HistoryList({
   records,
   searchQuery,
+  onRequestDelete,
 }: {
   records: TranslationRecord[];
   searchQuery: string;
+  /** 由外层窗口根节点承接删除确认弹窗（全窗遮罩居中，不局限在列表滚动容器内） */
+  onRequestDelete?: (record: TranslationRecord) => void;
 }) {
   const { expandedId, setExpanded, removeRecord, toggleStar } = useHistoryStore();
-  // 待确认删除的记录：单条删除此前点击即永久删除，而误点风险更高的
-  // 小按钮（22px）紧邻收藏 —— 与「清空全部」的保护倒挂了
-  const [pendingDelete, setPendingDelete] = useState<TranslationRecord | null>(null);
+  // 未传 onRequestDelete 时的兜底本地确认态：单条删除仍需二次确认，
+  // 但推荐经 onRequestDelete 提升到窗口根节点，避免 absolute 弹窗只盖住列表区。
+  const [localPendingDelete, setLocalPendingDelete] = useState<TranslationRecord | null>(null);
 
   // 函数式更新保持引用稳定：否则 expandedId 每次变化都会重建回调，
   // 令全部 memo 化的 RecordCard 在展开/收起时无谓重渲染
@@ -363,23 +366,28 @@ export function HistoryList({
               isExpanded={expandedId === record.id}
               searchQuery={searchQuery}
               onToggle={handleToggle}
-              onDelete={(id) => setPendingDelete(records.find((r) => r.id === id) ?? null)}
+              onDelete={(id) => {
+                const target = records.find((r) => r.id === id) ?? null;
+                if (!target) return;
+                if (onRequestDelete) onRequestDelete(target);
+                else setLocalPendingDelete(target);
+              }}
               onStar={handleStar}
             />
           ))}
         </div>
       ))}
-      {pendingDelete && (
+      {!onRequestDelete && localPendingDelete && (
         <ConfirmDialog
           title="删除这条记录？"
           description="删除后无法恢复"
           confirmLabel="确认删除"
           onConfirm={() => {
-            const id = pendingDelete.id;
-            setPendingDelete(null);
+            const id = localPendingDelete.id;
+            setLocalPendingDelete(null);
             void handleDelete(id);
           }}
-          onCancel={() => setPendingDelete(null)}
+          onCancel={() => setLocalPendingDelete(null)}
         />
       )}
     </div>

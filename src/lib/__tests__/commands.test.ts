@@ -51,6 +51,25 @@ describe("commands.ts invoke 封装参数映射", () => {
   });
 
   it("历史导出、统计区间与收藏开关", async () => {
+    await cmd.exportHistory();
+    expect(invokeMock.mock.calls[0]).toEqual(["export_history"]);
+
+    invokeMock.mockClear();
+    await cmd.exportHistory({ search: "knowledge", source_type: "clipboard", starred_only: true });
+    expect(lastCall()).toEqual([
+      "export_history",
+      {
+        params: {
+          search: "knowledge",
+          source_type: "clipboard",
+          starred_only: true,
+          limit: 0,
+          offset: 0,
+        },
+      },
+    ]);
+
+    invokeMock.mockClear();
     await cmd.exportHistoryToFile("h.md", "# hi");
     expect(lastCall()).toEqual(["export_history_to_file", { fileName: "h.md", contents: "# hi" }]);
 
@@ -131,6 +150,22 @@ describe("commands.ts invoke 封装参数映射", () => {
     expect(lastCall()).toEqual(["update_glossary_entry", { id: 7, input }]);
   });
 
+  it("候选凭证临时验证命令透传 camelCase providerId 与 credentials", async () => {
+    invokeMock.mockResolvedValueOnce(true as unknown as null);
+    await expect(
+      cmd.validateProviderWithCredentials("deepl", { deepl_api_key: "candidate-key" })
+    ).resolves.toBe(true);
+    expect(lastCall()).toEqual([
+      "validate_provider_with_credentials",
+      { providerId: "deepl", credentials: { deepl_api_key: "candidate-key" } },
+    ]);
+  });
+
+  it("跨窗口同步关闭通知透传 key 参数", async () => {
+    await cmd.dismissToast("sensitive-filter");
+    expect(lastCall()).toEqual(["dismiss_toast", { key: "sensitive-filter" }]);
+  });
+
   it("浮窗几何与主题材质、配置批写与设置窗口直达参数", async () => {
     await cmd.setPopupTheme(true, false);
     expect(lastCall()).toEqual(["set_popup_theme", { dark: true, followSystem: false }]);
@@ -142,6 +177,10 @@ describe("commands.ts invoke 封装参数映射", () => {
     invokeMock.mockClear();
     await cmd.setConfigBatch([["target_lang", '"zh"']]);
     expect(lastCall()).toEqual(["set_config_batch", { updates: [["target_lang", '"zh"']] }]);
+
+    invokeMock.mockClear();
+    await cmd.clearProviderCredentials("deepl");
+    expect(lastCall()).toEqual(["clear_provider_credentials", { providerId: "deepl" }]);
 
     invokeMock.mockClear();
     await cmd.openSettingsWindow("provider");

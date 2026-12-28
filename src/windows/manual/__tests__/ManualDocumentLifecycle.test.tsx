@@ -252,9 +252,9 @@ describe("ManualTranslateWindow 文稿生命周期补全测试", () => {
     expect(container.textContent).toContain("current.html");
     expect(container.textContent).not.toContain("old.txt");
     expect(container.textContent).toContain("2 / 4 段");
-    expect(container.textContent).toContain("1,234 字符");
-    expect(container.textContent).toContain("HTML 源文件");
-    expect(container.textContent).toContain("保留结构");
+    expect(container.textContent).toContain("共 1,234 字");
+    expect(container.textContent).toContain("HTML 文件");
+    expect(container.textContent).toContain("保留格式与排版");
 
     // 运行中点「暂停」→ 调 pauseDocumentJob(job-running)
     clickByText(container, "暂停");
@@ -263,7 +263,7 @@ describe("ManualTranslateWindow 文稿生命周期补全测试", () => {
 
     // paused 状态点「继续」→ resumeDocumentJob
     emitProgress(snap({ job_id: "job-running", state: "paused", done: 2, progress: 50, revision: 8 }));
-    clickByText(container, "继续");
+    clickByText(container, "继续翻译");
     await flush();
     expect(mockedResume).toHaveBeenCalledWith("job-running");
 
@@ -298,7 +298,7 @@ describe("ManualTranslateWindow 文稿生命周期补全测试", () => {
     clickByText(container, "导入新文档");
     await flush();
     expect(container.querySelector('[role="alertdialog"]')?.textContent).toContain(
-      "导入新文档会替换当前任务"
+      "用新文档替换当前文稿？"
     );
     clickByText(container, "取消");
     await flush();
@@ -315,7 +315,7 @@ describe("ManualTranslateWindow 文稿生命周期补全测试", () => {
 
     const dialog = container.querySelector('[role="alertdialog"]');
     expect(dialog).toBeTruthy();
-    expect(dialog!.textContent).toContain("导入新文档会替换当前任务");
+    expect(dialog!.textContent).toContain("用新文档替换当前文稿？");
     expect(mockedDiscard).not.toHaveBeenCalled();
     expect(mockedImport).not.toHaveBeenCalled();
 
@@ -336,7 +336,7 @@ describe("ManualTranslateWindow 文稿生命周期补全测试", () => {
     });
     await flush();
     mockedImport.mockResolvedValueOnce({ ...INFO, job_id: "job-2", file_name: "second.html", format: "html", export_extension: "html" });
-    clickByText(container, "丢弃并导入");
+    clickByText(container, "丢弃并导入新文档");
     await flush();
     expect(mockedDiscard).toHaveBeenCalledWith("job-1");
     expect(mockedImport).toHaveBeenCalledWith("C:/synthetic/second.html", expect.any(String), undefined);
@@ -356,11 +356,11 @@ describe("ManualTranslateWindow 文稿生命周期补全测试", () => {
     expect(mockedStart).toHaveBeenCalledWith("job-1");
     const dialog = container.querySelector('[role="alertdialog"]');
     expect(dialog).toBeTruthy();
-    expect(dialog!.textContent).toContain("文稿包含疑似敏感内容");
+    expect(dialog!.textContent).toContain("文稿包含疑似敏感信息");
 
-    // 取消：不调用 allowDocumentSensitive，对话框关闭
+    // 暂不翻译：不调用 allowDocumentSensitive，对话框关闭
     const cancelInDialog = Array.from(dialog!.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "取消"
+      (b) => b.textContent?.trim() === "暂不翻译"
     )!;
     act(() => cancelInDialog.click());
     await flush();
@@ -368,7 +368,7 @@ describe("ManualTranslateWindow 文稿生命周期补全测试", () => {
     expect(container.querySelector('[role="alertdialog"]')).toBeNull();
 
     // 修复 F1：取消放行后任务停在「待开始」，但卡片提供「开始翻译」恢复入口
-    expect(container.textContent).toContain("待翻译");
+    expect(container.textContent).toContain("0 / 4 段");
     const startBtn = Array.from(container.querySelectorAll("button")).find(
       (b) => (b.textContent ?? "").trim() === "开始翻译"
     );
@@ -384,7 +384,7 @@ describe("ManualTranslateWindow 文稿生命周期补全测试", () => {
     await flush();
     const dlg2 = container.querySelector('[role="alertdialog"]')!;
     expect(dlg2).toBeTruthy();
-    expect(dlg2.textContent).toContain("文稿包含疑似敏感内容");
+    expect(dlg2.textContent).toContain("文稿包含疑似敏感信息");
     const confirmBtn = Array.from(dlg2.querySelectorAll("button")).find(
       (b) => (b.textContent ?? "").trim() === "仍要翻译"
     )!;
@@ -433,7 +433,7 @@ describe("ManualTranslateWindow 文稿生命周期补全测试", () => {
     await flush();
     const dlg = container.querySelector('[role="alertdialog"]');
     expect(dlg).toBeTruthy();
-    expect(dlg!.textContent).toContain("文稿包含疑似敏感内容");
+    expect(dlg!.textContent).toContain("文稿包含疑似敏感信息");
   });
 
   it("已取消任务剩余未译段显示「继续翻译」并调 resumeDocumentJob；全部已处理则不显示", async () => {
@@ -452,7 +452,7 @@ describe("ManualTranslateWindow 文稿生命周期补全测试", () => {
     ]);
     render();
     await flush();
-    expect(container.textContent).toContain("接着翻译剩余段落");
+    expect(container.textContent).toContain("接着处理剩余段落");
     clickByText(container, "继续翻译");
     await flush();
     expect(mockedResume).toHaveBeenCalledWith("job-cancelled");
@@ -476,7 +476,7 @@ describe("ManualTranslateWindow 文稿生命周期补全测试", () => {
     ).toBe(false);
   });
 
-  it("重试失败段按钮传入当前任务 id；返回 false 时提示「没有可重试的分段」", async () => {
+  it("重试失败段按钮传入当前任务 id；返回 false 时提示「当前没有需要重试的段落」", async () => {
     mockedRetry.mockResolvedValueOnce(false);
     render(true);
     openDocumentTab();
@@ -487,7 +487,7 @@ describe("ManualTranslateWindow 文稿生命周期补全测试", () => {
     clickByText(container, "重试失败段");
     await flush();
     expect(mockedRetry).toHaveBeenCalledWith("job-1");
-    expect(document.body.textContent).toContain("没有可重试的分段");
+    expect(document.body.textContent).toContain("当前没有需要重试的段落");
 
     mockedRetry.mockResolvedValueOnce(true);
     clickByText(container, "重试失败段");
@@ -506,25 +506,30 @@ describe("ManualTranslateWindow 文稿生命周期补全测试", () => {
     clickByText(container, "导出 RTF");
     await flush();
     expect(mockedExport).toHaveBeenCalledWith("job-1", "notes-译文.rtf");
-    expect(document.body.textContent).toContain("已导出到 C:\\exports\\notes-译文.rtf");
+    expect(document.body.textContent).toContain("已导出 notes-译文.rtf");
+    expect(document.body.textContent).not.toContain("C:\\exports");
   });
 
   it("「不存历史」只驻留内存：不写配置，重挂载后恢复默认关闭", async () => {
     render();
     const checkbox = Array.from(container.querySelectorAll('input[type="checkbox"]')).find(
-      (el) => el.parentElement?.textContent?.includes("不存历史")
+      (el) => el.parentElement?.textContent?.includes("不保存到历史")
     ) as HTMLInputElement | undefined;
     expect(checkbox).toBeTruthy();
     act(() => checkbox!.click());
     expect(checkbox!.checked).toBe(true);
     expect(mockedSetConfigBatch).not.toHaveBeenCalled();
+    const hint = container.querySelector("#workspace-no-history-hint");
+    expect(hint?.textContent).toContain("关闭窗口再打开仍保留勾选");
+    expect(hint?.textContent).toContain("重启应用后自动关闭");
+    expect(checkbox!.closest("label")?.getAttribute("title")).toContain("重启应用后恢复关闭");
 
     // 卸载再重新挂载（模拟关闭重开窗口组件）
     act(() => root.unmount());
     root = createRoot(container);
     render();
     const checkbox2 = Array.from(container.querySelectorAll('input[type="checkbox"]')).find(
-      (el) => el.parentElement?.textContent?.includes("不存历史")
+      (el) => el.parentElement?.textContent?.includes("不保存到历史")
     ) as HTMLInputElement;
     expect(checkbox2.checked).toBe(false);
   });

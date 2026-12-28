@@ -112,4 +112,49 @@ describe("ToastItem", () => {
     });
     expect(container.querySelector('[role="alert"]')).toBeNull();
   });
+
+  it("错误 toast 不自动消失，点击关闭按钮可移除", () => {
+    const onClose = vi.fn();
+    act(() => {
+      root.render(<ToastItem id={6} message="网络连接失败" type="error" role="alert" onClose={onClose} />);
+    });
+
+    act(() => {
+      vi.advanceTimersByTime(60000);
+    });
+    expect(onClose).not.toHaveBeenCalled();
+
+    const closeBtn = container.querySelector('button[aria-label="关闭通知"]') as HTMLButtonElement;
+    expect(closeBtn, "普通与错误 toast 都应提供关闭按钮").toBeTruthy();
+    act(() => {
+      closeBtn.click();
+    });
+    expect(onClose).toHaveBeenCalledWith(6);
+  });
+
+  it("普通 toast 悬停或聚焦时暂停倒计时，移开后恢复", () => {
+    const onClose = vi.fn();
+    act(() => {
+      root.render(<ToastItem id={7} message="已导出文档" type="success" duration={5000} onClose={onClose} />);
+    });
+    const item = container.firstElementChild as HTMLElement;
+
+    act(() => {
+      vi.advanceTimersByTime(2000);
+      item.dispatchEvent(new MouseEvent("mouseover", { bubbles: true, relatedTarget: document.body }));
+    });
+    // React 的 onMouseEnter 由 mouseover 触发
+    act(() => {
+      vi.advanceTimersByTime(10000);
+    });
+    expect(onClose).not.toHaveBeenCalled();
+
+    act(() => {
+      item.dispatchEvent(new MouseEvent("mouseout", { bubbles: true, relatedTarget: document.body }));
+    });
+    act(() => {
+      vi.advanceTimersByTime(5000 + 300);
+    });
+    expect(onClose).toHaveBeenCalledWith(7);
+  });
 });

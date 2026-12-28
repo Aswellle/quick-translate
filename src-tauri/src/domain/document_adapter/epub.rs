@@ -187,7 +187,7 @@ impl DocumentAdapter for EpubAdapter {
         }
         warnings.push(DocumentWarning::new(
             "epub_preserved_resources",
-            "翻译 spine 正文文本与提示类属性（alt/title/aria-label 等）；OPF、目录、CSS、字体、图片与媒体资源保持原样",
+            "正文与图片描述、标题提示等文字会翻译；目录链接、样式与图片资源保持原样",
         ));
         let caps = base_capabilities(
             "epub",

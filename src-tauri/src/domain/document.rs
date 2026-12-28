@@ -818,13 +818,19 @@ impl DocumentJob {
         None
     }
 
-    /// 重试把 Failed 重置为 Pending 后调用：同步计数缓存并要求前缀回扫。
+    /// 重试或取消后恢复前调用：按当前分段状态同步 `failed_count` 与失败原因桶，
+    /// 重算组进度并要求前缀回扫。仍为 `Failed` 的段必须保留对应原因桶，
+    /// 否则顶部失败总数与下方原因分布合计不一致。
     pub fn recount_after_retry_reset(&mut self) {
         let mut failed = 0usize;
+        let mut error_counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut group_processed = vec![0usize; self.group_sizes.len()];
         for seg in self.segments.iter() {
             if seg.status == SegmentStatus::Failed {
                 failed += 1;
+                if let Some(code) = seg.error_code.as_ref() {
+                    *error_counts.entry(code.clone()).or_insert(0) += 1;
+                }
             }
             if seg.spec.kind == SegmentKind::Translate && seg.status != SegmentStatus::Pending {
                 group_processed[seg.group] += 1;
@@ -832,7 +838,7 @@ impl DocumentJob {
         }
         self.failed_count = failed;
         self.group_processed = group_processed;
-        self.error_counts.clear();
+        self.error_counts = error_counts;
         // 重试按原始文档顺序从头补译重置段，避免游标停在后段导致先补后段再回扫前段。
         self.reset_pending_cursor();
     }
@@ -932,19 +938,18 @@ impl DocumentJob {
         if seg.status.counts_as_done() {
             return false;
         }
+        let was_failed = seg.status == SegmentStatus::Failed;
         let prev_error = seg.error_code.clone();
         seg.status = SegmentStatus::Failed;
         seg.error_code = Some(code.clone());
-        match prev_error {
-            Some(prev) if prev != code => {
+        if !was_failed {
+            self.failed_count += 1;
+            self.bump_error_count(&code, 1);
+        } else if prev_error.as_deref() != Some(code.as_str()) {
+            if let Some(prev) = prev_error {
                 self.bump_error_count(&prev, -1);
-                self.bump_error_count(&code, 1);
             }
-            Some(_) => {}
-            None => {
-                self.failed_count += 1;
-                self.bump_error_count(&code, 1);
-            }
+            self.bump_error_count(&code, 1);
         }
         self.bump_revision();
         true
@@ -1775,7 +1780,6 @@ mod tests {
         );
 
         // retry_failed 重置失败段后：error_reasons 清空，重试成功后计入新 provider
-        job.recount_after_retry_reset();
         for seg in job.segments.iter_mut() {
             if seg.status == SegmentStatus::Failed {
                 seg.status = SegmentStatus::Pending;
@@ -1783,6 +1787,7 @@ mod tests {
                 seg.provider = None;
             }
         }
+        job.recount_after_retry_reset();
         assert!(job.snapshot().error_reasons.is_empty());
         job.mark_segment_done(2, "丙".into(), Some("tencent".into()));
         let snap = job.snapshot();
@@ -1802,6 +1807,54 @@ mod tests {
                     count: 1,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn recount_after_retry_reset_keeps_buckets_for_unreset_failed_segments() {
+        let specs = (0..4)
+            .map(|i| SegmentSpec {
+                kind: SegmentKind::Translate,
+                text: format!("段{i}"),
+            })
+            .collect();
+        let mut job = DocumentJob::new("j".into(), "a.txt".into(), "en".into(), None, specs);
+        assert!(job.mark_running());
+        assert!(job.mark_segment_failed(0, "NETWORK_ERROR".into()));
+        assert!(job.mark_segment_failed(1, "NETWORK_ERROR".into()));
+        assert!(job.mark_segment_failed(2, "TIMEOUT".into()));
+        assert!(job.mark_segment_running(3));
+        assert!(job.mark_cancelled());
+
+        // 取消只把 Running 退回 Pending，失败段仍是 Failed：recount 后桶必须与失败段一致
+        job.recount_after_retry_reset();
+        assert!(job.reopen_for_retry());
+        let snap = job.snapshot();
+        assert_eq!(snap.failed, 3);
+        assert_eq!(snap.error_reasons.iter().map(|r| r.count).sum::<usize>(), 3);
+
+        // 续跑中剩余 Pending 段再次以相同错误码失败：失败总数与原因桶同步 +1
+        assert!(job.mark_segment_running(3));
+        assert!(job.mark_segment_failed(3, "NETWORK_ERROR".into()));
+        let snap = job.snapshot();
+        assert_eq!(snap.failed, 4);
+        assert_eq!(
+            snap.error_reasons,
+            vec![
+                SegmentErrorCount {
+                    code: "NETWORK_ERROR".into(),
+                    count: 3,
+                },
+                SegmentErrorCount {
+                    code: "TIMEOUT".into(),
+                    count: 1,
+                },
+            ]
+        );
+        // NETWORK_ERROR 3 + TIMEOUT 1 = 4
+        assert_eq!(
+            snap.error_reasons.iter().map(|r| r.count).sum::<usize>(),
+            snap.failed
         );
     }
 

@@ -192,6 +192,14 @@ export async function validateProvider(providerId: string): Promise<boolean> {
   return invoke("validate_provider", { providerId });
 }
 
+/** 用候选凭证临时验证翻译源（不写配置、不改默认源），用于首次向导。 */
+export async function validateProviderWithCredentials(
+  providerId: string,
+  credentials: Record<string, string>
+): Promise<boolean> {
+  return invoke("validate_provider_with_credentials", { providerId, credentials });
+}
+
 /**
  * 手动覆盖敏感过滤：翻译最近一条被拦截的剪贴板内容。
  *
@@ -200,6 +208,11 @@ export async function validateProvider(providerId: string): Promise<boolean> {
  */
 export async function translateFilteredText(): Promise<boolean> {
   return invoke("translate_filtered_text");
+}
+
+/** 通知所有窗口同步移除带指定业务 key 的 Toast（前端无 allow-emit 权限，由后端广播） */
+export async function dismissToast(key: string): Promise<void> {
+  return invoke("dismiss_toast", { key });
 }
 
 // ---- 配置 Commands ----
@@ -217,6 +230,13 @@ export async function setConfigBatch(
   updates: [string, string][]
 ): Promise<void> {
   return invoke("set_config_batch", { updates });
+}
+
+/** 显式清除指定翻译源的全部已存密钥（不影响其它翻译源凭证与加密格式）。 */
+export async function clearProviderCredentials(
+  providerId: string
+): Promise<void> {
+  return invoke("clear_provider_credentials", { providerId });
 }
 
 /**
@@ -293,8 +313,16 @@ export async function toggleStarRecord(id: string): Promise<boolean> {
   return invoke("toggle_star_record", { id });
 }
 
-export async function exportHistory(): Promise<string> {
-  return invoke("export_history");
+/**
+ * 导出历史记录为 JSON 字符串。
+ * 传入筛选条件（`search` / `starred_only` / `source_type` / `language_pair` / `provider`）
+ * 时按当前筛选导出全部匹配记录（不受分页限制）；不传参数导出全库。
+ */
+export async function exportHistory(
+  filters?: Omit<HistoryQuery, "limit" | "offset">
+): Promise<string> {
+  if (!filters) return invoke("export_history");
+  return invoke("export_history", { params: { ...filters, limit: 0, offset: 0 } });
 }
 
 /**

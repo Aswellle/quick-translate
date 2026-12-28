@@ -378,7 +378,7 @@ async fn toggle_popup(app: &AppHandle) {
     let position = translation_flow::compute_popup_position_dpi(app, x, y);
     if translation_flow::show_popup_window(app, &position).await {
         let state = app.state::<AppState>();
-        state.popup_watch.begin();
+        state.popup_watch.begin(app);
         state
             .runtime
             .report_popup(crate::runtime::ComponentState::Healthy, None);

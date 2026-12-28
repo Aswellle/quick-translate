@@ -88,7 +88,16 @@ export default function App() {
 
   return (
     <div className="w-full h-full">
-      <ToastManager />
+      {/* 底部有固定操作栏的窗口（向导、翻译工作区）把 Toast 上移，避免遮住主按钮 */}
+      <ToastManager
+        positionClassName={
+          windowType === "onboarding"
+            ? "bottom-28"
+            : windowType === "manual"
+              ? "bottom-20"
+              : "bottom-4"
+        }
+      />
       {windowType === "popup"       && <PopupWindow />}
       {windowType === "settings"    && <SettingsWindow key={settingsInitialTab} initialTab={settingsInitialTab} />}
       {windowType === "history"     && <HistoryWindow />}

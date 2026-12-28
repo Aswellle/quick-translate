@@ -126,6 +126,20 @@ export async function run() {
     assert(submit.disabled, "空文本时翻译按钮应禁用");
     assert(submit.h >= 24, `按钮高度应 ≥24px，实际 ${submit.h}px`);
 
+    // 6b. 底部主操作与不存历史必须完整落在客户区视口内（不能被任务栏/窗口底边裁掉）
+    const footerVis = await ws.evaluate(`(() => {
+      const f = document.querySelector('footer');
+      const btn = f.querySelector('button');
+      const label = f.querySelector('label');
+      const b1 = btn.getBoundingClientRect();
+      const b2 = label.getBoundingClientRect();
+      return { btnBottom: b1.bottom, nhBottom: b2.bottom, innerH: window.innerHeight };
+    })()`);
+    assert(
+      footerVis.btnBottom <= footerVis.innerH && footerVis.nhBottom <= footerVis.innerH,
+      `底部操作必须完整可见：btn.bottom=${footerVis.btnBottom} nh.bottom=${footerVis.nhBottom} innerH=${footerVis.innerH}`
+    );
+
     // 语言选择器可达
     const selects = await ws.evaluate(`(() => {
       return [...document.querySelectorAll('select')].map(s => ({

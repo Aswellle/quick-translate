@@ -62,24 +62,28 @@ impl std::fmt::Display for ImportError {
             ImportError::UnsupportedFormat { ext } => {
                 write!(
                     f,
-                    "不支持的文件格式：.{}（支持 txt/md/docx/pdf/html/epub/odt/rtf/pptx/xlsx）",
+                    "不支持 .{} 格式。请选择 Word、PDF、PPT、Excel、TXT、Markdown、HTML 或 EPUB 等文档",
                     ext
                 )
             }
             ImportError::TooLarge { bytes } => write!(
                 f,
-                "文件过大（{} MB，上限 {} MB）",
-                bytes / (1024 * 1024),
+                "文件过大（约 {} MB），单个文件不能超过 {} MB",
+                (bytes + 512 * 1024) / (1024 * 1024),
                 MAX_IMPORT_BYTES / (1024 * 1024)
             ),
-            ImportError::ArchiveLimitExceeded => {
-                write!(f, "压缩包内容超出安全上限（条目数或解压体积）")
+            ImportError::ArchiveLimitExceeded => write!(
+                f,
+                "文档内部包含的内容过多，已超出安全处理上限，请拆分后重试"
+            ),
+            ImportError::MalformedArchive(msg) => {
+                write!(f, "文档已损坏或不是有效的文档文件（{}）", msg)
             }
-            ImportError::MalformedArchive(msg) => write!(f, "文档结构损坏：{}", msg),
-            ImportError::NoTextLayer => {
-                write!(f, "文档中没有可提取的文本（扫描件暂不支持 OCR）")
-            }
-            ImportError::ParseFailed(msg) => write!(f, "解析文档失败：{}", msg),
+            ImportError::NoTextLayer => write!(
+                f,
+                "文档中没有可翻译的文字；如果是扫描件或纯图片 PDF，暂不支持识别图片中的文字"
+            ),
+            ImportError::ParseFailed(msg) => write!(f, "无法读取文档内容：{}", msg),
             ImportError::Segment(e) => write!(f, "{}", e),
         }
     }
@@ -915,16 +919,13 @@ mod tests {
         match &err {
             ImportError::ParseFailed(msg) => {
                 assert!(msg.contains("内部对象规模过大"), "实际错误：{msg}");
-                assert!(
-                    msg.contains("为避免内存耗尽导致程序崩溃已停止加载"),
-                    "实际错误：{msg}"
-                );
+                assert!(msg.contains("为节省设备内存已暂停读取"), "实际错误：{msg}");
                 assert!(msg.contains("拆分后导入"), "实际错误：{msg}");
             }
             other => panic!("期望 ParseFailed，得到 {other:?}"),
         }
         assert!(
-            err.to_string().starts_with("解析文档失败："),
+            err.to_string().starts_with("无法读取文档内容："),
             "错误文案应保持统一前缀：{err}"
         );
     }

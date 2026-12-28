@@ -6,12 +6,14 @@ import {
   queryHistory,
   countHistory,
   clearHistory,
+  deleteHistoryRecord,
   exportHistory,
   exportHistoryToFile,
   getHistoryFilterOptions,
   getConfig,
   type AppError,
   type HistoryFilterOptions,
+  type TranslationRecord,
 } from "@/lib/commands";
 import { EVENTS } from "@/lib/constants";
 import { toast } from "@/components/ToastManager";
@@ -51,6 +53,9 @@ export function HistoryWindow() {
   const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const loadSeqRef = useRef(0);
   const [confirmClear, setConfirmClear] = useState(false);
+  // 单条删除确认弹窗挂在窗口根层级：遮罩覆盖整个窗口（标题栏与筛选栏一并冻结），
+  // 而不是只盖住下方列表区。
+  const [pendingDeleteRecord, setPendingDeleteRecord] = useState<TranslationRecord | null>(null);
   const [exporting, setExporting] = useState(false);
   const [exportFormat, setExportFormat] = useState<"json" | "markdown" | "html">("markdown");
   // 导出确认对话框：点「导出」先开框，确认后才落盘
@@ -200,11 +205,43 @@ export function HistoryWindow() {
     setExportDialogOpen(false);
   }, []);
 
+  const hasActiveConditions =
+    searchQuery.trim().length > 0 ||
+    starredOnly ||
+    sourceFilter !== null ||
+    languagePairFilter !== null ||
+    providerFilter !== null;
+
   const handleExport = useCallback(async () => {
+    // 导出范围必须与确认框展示的范围一致：用户在什么筛选/搜索结果下点导出，
+    // 写出的就是什么记录（含所有匹配页，不受当前分页截断），不能导成全库。
     setExportDialogOpen(false);
     setExporting(true);
     try {
-      const json = await exportHistory();
+      const {
+        searchQuery: q,
+        starredOnly: starred,
+        sourceFilter: src,
+        languagePairFilter: pair,
+        providerFilter: prov,
+      } = useHistoryStore.getState();
+      const hasConditions =
+        q.trim().length > 0 ||
+        starred ||
+        src !== null ||
+        pair !== null ||
+        prov !== null;
+      const json = await exportHistory(
+        hasConditions
+          ? {
+              search: q.trim() || undefined,
+              starred_only: starred || undefined,
+              source_type: src || undefined,
+              language_pair: pair || undefined,
+              provider: prov || undefined,
+            }
+          : undefined
+      );
       const records: Array<{
         id: string;
         source_text: string;
@@ -407,18 +444,27 @@ export function HistoryWindow() {
             <EmptyState
               hasSearch={!!searchQuery}
               searchQuery={searchQuery}
-              onClearSearch={() => setSearchQuery("")}
               starredOnly={starredOnly}
               hasFilter={
                 sourceFilter !== null ||
                 languagePairFilter !== null ||
                 providerFilter !== null
               }
+              onClearAllConditions={() => {
+                if (searchTimer.current) clearTimeout(searchTimer.current);
+                setSearchQuery("");
+                setStarredOnly(false);
+                handleFiltersChange({ source: null, languagePair: null, provider: null });
+              }}
             />
           )
         ) : (
           <>
-            <HistoryList records={records} searchQuery={searchQuery} />
+            <HistoryList
+              records={records}
+              searchQuery={searchQuery}
+              onRequestDelete={setPendingDeleteRecord}
+            />
             {isLoading && (
               <div className="absolute inset-x-0 bottom-0 h-0.5 overflow-hidden pointer-events-none">
                 <div className="h-full w-1/3 bg-[var(--system-blue)] animate-refresh-bar" />
@@ -480,12 +526,35 @@ export function HistoryWindow() {
         />
       )}
 
+      {pendingDeleteRecord && (
+        <ConfirmDialog
+          title="删除这条记录？"
+          description="删除后无法恢复"
+          confirmLabel="确认删除"
+          onConfirm={() => {
+            const id = pendingDeleteRecord.id;
+            setPendingDeleteRecord(null);
+            deleteHistoryRecord(id)
+              .then(() => {
+                useHistoryStore.getState().removeRecord(id);
+                toast("已删除", "success");
+              })
+              .catch((err) => {
+                toast("删除失败，请重试", "error");
+                console.error(err);
+              });
+          }}
+          onCancel={() => setPendingDeleteRecord(null)}
+        />
+      )}
+
       {/* ── 导出确认浮层：格式说明 + 条数 + 去向 ── */}
       {exportDialogOpen && !exporting && (
         <ExportDialog
           format={exportFormat}
           onFormatChange={setExportFormat}
           count={total}
+          filtered={hasActiveConditions}
           destination={exportDestination}
           fileName={`quicktranslate-history-${new Date().toISOString().slice(0, 10)}.${
             exportFormat === "markdown" ? "md" : exportFormat
@@ -520,19 +589,25 @@ function LoadingPlaceholder() {
 function EmptyState({
   hasSearch,
   searchQuery,
-  onClearSearch,
+  onClearAllConditions,
   starredOnly,
   hasFilter,
 }: {
   hasSearch: boolean;
   searchQuery: string;
-  onClearSearch: () => void;
+  onClearAllConditions: () => void;
   starredOnly: boolean;
   /** 来源/语言对/翻译源筛选激活中：空态是「筛选无结果」而非「没有记录」 */
   hasFilter: boolean;
 }) {
-  const filtered = hasSearch || hasFilter;
+  const filtered = hasSearch || hasFilter || starredOnly;
   const queryLabel = searchQuery.trim();
+  const clearLabel =
+    hasSearch && (hasFilter || starredOnly)
+      ? "清除全部条件"
+      : hasSearch
+        ? "清除搜索"
+        : "清除筛选";
   return (
     <div className="flex flex-col items-center justify-center h-full gap-3 text-[var(--text-secondary)] animate-fade-in">
       <div className="w-16 h-16 rounded-2xl bg-[var(--surface-tertiary)] dark:bg-[var(--surface-secondary)] flex items-center justify-center shadow-sm">
@@ -560,24 +635,24 @@ function EmptyState({
         {hasSearch && (
           <p className="text-[12px] text-[var(--text-secondary)]">试试其他关键词</p>
         )}
-        {!hasSearch && hasFilter && (
+        {!hasSearch && filtered && (
           <p className="text-[12px] text-[var(--text-secondary)]">
-            试一下放宽筛选条件，或点「清除筛选」
+            {`试一下放宽筛选条件，或点「${clearLabel}」`}
           </p>
         )}
-        {!filtered && !starredOnly && (
+        {!filtered && (
           <p className="text-[12px] text-[var(--text-secondary)]">
             复制文字即翻译，记录会自动保存在这里
           </p>
         )}
       </div>
-      {hasSearch && (
+      {filtered && (
         <button
           type="button"
-          onClick={onClearSearch}
+          onClick={onClearAllConditions}
           className="text-[12px] font-medium px-3 py-1.5 rounded-lg border border-[var(--border-primary)] text-[var(--text-primary)] hover:bg-[var(--hover-bg)] transition-colors"
         >
-          清除搜索
+          {clearLabel}
         </button>
       )}
     </div>
