@@ -176,7 +176,7 @@ function languageLabel(code: string): string {
 const BTN_SECONDARY =
   "inline-flex items-center justify-center h-7 px-2.5 rounded-md text-[11.5px] font-medium " +
   "bg-[var(--surface-primary)] border border-[var(--border-primary)] " +
-  "hover:bg-[var(--hover-bg)] transition-colors active:scale-95";
+  "hover:bg-[var(--hover-bg)] transition-[background-color,transform] active:scale-95";
 const BTN_DISABLED =
   "disabled:opacity-100 disabled:bg-[var(--surface-tertiary)] " +
   "disabled:text-[var(--text-secondary)] disabled:shadow-none " +
@@ -184,14 +184,14 @@ const BTN_DISABLED =
 const BTN_PRIMARY =
   "inline-flex items-center justify-center h-7 px-2.5 rounded-md text-[11.5px] font-medium " +
   "bg-[var(--accent-fill)] text-white hover:bg-[var(--accent-fill-hover)] " +
-  `transition-colors active:scale-95 ${BTN_DISABLED}`;
+  `transition-[background-color,transform] active:scale-95 ${BTN_DISABLED}`;
 const BTN_DANGER =
   "inline-flex items-center justify-center h-7 px-2.5 rounded-md text-[11.5px] font-medium " +
-  "text-red-700 dark:text-red-400 hover:bg-[var(--hover-bg)] transition-colors active:scale-95";
+  "text-red-700 dark:text-red-400 hover:bg-[var(--hover-bg)] transition-[background-color,transform] active:scale-95";
 
 const KBD_CHIP =
   "px-1.5 py-0.5 rounded-md border border-[var(--border-secondary)] " +
-  "bg-[var(--surface-secondary)] text-[10.5px] leading-none text-[var(--text-secondary)]";
+  "bg-[var(--surface-secondary)] text-[11px] leading-none text-[var(--text-secondary)]";
 
 /** 从 IPC 错误对象里取稳定的错误码（不读上游原始 message）。 */
 function errorCode(err: unknown): string {
@@ -1126,7 +1126,7 @@ export function ManualTranslateWindow() {
             disabled={!hasText}
             aria-disabled={submitting || undefined}
             className={[
-              "inline-flex items-center justify-center h-9 px-5 rounded-lg text-[13px] font-medium bg-[var(--accent-fill)] text-white shadow-sm transition-all hover:bg-[var(--accent-fill-hover)] active:scale-95",
+              "inline-flex items-center justify-center h-9 px-5 rounded-lg text-[13px] font-medium bg-[var(--accent-fill)] text-white shadow-sm transition-[background-color,transform,opacity] hover:bg-[var(--accent-fill-hover)] active:scale-95",
               BTN_DISABLED,
               submitting ? "opacity-70 cursor-progress active:scale-100" : "",
             ].join(" ")}
@@ -1400,7 +1400,7 @@ function DocumentPanel({
               onClick={onImport}
               disabled={importing}
               aria-busy={importing || undefined}
-              className={`mt-4 h-8 px-4 rounded-lg text-[12.5px] font-medium bg-[var(--accent-fill)] text-white shadow-sm transition-all hover:bg-[var(--accent-fill-hover)] active:scale-95 ${BTN_DISABLED}`}
+              className={`mt-4 h-8 px-4 rounded-lg text-[12.5px] font-medium bg-[var(--accent-fill)] text-white shadow-sm transition-[background-color,transform,opacity] hover:bg-[var(--accent-fill-hover)] active:scale-95 ${BTN_DISABLED}`}
             >
               {importing ? "正在打开…" : "选择文件…"}
             </button>
@@ -1469,7 +1469,7 @@ function DocumentPanel({
           </p>
           <span
             className={[
-              "inline-flex items-center gap-1.5 shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium",
+              "inline-flex items-center gap-1.5 shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium",
               STATE_TONES[job.state],
             ].join(" ")}
           >
@@ -1729,7 +1729,7 @@ function DocumentPanel({
                       {sourceBadge && (
                         <span
                           className={[
-                            "mb-1 inline-flex items-center rounded-full px-2 py-0.5 text-[10.5px] font-medium",
+                            "mb-1 inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium",
                             sourceBadge.tone === "cache"
                               ? "bg-amber-500/10 text-amber-800 dark:text-amber-400"
                               : "bg-blue-500/10 text-blue-700 dark:text-blue-400",
@@ -1739,7 +1739,7 @@ function DocumentPanel({
                         </span>
                       )}
                       {seg.status === "failed" && (
-                        <p className="mb-1 text-[10.5px] font-medium text-red-700 dark:text-red-400">
+                        <p className="mb-1 text-[11px] font-medium text-red-700 dark:text-red-400">
                           此段翻译失败：
                           {documentErrorMessage(seg.error_code ?? "UNKNOWN")}
                         </p>

@@ -102,8 +102,8 @@ export function ConfirmDialog({
             onClick={onConfirm}
             className={
               isWarning
-                ? "px-3.5 py-2 min-h-[32px] rounded-lg text-[12.5px] font-medium bg-[var(--accent-fill)] hover:bg-[var(--accent-fill-hover)] text-white transition-colors active:scale-95 shadow-sm"
-                : "px-3.5 py-2 min-h-[32px] rounded-lg text-[12.5px] font-medium bg-[var(--danger-fill)] hover:bg-[var(--danger-fill-hover)] text-white transition-colors active:scale-95 shadow-sm"
+                ? "px-3.5 py-2 min-h-[32px] rounded-lg text-[12.5px] font-medium bg-[var(--accent-fill)] hover:bg-[var(--accent-fill-hover)] text-white transition-[background-color,transform] active:scale-95 shadow-sm"
+                : "px-3.5 py-2 min-h-[32px] rounded-lg text-[12.5px] font-medium bg-[var(--danger-fill)] hover:bg-[var(--danger-fill-hover)] text-white transition-[background-color,transform] active:scale-95 shadow-sm"
             }
           >
             {confirmLabel}

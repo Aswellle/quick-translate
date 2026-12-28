@@ -133,7 +133,7 @@ export function ToastItem({
         <button
           type="button"
           onClick={handleAction}
-          className="ml-1 self-center shrink-0 min-h-[28px] px-2.5 rounded-md text-[12px] font-medium bg-[var(--accent-fill)] hover:bg-[var(--accent-fill-hover)] text-white transition-colors active:scale-95"
+          className="ml-1 self-center shrink-0 min-h-[28px] px-2.5 rounded-md text-[12px] font-medium bg-[var(--accent-fill)] hover:bg-[var(--accent-fill-hover)] text-white transition-[background-color,transform] active:scale-95"
         >
           {action.label}
         </button>

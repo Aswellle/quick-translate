@@ -756,6 +756,16 @@ select.workspace-select:focus {
   border-color: var(--system-blue);
   box-shadow: 0 0 0 3px var(--focus-ring);
 }
+/* 上面三条 :focus 规则（特异性 0,2,0）的 outline:none 会盖过全局 :focus-visible（0,1,0），
+   使键盘用户只看到 0.35/0.45 透明度光晕（对比度约 1.6:1，低于 WCAG 1.4.11 的 3:1）。
+   这里用同特异性补回实色轮廓；outline-offset 取 3px 正好落在 3px 柔光晕外侧，
+   让轮廓紧挨纯背景色（#007AFF 白底 4.02:1，#4DA3FF 深色卡片 ≥5.3:1）。 */
+.input-field:focus-visible,
+textarea.workspace-input:focus-visible,
+select.workspace-select:focus-visible {
+  outline: 2px solid var(--focus-ring-color);
+  outline-offset: 3px;
+}
 
 /* ============================================================
    Buttons
