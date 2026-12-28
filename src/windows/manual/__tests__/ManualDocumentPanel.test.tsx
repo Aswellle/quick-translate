@@ -246,7 +246,7 @@ describe("ManualTranslateWindow 文稿面板", () => {
     expect(container.textContent).toContain("导出 DOCX");
     expect(container.textContent).toContain("保留格式与排版");
     expect(container.textContent).toContain(
-      "保留字体、样式和排版结构；译文变长时换行或分页可能略有变化。"
+      "保留字体、样式和排版结构；译文变长时换行或分页可能略有变化，文本框内的长文字可能超出边框。"
     );
     expect(container.textContent).not.toContain("不保留原版式");
     expect(container.textContent).toContain("待开始");
@@ -682,7 +682,7 @@ describe("ManualTranslateWindow 文稿面板", () => {
 
     expect(container.textContent).toContain("保留格式与排版");
     expect(container.textContent).toContain(
-      "保留字体、样式和排版结构；译文变长时换行或分页可能略有变化。"
+      "保留字体、样式和排版结构；译文变长时换行或分页可能略有变化，文本框内的长文字可能超出边框。"
     );
     expect(container.textContent).toContain("导出 RTF");
     expect(container.textContent).not.toContain("仅纯文本");
@@ -861,7 +861,7 @@ describe("ManualTranslateWindow 文稿面板", () => {
     mockedPick.mockResolvedValue("C:/docs/clean.docx");
     mockedImport.mockResolvedValue({
       ...INFO,
-      warnings: [{ code: "docx_reflow", message: "译文长度变化可能引起换行与分页变化" }],
+      warnings: [{ code: "docx_fields_preserved", message: "页码等自动更新的编号保持原样" }],
     });
     render();
     openDocumentTab();
@@ -877,7 +877,7 @@ describe("ManualTranslateWindow 文稿面板", () => {
         primary_provider: "deepl",
         providers: [{ provider: "deepl", count: 3 }],
         warnings: [
-          { code: "docx_reflow", message: "译文长度变化可能引起换行与分页变化，共 3 段" },
+          { code: "docx_fields_preserved", message: "页码等自动更新的编号保持原样（3 处）" },
         ],
       })
     );
@@ -886,9 +886,29 @@ describe("ManualTranslateWindow 文稿面板", () => {
     expect(container.querySelector('[aria-label="翻译来源分布"]')).toBeNull();
     expect(container.textContent).not.toContain("主力源");
     const items = Array.from(container.querySelectorAll("li")).filter((li) =>
-      li.textContent?.includes("译文长度变化可能引起换行与分页变化")
+      li.textContent?.includes("页码等自动更新的编号保持原样")
     );
     expect(items).toHaveLength(1);
-    expect(items[0].textContent).toContain("共 3 段");
+    expect(items[0].textContent).toContain("（3 处）");
+  });
+
+  it("每份文件固定发出的通用版式重排提示不再与徽标下的版式说明重复展示", async () => {
+    mockedPick.mockResolvedValue("C:/docs/note.rtf");
+    mockedImport.mockResolvedValue({
+      ...INFO,
+      file_name: "note.rtf",
+      format: "rtf",
+      export_extension: "rtf",
+      structure_preservation: "structure_preserved",
+      warnings: [{ code: "rtf_reflow", message: "保留 RTF 字体、样式、表格与分页控制" }],
+    });
+    render();
+    openDocumentTab();
+    clickByText(container, "选择文件…");
+    await flush();
+
+    expect(container.textContent).toContain("保留格式与排版 · 导出 RTF");
+    expect(container.textContent).toContain("译文变长时换行或分页可能略有变化");
+    expect(container.textContent).not.toContain("原文与导出说明");
   });
 });

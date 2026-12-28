@@ -132,7 +132,7 @@ function preservationSummary(
     }
     return {
       badge: "保留格式与排版",
-      detail: "保留字体、样式和排版结构；译文变长时换行或分页可能略有变化。",
+      detail: "保留字体、样式和排版结构；译文变长时换行或分页可能略有变化，文本框内的长文字可能超出边框。",
     };
   }
   if (level === "partial") {
@@ -149,6 +149,13 @@ function preservationSummary(
 
 /** 合并导入与任务快照里的说明提示：同一 code（含 part）只保留最新的一条，
  *  避免导入分析与任务快照中同一告警因补充了段数统计而重复出现两行。 */
+const GENERIC_REFLOW_WARNING_CODES = new Set([
+  "pdf_layout_partial",
+  "docx_reflow",
+  "odt_reflow",
+  "rtf_reflow",
+]);
+
 function mergeWarnings(
   doc: ImportedDocumentInfo | null,
   job: DocumentJobSnapshot | null
@@ -156,6 +163,9 @@ function mergeWarnings(
   const indexByKey = new Map<string, number>();
   const out: DocumentWarning[] = [];
   for (const w of [...(doc?.warnings ?? []), ...(job?.warnings ?? [])]) {
+    // 这四种版式重排提示每份对应格式都会固定发出，其含义已由上方徽标下的
+    // 「保留格式/换行说明」一句概括；不再在下方逐条重复展示，后端数据保持不变。
+    if (GENERIC_REFLOW_WARNING_CODES.has(w.code)) continue;
     const key = `${w.code}\u0001${w.part ?? ""}`;
     const existing = indexByKey.get(key);
     if (existing !== undefined) {
