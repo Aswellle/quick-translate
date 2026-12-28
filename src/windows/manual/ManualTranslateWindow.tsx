@@ -1459,7 +1459,7 @@ function DocumentPanel({
           详情、版式风险与来源分布移到下方正文区，随滚动完整查看。 */}
       <div
         data-testid="doc-sticky-toolbar"
-        className="sticky top-0 z-10 -mx-4 px-4 pt-2.5 pb-2.5 bg-[var(--surface-primary)] border-b border-[var(--border-secondary)] shadow-sm"
+        className="sticky top-0 z-10 -mx-4 px-4 pt-2 pb-2 max-h-[calc(100dvh-150px)] overflow-y-auto bg-[var(--surface-primary)] border-b border-[var(--border-secondary)] shadow-sm"
       >
         <div className="flex items-center gap-2">
           <p
