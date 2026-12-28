@@ -248,7 +248,7 @@ export async function run() {
           const dlg = document.querySelector('[role="alertdialog"]');
           if (!dlg) return;
           const ok = [...dlg.querySelectorAll("button")].find(
-            (b) => /清除|确定|确认/.test(b.textContent ?? "")
+            (b) => (b.textContent ?? "").trim() === "放弃翻译"
           );
           if (ok) ok.click();
         })()`
