@@ -284,6 +284,11 @@ export function PopupWindow() {
       // e.target 在冒泡到 window 前已脱离文档（如按钮内部图标随状态切换被替换）
       // 时，不能用 popup.contains 把它当成「点击窗体外部」。
       if (!(e.target instanceof Node) || !e.target.isConnected) return;
+      // Toast 层挂在 App 根节点，位于 popupRef 卡片容器之外、同一个浮窗窗口之内。
+      // 用户点 Toast 的「仍然翻译」或关闭 × 是在处置通知，不是点击窗外关闭浮窗；
+      // 否则刚放行的新结果浮窗会在 90ms 淡出后被立即隐藏。
+      if (e.target instanceof Element && e.target.closest("[data-qt-toast-root]")) return;
+
       if (!popup.contains(e.target)) {
         handleClose();
       }

@@ -142,6 +142,7 @@ export function ToastManager({
   // 按规范以 assertive 播报，不被 polite 的空闲队列拖延。
   return (
     <div
+      data-qt-toast-root=""
       className={`fixed ${positionClassName} left-1/2 -translate-x-1/2 z-50 flex flex-col gap-2 items-center pointer-events-none`}
       aria-live="polite"
     >
