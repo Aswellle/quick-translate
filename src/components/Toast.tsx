@@ -114,7 +114,7 @@ export function ToastItem({
         if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setPaused(false);
       }}
       className={[
-        "flex items-start gap-2.5 px-3.5 py-2.5 rounded-xl w-fit max-w-[min(24rem,calc(100vw-2rem))] pointer-events-auto",
+        "flex items-start gap-2.5 px-3.5 py-2.5 rounded-xl w-fit max-w-[min(24rem,100%)] pointer-events-auto",
         "bg-[var(--surface-primary)] dark:bg-[var(--surface-secondary)]",
         "border border-[var(--border-secondary)]",
         "shadow-macos",
@@ -126,14 +126,14 @@ export function ToastItem({
       <span className="mt-0.5 shrink-0 inline-flex" aria-hidden="true">
         {TOAST_ICONS[type]}
       </span>
-      <span className="flex-1 min-w-0 text-[var(--text-primary)] text-[12.5px] leading-relaxed break-words [overflow-wrap:anywhere]">
+      <span className="flex-1 min-w-0 text-[var(--text-primary)] text-[12.5px] leading-relaxed break-words">
         {message}
       </span>
       {action && (
         <button
           type="button"
           onClick={handleAction}
-          className="ml-1 self-center shrink-0 min-h-[28px] px-2.5 rounded-md text-[12px] font-medium bg-[var(--accent-fill)] hover:bg-[var(--accent-fill-hover)] text-white transition-[background-color,transform] active:scale-95"
+          className="ml-1 self-center shrink-0 whitespace-nowrap min-h-[28px] px-2.5 rounded-md text-[12px] font-medium bg-[var(--accent-fill)] hover:bg-[var(--accent-fill-hover)] text-white transition-[background-color,transform] active:scale-95"
         >
           {action.label}
         </button>
