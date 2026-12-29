@@ -694,7 +694,13 @@ export function ManualTranslateWindow() {
 
   const onPause = useCallback(async () => {
     if (!job) return;
-    await pauseDocumentJob(job.job_id).catch(() => undefined);
+    // 暂停/取消都是工具条上的主操作：失败时静默会让状态徽标纹丝不动，
+    // 读起来就是按钮坏了。与 onRetry 一致地把后端原因说出来。
+    try {
+      await pauseDocumentJob(job.job_id);
+    } catch (err) {
+      toast(errorText(err), "error");
+    }
   }, [job]);
 
   const onResume = useCallback(async () => {
@@ -723,7 +729,12 @@ export function ManualTranslateWindow() {
 
   const onCancel = useCallback(async () => {
     if (!job) return;
-    await cancelDocumentJob(job.job_id).catch(() => undefined);
+    // 与暂停同理：取消失败时必须说出来，否则按钮看起来毫无反应。
+    try {
+      await cancelDocumentJob(job.job_id);
+    } catch (err) {
+      toast(errorText(err), "error");
+    }
   }, [job]);
 
   const onRetry = useCallback(async () => {
@@ -745,10 +756,20 @@ export function ManualTranslateWindow() {
       const ext = doc?.export_extension || job.export_extension || "txt";
       const fileName = `${base}-译文.${ext}`;
       const written = await exportDocumentToFile(job.job_id, fileName);
-      // 只展示用户保存的文件名，不把完整磁盘目录平铺在底部浮层里。
+      // 只给出目录末级与文件名：导出位置由设置页决定、窗口内不可见，
+      // 成功提示若不给出处，用户仍要自己去猜文件落在哪；完整磁盘路径
+      // 会把这个短命浮层撑成一行满屏目录，不如只留最后一层。
       if (written) {
-        const savedName = written.split(/[\\/]/).pop() || fileName;
-        toast(`已导出 ${savedName}`, "success", 5000);
+        const parts = written.split(/[\\/]/);
+        const savedName = parts.pop() || fileName;
+        const dirTail = parts.pop();
+        toast(
+          dirTail
+            ? `已导出到「${dirTail}」文件夹：${savedName}`
+            : `已导出 ${savedName}`,
+          "success",
+          5000
+        );
       }
     } catch (err) {
       toast(errorText(err), "error");
@@ -759,6 +780,11 @@ export function ManualTranslateWindow() {
 
   const isTerminal = job
     ? ["completed", "partial", "cancelled", "failed"].includes(job.state)
+    : false;
+  /** 后端只允许 Completed/Partial 导出：清除确认里的「先导出」提示
+   *  必须与屏幕上真实存在的按钮一致，否则把用户指向一个不存在的出路。 */
+  const jobCanExport = job
+    ? job.state === "completed" || job.state === "partial"
     : false;
   /** 当前任务是否已有值得确认的进展：正在运行/排队暂停、或已产出译文/失败段。
    *  从未启动的 pending 任务（如敏感门取消后停在待开始）不算「正在进行的翻译」。 */
@@ -1207,7 +1233,11 @@ export function ManualTranslateWindow() {
           description={
             confirm.kind === "discard"
               ? isTerminal
-                ? "当前的译文和任务记录将被清除且无法恢复。如需保留译文，请先点击导出。"
+                ? jobCanExport
+                  ? "当前的译文和任务记录将被清除且无法恢复。如需保留译文，请先点击导出。"
+                  : (job?.done ?? 0) > 0
+                    ? "当前的译文和任务记录将被清除且无法恢复。如需保留译文，请先用「复制全部译文」。"
+                    : "当前的任务记录将被清除且无法恢复。"
                 : "正在进行的翻译会停止，已翻译的内容不会保存到历史记录，也无法找回。"
               : jobHasWork
                 ? "当前文稿尚未导出的译文和翻译进度将被丢弃，且无法恢复。"
