@@ -911,4 +911,45 @@ describe("ManualTranslateWindow 文稿面板", () => {
     expect(container.textContent).toContain("译文变长时换行或分页可能略有变化");
     expect(container.textContent).not.toContain("原文与导出说明");
   });
+
+  it("页签 aria-controls 不悬空，窗口提供 h1 主标题与说明小节 h2 标题层级", async () => {
+    mockedPick.mockResolvedValue("C:/docs/report.docx");
+    mockedImport.mockResolvedValue({
+      ...INFO,
+      warnings: [{ code: "docx_fields_preserved", message: "页码等自动更新的编号保持原样（2 处）" }],
+    });
+    render();
+
+    expect(container.querySelector("h1")?.textContent).toBe("翻译工作区");
+    const assertControlsResolve = () => {
+      const tabs = Array.from(container.querySelectorAll<HTMLElement>('[role="tab"]'));
+      expect(tabs.length).toBeGreaterThan(0);
+      for (const tab of tabs) {
+        const targetId = tab.getAttribute("aria-controls");
+        if (!targetId) continue;
+        expect(
+          document.getElementById(targetId),
+          `aria-controls="${targetId}" 必须指向 DOM 中真实存在的元素`
+        ).not.toBeNull();
+      }
+      const selectedModeTab = container.querySelector(
+        '[aria-label="翻译模式"] [role="tab"][aria-selected="true"]'
+      )!;
+      expect(selectedModeTab.getAttribute("aria-controls")).toBeTruthy();
+    };
+
+    assertControlsResolve();
+    openDocumentTab();
+    assertControlsResolve();
+
+    clickByText(container, "选择文件…");
+    await flush();
+    assertControlsResolve();
+
+    const heading = Array.from(container.querySelectorAll("h2")).find(
+      (h) => h.textContent?.trim() === "原文与导出说明"
+    );
+    expect(heading, "原文与导出说明应为 h2 小节标题").toBeTruthy();
+    expect(container.querySelector('[aria-label="翻译来源分布"]')).toBeNull();
+  });
 });

@@ -884,6 +884,10 @@ export function ManualTranslateWindow() {
 
   return (
     <div className="relative overflow-hidden flex flex-col h-full bg-[var(--surface-primary)] text-[var(--text-primary)]">
+      {/* 窗口的文档标题：视觉上重复了顶栏的页签名，但对读屏用户是唯一的
+          标题导航入口 —— 此前整个工作区没有 h1–h6，几百段的文稿页只能
+          从头线性读。 */}
+      <h1 className="sr-only">翻译工作区</h1>
       <div className="sr-only" role="status">
         {liveStatus}
       </div>
@@ -909,12 +913,16 @@ export function ManualTranslateWindow() {
               ["document", "文稿翻译"],
             ] as const
           ).map(([key, label]) => (
+            // 非当前页签的面板整块卸载：只在选中的页签上保留 aria-controls，
+            // 否则 IDREF 指向不存在的元素，读屏会读到「控制一个不存在的区域」。
             <button
               key={key}
               id={`workspace-mode-tab-${key}`}
               role="tab"
               aria-selected={mode === key}
-              aria-controls={`workspace-mode-panel-${key}`}
+              aria-controls={
+                mode === key ? `workspace-mode-panel-${key}` : undefined
+              }
               tabIndex={mode === key ? 0 : -1}
               type="button"
               onClick={() => setMode(key)}
@@ -1711,9 +1719,9 @@ function DocumentPanel({
         </p>
         {warnings.length > 0 && (
           <div className="mt-2 rounded-lg bg-[var(--surface-primary)] px-2.5 py-2">
-            <p className="text-[12px] font-medium text-[var(--text-secondary)]">
+            <h2 className="text-[12px] font-medium text-[var(--text-secondary)]">
               原文与导出说明
-            </p>
+            </h2>
             <ul className="mt-1 space-y-1 pl-4 list-disc text-[12px] leading-relaxed text-[var(--text-secondary)]">
               {warnings.map((w) => (
                 <li key={`${w.code}:${w.part ?? ""}`}>{w.message}</li>
