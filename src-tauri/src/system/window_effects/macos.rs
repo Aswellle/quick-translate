@@ -202,7 +202,7 @@ pub fn platform_apply<R: tauri::Runtime>(
     let reduced = req.reduced_transparency;
     // Tauri `set_effects` 内部同样调用 `run_on_main_thread`：已在主线程时同步执行完
     // vibrancy 子视图挂载/撤除，因此同一主线程闭包里紧接着读回 tag 是准确的（无需再排一次队列）。
-    let apply_on_main = |w: &WebviewWindow<R>| -> (MaterialKind, MaterialStatus) {
+    let apply_on_main = move |w: &WebviewWindow<R>| -> (MaterialKind, MaterialStatus) {
         if let Some(ns_window) = retain_ns_window(w) {
             apply_appearance_on_main(&ns_window, req.dark, req.follow_system);
         }
