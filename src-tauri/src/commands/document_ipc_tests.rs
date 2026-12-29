@@ -929,12 +929,17 @@ fn ipc_cancelled_job_resumes_remaining_and_snapshot_exposes_recovery_fields() {
             info["translatable_segments"]
         );
         fx.ok("start_document_job", json!({ "jobId": job_id }));
-        // 等至少 1 段完成（MockProvider 毫秒级，3 段可能在几十毫秒内全跑完；
-        // 若跑太快就直接 cancel 再验证 retry/resume 对 completed 的拒绝）
+        // MockProvider 毫秒级，后台循环可能在 cancel 执行前已把全部段翻完并进入
+        // Completed；后者是终态，cancel 按设计不会把 Completed 改写成 Cancelled。
+        // 两种结束态都是合法结果：按实际分支断言，避免计时竞态造成偶发失败。
         fx.ok("cancel_document_job", json!({ "jobId": job_id }));
         tokio::time::sleep(Duration::from_millis(200)).await;
         let mid = fx.ok("get_document_job", json!({ "jobId": job_id }));
-        assert_eq!(mid["state"], "cancelled");
+        let mid_state = mid["state"].as_str().unwrap_or_default().to_string();
+        assert!(
+            mid_state == "cancelled" || mid_state == "completed",
+            "取消后任务只能处于 cancelled 或已自然完成的 completed，实际: {mid}"
+        );
 
         // 快照列表包含 total_chars 且顺序稳定
         let jobs1 = fx.ok("list_document_jobs", json!({}));
@@ -944,14 +949,39 @@ fn ipc_cancelled_job_resumes_remaining_and_snapshot_exposes_recovery_fields() {
         let this = jobs1.as_array().unwrap().iter().find(|j| j["job_id"] == job_id).unwrap();
         assert!(this["total_chars"].as_u64().unwrap() >= (text.chars().count() as u64 - 10));
 
-        // 恢复路径 1：retry_document_job（前端「继续翻译」按钮走此路径）
+        // 恢复路径 1：retry_document_job（前端「继续翻译」按钮走此路径）。
+        // - completed：已完成任务不得被 retry 复活；
+        // - cancelled 且仍有未完成段：retry 必须返回 true 并补跑到 completed（成功段不重译）；
+        // - cancelled 但所有段均已写回（取消落在 settle 之前的窗口）：无剩余段可重试，
+        //   retry 返回 false 且状态保持 cancelled。
         let retried = fx.ok("retry_document_job", json!({ "jobId": job_id }));
-        if retried == Value::Bool(true) {
-            let done = fx.wait_for_job_state(&job_id, "completed", Duration::from_secs(10)).await;
-            assert_eq!(done["failed"], 0);
-            assert_eq!(done["done"], done["translatable"]);
-            // 已完成后再 retry/resume 都返回 false 或 no-op，不复活 Completed
-            assert_eq!(fx.ok("retry_document_job", json!({ "jobId": job_id })), Value::Bool(false));
+        match mid_state.as_str() {
+            "completed" => {
+                assert_eq!(retried, Value::Bool(false), "已完成的任务不应被 retry 复活");
+                assert_eq!(mid["done"], mid["translatable"]);
+                assert_eq!(mid["failed"], 0);
+                assert_eq!(fx.job_state(&job_id), "completed");
+            }
+            "cancelled" if retried == Value::Bool(true) => {
+                assert!(
+                    mid["done"].as_u64() < mid["translatable"].as_u64()
+                        || mid["failed"].as_u64().unwrap_or(0) > 0,
+                    "还有可重试分段的取消任务被拉起 {mid}"
+                );
+                let done = fx.wait_for_job_state(&job_id, "completed", Duration::from_secs(10)).await;
+                assert_eq!(done["failed"], 0);
+                assert_eq!(done["done"], done["translatable"]);
+                // 已完成后再 retry 返回 false，不复活 Completed
+                assert_eq!(fx.ok("retry_document_job", json!({ "jobId": job_id })), Value::Bool(false));
+            }
+            "cancelled" => {
+                assert_eq!(retried, Value::Bool(false), "无剩余段的取消任务不应触发重试");
+                assert_eq!(mid["state"], "cancelled");
+                assert_eq!(mid["done"], mid["translatable"]);
+                assert_eq!(mid["failed"], 0);
+                assert_eq!(fx.job_state(&job_id), "cancelled");
+            }
+            _ => unreachable!(),
         }
 
         // 恢复路径 2：另起一个慢速任务（MOCK_TIMEOUT 触发失败或排队），直接在 pending 阶段取消再 resume
