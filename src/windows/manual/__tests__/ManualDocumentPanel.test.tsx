@@ -237,7 +237,7 @@ describe("ManualTranslateWindow 文稿面板", () => {
     );
     expect(fileName, "文件卡片必须展示文件名").toBeTruthy();
     expect(fileName!.className, "长文件名应换行完整显示").not.toContain("truncate");
-    expect(container.textContent).toContain("1,234 字");
+    expect(container.textContent).toContain("1,234 字符");
     expect(container.textContent).toContain("0 / 3 段");
     expect(container.textContent).not.toContain("3 段待翻译");
     expect(container.textContent).toContain("共 3 页");
@@ -951,5 +951,67 @@ describe("ManualTranslateWindow 文稿面板", () => {
     );
     expect(heading, "原文与导出说明应为 h2 小节标题").toBeTruthy();
     expect(container.querySelector('[aria-label="翻译来源分布"]')).toBeNull();
+  });
+
+  it("文稿尚无分段时保留阅读方式页签骨架并给出方向明确的占位说明", async () => {
+    mockedPick.mockResolvedValue("C:/docs/report.docx");
+    mockedImport.mockResolvedValue(INFO);
+    mockedSegments.mockResolvedValue([]);
+    render();
+    openDocumentTab();
+
+    // 未导入任务时不显示文稿阅读工具条
+    expect(container.querySelector('[aria-label="阅读方式"]')).toBeNull();
+
+    clickByText(container, "选择文件…");
+    await flush();
+
+    const tablist = container.querySelector('[aria-label="阅读方式"]') as HTMLElement;
+    expect(tablist, "待开始态也应保留阅读方式页签骨架").not.toBeNull();
+    const viewPanel = container.querySelector("#workspace-view-panel") as HTMLElement;
+    expect(viewPanel).not.toBeNull();
+    expect(viewPanel.getAttribute("role")).toBe("tabpanel");
+    expect(viewPanel.closest(".sticky")).toBeNull();
+    for (const tab of Array.from(tablist.querySelectorAll<HTMLElement>('[role="tab"]'))) {
+      expect(document.getElementById(tab.getAttribute("aria-controls")!)).toBe(viewPanel);
+    }
+
+    // pending 且 0 段：指引去点「开始翻译」；复制全部译文禁用
+    expect(viewPanel.textContent).toContain("点上方「开始翻译」，译文会按段落显示在这里。");
+    const copyBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => (b.textContent ?? "").trim() === "复制全部译文"
+    ) as HTMLButtonElement;
+    expect(copyBtn.disabled).toBe(true);
+
+    // 运行中但仍未产出首个分段：告知译文将陆续出现，而非保持待开始的措辞
+    emitProgress(snap({ revision: 2, state: "running", done: 0, progress: 0 }));
+    await flush();
+    expect(viewPanel.textContent).toContain("译文会按段落陆续显示在这里。");
+    expect(viewPanel.textContent).not.toContain("点上方「开始翻译」");
+
+    // 原文视图下占位措辞跟随当前阅读方式
+    clickByText(container, "原文");
+    expect(container.querySelector("#workspace-view-panel")!.textContent).toContain(
+      "文稿分段会陆续显示在这里。"
+    );
+  });
+
+  it("暂停说明与字符单位文案与实际按钮名称及上限口径一致", async () => {
+    mockedPick.mockResolvedValue("C:/docs/report.docx");
+    mockedImport.mockResolvedValue(INFO);
+    render();
+    expect(container.querySelector("#workspace-no-history-hint")!.textContent).toContain(
+      "超过 5000 字符的分段翻译本身就不会写入历史。"
+    );
+
+    openDocumentTab();
+    clickByText(container, "选择文件…");
+    await flush();
+    expect(container.textContent).toContain("共 1,234 字符");
+
+    emitProgress(snap({ revision: 2, state: "paused", done: 1, progress: 25 }));
+    await flush();
+    expect(container.textContent).toContain("点「继续翻译」将从下一段接着翻译");
+    expect(container.textContent).not.toContain("点「继续」将");
   });
 });

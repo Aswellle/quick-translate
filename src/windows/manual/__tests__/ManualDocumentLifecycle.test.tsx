@@ -262,7 +262,7 @@ describe("ManualTranslateWindow 文稿生命周期补全测试", () => {
     expect(container.textContent).toContain("current.html");
     expect(container.textContent).not.toContain("old.txt");
     expect(container.textContent).toContain("2 / 4 段");
-    expect(container.textContent).toContain("共 1,234 字");
+    expect(container.textContent).toContain("共 1,234 字符");
     expect(container.textContent).toContain("HTML 文件");
     expect(container.textContent).toContain("保留格式与排版");
 
