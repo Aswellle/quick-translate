@@ -942,7 +942,7 @@ export function ManualTranslateWindow() {
           <div className="min-w-0">
             <label
               htmlFor="workspace-source-lang"
-              className="block mb-1 px-0.5 text-[11px] font-medium text-[var(--text-tertiary)]"
+              className="block mb-1 px-0.5 text-[12px] font-medium text-[var(--text-tertiary)]"
             >
               源语言
             </label>
@@ -1000,7 +1000,7 @@ export function ManualTranslateWindow() {
           <div className="min-w-0">
             <label
               htmlFor="workspace-target-lang"
-              className="block mb-1 px-0.5 text-[11px] font-medium text-[var(--text-tertiary)]"
+              className="block mb-1 px-0.5 text-[12px] font-medium text-[var(--text-tertiary)]"
             >
               目标语言
             </label>
@@ -1064,7 +1064,7 @@ export function ManualTranslateWindow() {
               <span
                 id="workspace-char-count"
                 className={[
-                  "text-[11px] tabular-nums",
+                  "text-[12px] tabular-nums",
                   overLimit
                     ? "text-orange-700 dark:text-orange-400 font-medium"
                     : "text-[var(--text-tertiary)]",
@@ -1539,7 +1539,7 @@ function DocumentPanel({
           </button>
         </div>
 
-        <div className="mt-1.5 flex items-center gap-2 text-[11px] text-[var(--text-tertiary)]">
+        <div className="mt-1.5 flex items-center gap-2 text-[12px] text-[var(--text-tertiary)]">
           <span className="tabular-nums shrink-0">
             {job.done} / {job.translatable} 段
             {job.failed > 0 && ` · ${job.failed} 段失败`}
@@ -1565,7 +1565,7 @@ function DocumentPanel({
         </div>
 
         {job.group_count > 1 && (
-          <p className="mt-1 text-[11px] tabular-nums text-[var(--text-tertiary)]">
+          <p className="mt-1 text-[12px] tabular-nums text-[var(--text-tertiary)]">
             {job.state === "pending" ? (
               <>
                 将按 {job.group_count.toLocaleString("en-US")} 组依次翻译（每组最多{" "}
@@ -1682,7 +1682,7 @@ function DocumentPanel({
               </button>
             ))}
           </div>
-          <span className="text-[11px] tabular-nums text-[var(--text-tertiary)]">
+          <span className="text-[12px] tabular-nums text-[var(--text-tertiary)]">
             共 {job.total} 段
           </span>
           <div className="-mr-1 ml-auto">
@@ -1799,7 +1799,7 @@ function DocumentPanel({
                             </span>
                           )}
                           {seg.status === "failed" && (
-                            <p className="mb-1 text-[11px] font-medium text-red-700 dark:text-red-400">
+                            <p className="mb-1 text-[12px] font-medium text-red-700 dark:text-red-400">
                               此段翻译失败：
                               {documentErrorMessage(seg.error_code ?? "UNKNOWN")}
                             </p>

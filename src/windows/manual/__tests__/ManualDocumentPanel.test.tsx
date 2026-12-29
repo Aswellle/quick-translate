@@ -1014,4 +1014,87 @@ describe("ManualTranslateWindow 文稿面板", () => {
     expect(container.textContent).toContain("点「继续翻译」将从下一段接着翻译");
     expect(container.textContent).not.toContain("点「继续」将");
   });
+
+  it("语言标签、字符计数与文稿进度元信息使用 12px 字号（11px 只留给胶囊徽标）", async () => {
+    mockedPick.mockResolvedValue("C:/docs/report.docx");
+    mockedImport.mockResolvedValue(INFO);
+    render();
+
+    const sourceLabel = container.querySelector('label[for="workspace-source-lang"]')!;
+    const targetLabel = container.querySelector('label[for="workspace-target-lang"]')!;
+    const charCount = container.querySelector("#workspace-char-count")!;
+    for (const el of [sourceLabel, targetLabel, charCount]) {
+      expect(el.className).toContain("text-[12px]");
+      expect(el.className).not.toContain("text-[11px]");
+    }
+
+    openDocumentTab();
+    clickByText(container, "选择文件…");
+    await flush();
+    emitProgress(
+      snap({
+        revision: 2,
+        state: "paused",
+        done: 1,
+        failed: 1,
+        progress: 25,
+        group_count: 3,
+        group_size: 2,
+        group_processed: 1,
+      })
+    );
+    await flush();
+
+    const progressRow = container.querySelector('[role="progressbar"]')!.parentElement!;
+    expect(progressRow.className).toContain("text-[12px]");
+    expect(progressRow.className).not.toContain("text-[11px]");
+
+    const groupLine = Array.from(container.querySelectorAll("p")).find((p) =>
+      p.textContent?.includes("第 1 / 3 组")
+    )!;
+    expect(groupLine.className).toContain("text-[12px]");
+    expect(groupLine.className).not.toContain("text-[11px]");
+
+    const totalSegSpan = Array.from(container.querySelectorAll("span")).find(
+      (s) => s.textContent?.trim() === "共 4 段"
+    )!;
+    expect(totalSegSpan.className).toContain("text-[12px]");
+    expect(totalSegSpan.className).not.toContain("text-[11px]");
+  });
+
+  it("分段卡片上的失败原因说明使用 12px 字号而非 11px", async () => {
+    mockedPick.mockResolvedValue("C:/docs/report.docx");
+    mockedImport.mockResolvedValue(INFO);
+    mockedSegments.mockResolvedValue([
+      {
+        index: 0,
+        status: "failed",
+        source_text: "Hello",
+        translated_text: null,
+        error_code: "ALL_PROVIDERS_FAILED",
+      },
+    ]);
+    render();
+    openDocumentTab();
+    clickByText(container, "选择文件…");
+    await flush();
+    emitProgress(
+      snap({
+        revision: 2,
+        state: "partial",
+        done: 0,
+        failed: 1,
+        progress: 25,
+        error_reasons: [{ code: "ALL_PROVIDERS_FAILED", count: 1 }],
+      })
+    );
+    await flush();
+
+    const failP = Array.from(container.querySelectorAll("#workspace-view-panel p")).find((p) =>
+      p.textContent?.startsWith("此段翻译失败：")
+    );
+    expect(failP).toBeTruthy();
+    expect(failP!.className).toContain("text-[12px]");
+    expect(failP!.className).not.toContain("text-[11px]");
+  });
 });
