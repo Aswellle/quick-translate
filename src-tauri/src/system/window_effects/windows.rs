@@ -205,6 +205,83 @@ fn make_report(
     }
 }
 
+/// 背板请求的判定结果（`from_attempt` 的纯函数输出）：
+/// 同时决定报告里的 material / status / diagnostic 与日志分支。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackdropVerdict {
+    /// 减少透明：DWM 已确认背板切到 `DWMSBT_NONE`
+    ReducedCleared,
+    /// 减少透明：关闭背板失败或读回不是 `DWMSBT_NONE`
+    ReducedClearFailed,
+    /// 22621+，`DwmSetWindowAttribute` 返回 S_OK 且读回 `DWMSBT_TRANSIENTWINDOW`
+    Accepted,
+    /// 系统 build 不支持 system backdrop（Win10 / Win11 22000–22620）；
+    /// `hr_ok` 区分 DWM 接受了 NONE（unsupported）与调用本身失败（fallback）。
+    UnsupportedBuild { hr_ok: bool },
+    /// build 满足要求但 API 拒绝或读回不一致
+    Rejected,
+}
+
+impl BackdropVerdict {
+    /// 纯函数：由系统版本、reduced 开关与 `DwmSetWindowAttribute` 的 HRESULT / 读回值判定结果。
+    fn from_attempt(
+        major: u32,
+        build: u32,
+        reduced_transparency: bool,
+        hr_backdrop: HRESULT,
+        readback: Option<i32>,
+    ) -> Self {
+        let want_transient =
+            expected_backdrop_value(major, build, reduced_transparency) == DWMSBT_TRANSIENTWINDOW;
+        if reduced_transparency {
+            if hr_backdrop == S_OK && readback == Some(DWMSBT_NONE) {
+                Self::ReducedCleared
+            } else {
+                Self::ReducedClearFailed
+            }
+        } else if want_transient && hr_backdrop == S_OK && readback == Some(DWMSBT_TRANSIENTWINDOW)
+        {
+            Self::Accepted
+        } else if !want_transient {
+            Self::UnsupportedBuild {
+                hr_ok: hr_backdrop == S_OK,
+            }
+        } else {
+            Self::Rejected
+        }
+    }
+
+    fn material(self) -> MaterialKind {
+        match self {
+            Self::Accepted => MaterialKind::WindowsDesktopAcrylic,
+            Self::ReducedCleared
+            | Self::ReducedClearFailed
+            | Self::UnsupportedBuild { .. }
+            | Self::Rejected => MaterialKind::CssTintFallback,
+        }
+    }
+
+    fn status(self) -> MaterialStatus {
+        match self {
+            Self::ReducedCleared => MaterialStatus::DisabledByUser,
+            Self::ReducedClearFailed => MaterialStatus::Failed,
+            Self::Accepted => MaterialStatus::ApiAccepted,
+            Self::UnsupportedBuild { hr_ok: true } => MaterialStatus::Unsupported,
+            Self::UnsupportedBuild { hr_ok: false } => MaterialStatus::Fallback,
+            Self::Rejected => MaterialStatus::Fallback,
+        }
+    }
+
+    fn diagnostic_code(self) -> Option<&'static str> {
+        match self {
+            Self::ReducedCleared => Some("reduced_transparency_requested"),
+            Self::ReducedClearFailed | Self::Rejected => Some("native_api_rejected"),
+            Self::Accepted => None,
+            Self::UnsupportedBuild { .. } => Some("unsupported_os_version"),
+        }
+    }
+}
+
 /// 应用完整的主题 hint + 背板 + 圆角策略（幂等，调用方按签名去重）。
 pub fn platform_apply<R: tauri::Runtime>(
     window: &WebviewWindow<R>,
@@ -247,6 +324,13 @@ pub fn platform_apply<R: tauri::Runtime>(
     } else {
         None
     };
+    let verdict = BackdropVerdict::from_attempt(
+        major,
+        build,
+        req.reduced_transparency,
+        hr_backdrop,
+        readback,
+    );
 
     // 3. 圆角策略与背板联动：背板开启用 DWM ROUND 裁切矩形背板；背板关闭用 DONOTROUND，
     //    让 DOM CSS 圆角成为唯一几何源，圆角外完全透明。系统不支持圆角属性（Win10）时忽略返回值。
@@ -260,26 +344,27 @@ pub fn platform_apply<R: tauri::Runtime>(
         let _ = set_u32_attribute(hwnd, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
     }
 
-    let report = if req.reduced_transparency {
-        // reduce 路径必须确认背板已切到 NONE；若失败也不能留不可读透明底，前端会用近实色 CSS。
-        if hr_backdrop == S_OK && readback == Some(DWMSBT_NONE) {
+    // reduce 路径必须确认背板已切到 NONE；若失败也不能留不可读透明底，前端会用近实色 CSS。
+    let report = match verdict {
+        BackdropVerdict::ReducedCleared => {
             tracing::info!(
                 event = "popup_material_reduced_transparency_enabled",
                 window_label = "popup",
                 platform = "windows",
-                material = MaterialKind::CssTintFallback.as_str(),
-                status = "disabled_by_user",
+                material = verdict.material().as_str(),
+                status = verdict.status().as_str(),
                 hr = %format_hresult(hr_backdrop),
                 "浮窗原生背板已撤除（减少透明效果）"
             );
             make_report(
                 req,
-                MaterialKind::CssTintFallback,
-                MaterialStatus::DisabledByUser,
+                verdict.material(),
+                verdict.status(),
                 Some(hr_backdrop),
-                Some("reduced_transparency_requested"),
+                verdict.diagnostic_code(),
             )
-        } else {
+        }
+        BackdropVerdict::ReducedClearFailed => {
             tracing::warn!(
                 event = "popup_material_apply_failed",
                 window_label = "popup",
@@ -289,72 +374,71 @@ pub fn platform_apply<R: tauri::Runtime>(
             );
             make_report(
                 req,
-                MaterialKind::CssTintFallback,
-                MaterialStatus::Failed,
+                verdict.material(),
+                verdict.status(),
                 Some(hr_backdrop),
-                Some("native_api_rejected"),
+                verdict.diagnostic_code(),
             )
         }
-    } else if want_transient && hr_backdrop == S_OK && readback == Some(DWMSBT_TRANSIENTWINDOW) {
-        tracing::info!(
-            event = "popup_material_api_accepted",
-            window_label = "popup",
-            platform = "windows",
-            os_version = %format!("{major}.{_minor}.{build}"),
-            material = MaterialKind::WindowsDesktopAcrylic.as_str(),
-            status = "api_accepted",
-            hr = %format_hresult(hr_backdrop),
-            "DWM transient backdrop 已接受（API 级确认，非视觉验收结论）"
-        );
-        make_report(
-            req,
-            MaterialKind::WindowsDesktopAcrylic,
-            MaterialStatus::ApiAccepted,
-            Some(hr_backdrop),
-            None,
-        )
-    } else if !want_transient {
-        // Win10 或 Win11 22000–22620：明确不走 legacy Acrylic，使用轻 tint / 半透明回退。
-        tracing::info!(
-            event = "popup_material_fallback_selected",
-            window_label = "popup",
-            platform = "windows",
-            os_build = build,
-            material = MaterialKind::CssTintFallback.as_str(),
-            status = if hr_backdrop == S_OK { "unsupported" } else { "fallback" },
-            hr = %format_hresult(hr_backdrop),
-            "系统 build 不支持 DWM transient backdrop，使用 CSS tint 回退"
-        );
-        make_report(
-            req,
-            MaterialKind::CssTintFallback,
-            if hr_backdrop == S_OK {
-                MaterialStatus::Unsupported
-            } else {
-                MaterialStatus::Fallback
-            },
-            Some(hr_backdrop),
-            Some("unsupported_os_version"),
-        )
-    } else {
-        // build 满足要求但 API 拒绝或读回不一致 → 真实失败，回退 CSS tint。
-        tracing::warn!(
-            event = "popup_material_apply_failed",
-            window_label = "popup",
-            platform = "windows",
-            os_build = build,
-            hr = %format_hresult(hr_backdrop),
-            readback = ?readback,
-            "DWM transient backdrop 请求被拒绝或读回不一致，降级 CSS tint"
-        );
-        let _ = set_i32_attribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE);
-        make_report(
-            req,
-            MaterialKind::CssTintFallback,
-            MaterialStatus::Fallback,
-            Some(hr_backdrop),
-            Some("native_api_rejected"),
-        )
+        BackdropVerdict::Accepted => {
+            tracing::info!(
+                event = "popup_material_api_accepted",
+                window_label = "popup",
+                platform = "windows",
+                os_version = %format!("{major}.{_minor}.{build}"),
+                material = verdict.material().as_str(),
+                status = verdict.status().as_str(),
+                hr = %format_hresult(hr_backdrop),
+                "DWM transient backdrop 已接受（API 级确认，非视觉验收结论）"
+            );
+            make_report(
+                req,
+                verdict.material(),
+                verdict.status(),
+                Some(hr_backdrop),
+                verdict.diagnostic_code(),
+            )
+        }
+        BackdropVerdict::UnsupportedBuild { .. } => {
+            // Win10 或 Win11 22000–22620：明确不走 legacy Acrylic，使用轻 tint / 半透明回退。
+            tracing::info!(
+                event = "popup_material_fallback_selected",
+                window_label = "popup",
+                platform = "windows",
+                os_build = build,
+                material = verdict.material().as_str(),
+                status = verdict.status().as_str(),
+                hr = %format_hresult(hr_backdrop),
+                "系统 build 不支持 DWM transient backdrop，使用 CSS tint 回退"
+            );
+            make_report(
+                req,
+                verdict.material(),
+                verdict.status(),
+                Some(hr_backdrop),
+                verdict.diagnostic_code(),
+            )
+        }
+        BackdropVerdict::Rejected => {
+            // build 满足要求但 API 拒绝或读回不一致 → 真实失败，回退 CSS tint。
+            tracing::warn!(
+                event = "popup_material_apply_failed",
+                window_label = "popup",
+                platform = "windows",
+                os_build = build,
+                hr = %format_hresult(hr_backdrop),
+                readback = ?readback,
+                "DWM transient backdrop 请求被拒绝或读回不一致，降级 CSS tint"
+            );
+            let _ = set_i32_attribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE);
+            make_report(
+                req,
+                verdict.material(),
+                verdict.status(),
+                Some(hr_backdrop),
+                verdict.diagnostic_code(),
+            )
+        }
     };
 
     if hr_dark != S_OK {
@@ -534,5 +618,91 @@ mod tests {
         assert_eq!(DWMWCP_ROUND, 2);
         assert_eq!(DWMWA_COLOR_NONE, 0xFFFFFFFE);
         assert_eq!(core::mem::size_of::<i32>(), 4);
+    }
+
+    #[test]
+    fn backdrop_verdict_accepts_transient_when_readback_matches() {
+        let v = BackdropVerdict::from_attempt(10, 22631, false, S_OK, Some(DWMSBT_TRANSIENTWINDOW));
+        assert_eq!(v, BackdropVerdict::Accepted);
+        assert_eq!(v.material(), MaterialKind::WindowsDesktopAcrylic);
+        assert_eq!(v.status(), MaterialStatus::ApiAccepted);
+        assert_eq!(v.diagnostic_code(), None);
+    }
+
+    #[test]
+    fn backdrop_verdict_rejects_when_api_fails_or_readback_differs() {
+        let e_invalidarg = windows_sys::Win32::Foundation::E_INVALIDARG;
+        for (hr, readback) in [
+            (e_invalidarg, None),
+            (S_OK, None),
+            (S_OK, Some(DWMSBT_NONE)),
+            (S_OK, Some(DWMSBT_TRANSIENTWINDOW + 1)),
+        ] {
+            let v = BackdropVerdict::from_attempt(10, 22621, false, hr, readback);
+            assert_eq!(
+                v,
+                BackdropVerdict::Rejected,
+                "hr={hr:#x} readback={readback:?}"
+            );
+            assert_eq!(v.material(), MaterialKind::CssTintFallback);
+            assert_eq!(v.status(), MaterialStatus::Fallback);
+            assert_eq!(v.diagnostic_code(), Some("native_api_rejected"));
+        }
+    }
+
+    #[test]
+    fn backdrop_verdict_marks_old_builds_unsupported_or_fallback_by_hresult() {
+        let e_invalidarg = windows_sys::Win32::Foundation::E_INVALIDARG;
+        for build in [19045, 22000, 22620] {
+            let ok = BackdropVerdict::from_attempt(10, build, false, S_OK, Some(DWMSBT_NONE));
+            assert_eq!(
+                ok,
+                BackdropVerdict::UnsupportedBuild { hr_ok: true },
+                "build={build}"
+            );
+            assert_eq!(ok.material(), MaterialKind::CssTintFallback);
+            assert_eq!(ok.status(), MaterialStatus::Unsupported);
+            assert_eq!(ok.diagnostic_code(), Some("unsupported_os_version"));
+
+            let failed = BackdropVerdict::from_attempt(10, build, false, e_invalidarg, None);
+            assert_eq!(
+                failed,
+                BackdropVerdict::UnsupportedBuild { hr_ok: false },
+                "build={build}"
+            );
+            assert_eq!(failed.material(), MaterialKind::CssTintFallback);
+            assert_eq!(failed.status(), MaterialStatus::Fallback);
+            assert_eq!(failed.diagnostic_code(), Some("unsupported_os_version"));
+        }
+    }
+
+    #[test]
+    fn backdrop_verdict_reduced_requires_confirmed_clear() {
+        let ok = BackdropVerdict::from_attempt(10, 22631, true, S_OK, Some(DWMSBT_NONE));
+        assert_eq!(ok, BackdropVerdict::ReducedCleared);
+        assert_eq!(ok.material(), MaterialKind::CssTintFallback);
+        assert_eq!(ok.status(), MaterialStatus::DisabledByUser);
+        assert_eq!(ok.diagnostic_code(), Some("reduced_transparency_requested"));
+
+        // 旧 build 上 reduced 仍以「背板确认切到 NONE」为准，而不是走 unsupported 分支
+        let old_build = BackdropVerdict::from_attempt(10, 19045, true, S_OK, Some(DWMSBT_NONE));
+        assert_eq!(old_build, BackdropVerdict::ReducedCleared);
+
+        let e_invalidarg = windows_sys::Win32::Foundation::E_INVALIDARG;
+        for (hr, readback) in [
+            (e_invalidarg, None),
+            (S_OK, None),
+            (S_OK, Some(DWMSBT_TRANSIENTWINDOW)),
+        ] {
+            let failed = BackdropVerdict::from_attempt(10, 22631, true, hr, readback);
+            assert_eq!(
+                failed,
+                BackdropVerdict::ReducedClearFailed,
+                "hr={hr:#x} readback={readback:?}"
+            );
+            assert_eq!(failed.material(), MaterialKind::CssTintFallback);
+            assert_eq!(failed.status(), MaterialStatus::Failed);
+            assert_eq!(failed.diagnostic_code(), Some("native_api_rejected"));
+        }
     }
 }
