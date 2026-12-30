@@ -367,9 +367,10 @@ html, body, #root {
    `:where()` 使 `:not()` 特异性归零，整体保持 (0,1,0)，与 `.popup-container` 层级一致。 */
 :root:where(:not(.reduce-transparency)):where(:not([data-popup-material="reduced"])) .popup-container {
   --text-secondary: #262628;
-  /* tertiary 用于折叠态语言方向/元信息；黑壁纸被 Acrylic 最亮变体提亮到约 165 灰度时，
-     全局 #6E6E73 只有约 3.6:1，提级到 #3A3A3E 后为 4.6:1+。 */
-  --text-tertiary: #3A3A3E;
+  /* tertiary 用于折叠态语言方向/元信息、idle 与错误码文字；纯黑背景下
+     DWMSBT_TRANSIENTWINDOW 背板仍是约 135 灰，叠 0.14 白 tint 后实测最差玻璃底约 152 灰：
+     原 #3A3A3E 仅 3.93:1（低于 AA 4.5:1），改 #2C2C30 后实测 4.82:1。 */
+  --text-tertiary: #2C2C30;
   --hover-bg: rgba(0, 0, 0, 0.10);
   --active-bg: rgba(0, 0, 0, 0.16);
   --copy-hover-text: var(--popup-text-primary);

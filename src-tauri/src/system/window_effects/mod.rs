@@ -577,5 +577,24 @@ mod tests {
         assert!(!css.contains("rgba(28, 28, 30, 0.95)"));
         assert!(css.contains("background: rgba(255, 255, 255, 0.94);"));
         assert!(css.contains("background: rgba(28, 28, 30, 0.92);"));
+
+        // 7. 浅色 native 浮窗三级文字 token：实测最差玻璃底（纯黑背景下约 152 灰）需 ≥4.5:1。
+        //    #3A3A3E 在该底色上只有 3.93:1；#2C2C30 为 4.82:1。
+        assert!(css.contains("--text-tertiary: #2C2C30;"));
+        let lin = |c: f64| {
+            let c = c / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let lum = |r: u8, g: u8, b: u8| {
+            0.2126 * lin(r as f64) + 0.7152 * lin(g as f64) + 0.0722 * lin(b as f64)
+        };
+        let fg = lum(0x2C, 0x2C, 0x30);
+        let bg = lum(152, 152, 152);
+        let ratio = (bg + 0.05) / (fg + 0.05);
+        assert!(ratio >= 4.5, "浅色 tertiary 在最差玻璃底上仅 {ratio:.2}:1");
     }
 }
