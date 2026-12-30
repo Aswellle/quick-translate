@@ -106,6 +106,36 @@ pub fn run() {
                         }
                     }
                 }
+                tauri::WindowEvent::ScaleFactorChanged { .. } if window.label() == "popup" => {
+                    // 跨 DPI 显示器或系统缩放变化：走统一幂等材质入口（签名未变零原生写入，
+                    // 若配置已在别处变化则顺手同步；不改动 popup 的位置/尺寸看守逻辑）。
+                    let app_h = window.app_handle();
+                    if let Some(wv) = app_h.get_webview_window("popup") {
+                        let req = system::translation_flow::material_request_from_theme_config(
+                            system::translation_flow::read_material_theme_config(app_h),
+                            wv.theme().ok() == Some(tauri::Theme::Dark),
+                        );
+                        system::window_effects::apply_popup_material(&wv, req);
+                    }
+                }
+                tauri::WindowEvent::ThemeChanged(os_theme) if window.label() == "popup" => {
+                    // 系统深浅色变化：仅当应用主题为「跟随系统」时同步原生 dark hint / appearance
+                    // （前端 `.dark` 由 matchMedia 与轮询自行维护，后端不覆盖应用指定主题）。
+                    let app_h = window.app_handle();
+                    if let Some(wv) = app_h.get_webview_window("popup") {
+                        if let Some((theme_cfg, _)) =
+                            system::translation_flow::read_material_theme_config(app_h)
+                        {
+                            if theme_cfg == "system" {
+                                system::window_effects::sync_popup_theme(
+                                    &wv,
+                                    *os_theme == tauri::Theme::Dark,
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                }
                 tauri::WindowEvent::Moved(pos) if window.label() == "popup" => {
                     // Windows 模态拖拽吞掉 WebView mouseup，纯拖拽无法依赖前端
                     // 上报；统一在 Moved 里捕获用户拖动（程序性 set_position 已排除）
