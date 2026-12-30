@@ -392,8 +392,11 @@ export function PopupWindow() {
   }, []);
 
   // ── 原生材质与主题 / 减少透明同步（统一后端 window_effects 入口）────────────
-  // 单一 effect 同时管理两个原生输入（主题明暗 dark/followSystem 与减少透明 reduced），
-  // 避免「主题 effect 和透明 effect 各自调后端，互相覆盖状态」的竞态。
+  // 单一 effect 内用串行队列管理两个原生输入（主题明暗 dark/followSystem 与减少透明 reduced），
+  // 但**按两条独立签名去重**，避免「纯明暗切换也重设 DWM 背板 / 重建玻璃子视图」：
+  //   - themeKey（dark|followSystem）变化 → 只调 `setPopupTheme`（只改 dark hint / appearance）。
+  //   - reduced 变化（或首次挂载）→ 才调 `setPopupTransparency`（改背板/材质开关）。
+  // 两条轨道共用同一个 inFlight 串行泵，不会并发覆盖彼此状态。
   //
   // CSS 档位 `<html data-popup-material="native|fallback|reduced">` 由后端真实报告决定：
   //   - native   ：原生材质请求已接受（api_accepted / requested）→ CSS 薄 tint 让桌面模糊当主角
@@ -421,7 +424,8 @@ export function PopupWindow() {
     let inFlight = false;
     let dirtyAgain = false;
     // 去重键只在后端确认成功后提交（失败时保留旧值，后续事件到达仍可重试，不乐观缓存）。
-    let committedKey: string | null = null;
+    let committedThemeKey: string | null = null;
+    let committedReduced: boolean | null = null;
 
     const applyCssMode = (mode: "native" | "fallback" | "reduced") => {
       if (!cancelled && root.getAttribute("data-popup-material") !== mode) {
@@ -437,8 +441,8 @@ export function PopupWindow() {
       const followSystem = config.theme === "system";
       const reduced =
         mq.matches || (config.reduce_transparency ?? false);
-      const key = `${dark}|${followSystem}|${reduced}`;
-      if (key === committedKey) return;
+      const themeKey = `${dark}|${followSystem}`;
+      if (themeKey === committedThemeKey && reduced === committedReduced) return;
       if (inFlight) {
         dirtyAgain = true;
         return;
@@ -447,22 +451,40 @@ export function PopupWindow() {
 
       const run = async () => {
         try {
+          const initial = committedReduced === null;
+          const reducedChanged = committedReduced !== reduced;
+          const themeChanged = committedThemeKey !== themeKey;
+
           if (reduced) {
-            // 先让 CSS 进入安全实色态，再撤除 OS 原生材质
+            if (initial || reducedChanged) {
+              // 先让 CSS 进入安全实色态，再撤除 OS 原生材质
+              applyCssMode("reduced");
+              await setPopupTransparency(true);
+              if (cancelled) return;
+              committedReduced = true;
+            }
+            if (themeChanged) {
+              await setPopupTheme(dark, followSystem);
+              if (cancelled) return;
+              committedThemeKey = themeKey;
+            }
             applyCssMode("reduced");
-            await setPopupTransparency(true);
-            if (cancelled) return;
-            await setPopupTheme(dark, followSystem);
           } else {
             // 先保持当前可读底色（若从 reduced 退出，此时 CSS 仍是实色），恢复 native 后再切薄 tint
-            await setPopupTheme(dark, followSystem);
-            await setPopupTransparency(false);
-            if (cancelled) return;
-            const report = await getPopupMaterialStatus();
-            if (cancelled) return;
-            applyCssMode(resolvePopupCssMode(report, false));
+            if (themeChanged) {
+              await setPopupTheme(dark, followSystem);
+              if (cancelled) return;
+              committedThemeKey = themeKey;
+            }
+            if (initial || reducedChanged) {
+              await setPopupTransparency(false);
+              if (cancelled) return;
+              committedReduced = false;
+              const report = await getPopupMaterialStatus();
+              if (cancelled) return;
+              applyCssMode(resolvePopupCssMode(report, false));
+            }
           }
-          committedKey = key;
         } catch (err) {
           console.error("[PopupWindow] 同步原生材质失败，保持可读回退底色:", err);
           // 任何同步失败都退回更实的 CSS 底色，绝不留不可读透明底

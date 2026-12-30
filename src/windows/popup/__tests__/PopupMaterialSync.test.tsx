@@ -219,4 +219,69 @@ describe("PopupWindow 原生材质同步顺序", () => {
     });
     expect(document.documentElement.getAttribute("data-popup-material")).toBe("fallback");
   });
+
+  it("纯明暗主题切换只同步主题，不重设透明度/背板，也不改变材质档位", async () => {
+    await act(async () => {
+      root.render(<PopupWindow />);
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(document.documentElement.getAttribute("data-popup-material")).toBe("native");
+
+    mocks.setPopupTheme.mockClear();
+    mocks.setPopupTransparency.mockClear();
+    mocks.getPopupMaterialStatus.mockClear();
+    originalOrder.length = 0;
+
+    // 模拟 `.dark` class 变化（MutationObserver 触发）与 config 同步变化
+    await act(async () => {
+      document.documentElement.classList.add("dark");
+      setConfigTheme("dark", false);
+      await new Promise((r) => setTimeout(r, 30));
+    });
+
+    expect(mocks.setPopupTheme).toHaveBeenCalledTimes(1);
+    expect(mocks.setPopupTheme).toHaveBeenCalledWith(true, false);
+    expect(mocks.setPopupTransparency).not.toHaveBeenCalled();
+    expect(mocks.getPopupMaterialStatus).not.toHaveBeenCalled();
+    expect(document.documentElement.getAttribute("data-popup-material")).toBe("native");
+  });
+
+  it("运行中反复设置相同减少透明状态不会重复发送透明度 IPC", async () => {
+    await act(async () => {
+      root.render(<PopupWindow />);
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    mocks.setPopupTransparency.mockClear();
+
+    // 切到 reduced=true 一次：恰好一次透明度 IPC
+    await act(async () => {
+      setConfigTheme("light", true);
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(mocks.setPopupTransparency).toHaveBeenCalledTimes(1);
+    expect(mocks.setPopupTransparency).toHaveBeenLastCalledWith(true);
+
+    // 同值重复写入 store：不再产生透明度 IPC
+    await act(async () => {
+      setConfigTheme("light", true);
+      useConfigStore.setState({
+        config: { ...useConfigStore.getState().config!, reduce_transparency: true },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(mocks.setPopupTransparency).toHaveBeenCalledTimes(1);
+
+    // 退出 reduced：只多一次透明度 IPC，并恢复 native CSS
+    await act(async () => {
+      setConfigTheme("light", false);
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(mocks.setPopupTransparency).toHaveBeenCalledTimes(2);
+    expect(mocks.setPopupTransparency).toHaveBeenLastCalledWith(false);
+    expect(document.documentElement.getAttribute("data-popup-material")).toBe("native");
+  });
 });
