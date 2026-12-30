@@ -3,6 +3,7 @@
 //   · 点黄灯/绿灯的 <svg>/<path> 中心执行折叠/切宽，但不触发「点击外部关闭」
 //   · 即使 click 目标在冒泡到 window 前脱离 DOM，也不会被误判为点击外部
 //   · 真正点击浮窗外部仍然照常关闭
+//   · 点红灯关闭后取消 mouseup 排期的延迟激活，退场期间不再调用 activate_popup
 
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -38,7 +39,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 import { PopupWindow } from "../PopupWindow";
-import { hidePopup } from "@/lib/commands";
+import { activatePopup, hidePopup } from "@/lib/commands";
 import { useTranslationStore } from "@/stores/translationStore";
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -71,6 +72,7 @@ describe("点击红绿灯图标不误关浮窗", () => {
     vi.useFakeTimers();
     installMatchMedia();
     vi.mocked(hidePopup).mockClear();
+    vi.mocked(activatePopup).mockClear();
     useTranslationStore.getState().reset();
     useTranslationStore.getState().setResult({
       source_text: "hello",
@@ -151,5 +153,23 @@ describe("点击红绿灯图标不误关浮窗", () => {
       vi.advanceTimersByTime(120);
     });
     expect(hidePopup).toHaveBeenCalledTimes(1);
+  });
+
+  it("点击红灯关闭后取消待发出的延迟激活，不再调用 activatePopup", () => {
+    const closeBtn = container.querySelector<HTMLButtonElement>("button.traffic-light--close")!;
+    expect(closeBtn).toBeTruthy();
+
+    act(() => {
+      clickLikeUser(closeBtn.querySelector("path") ?? closeBtn);
+      vi.advanceTimersByTime(120);
+    });
+
+    expect(hidePopup).toHaveBeenCalledTimes(1);
+    expect(activatePopup).not.toHaveBeenCalled();
+    // 淡出结束后也不应有迟到的激活请求
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(activatePopup).not.toHaveBeenCalled();
   });
 });
