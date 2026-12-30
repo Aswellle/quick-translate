@@ -570,5 +570,12 @@ mod tests {
             .count(),
             1
         );
+
+        // 6. 三条 reduced 路径（@media / .reduce-transparency / data-popup-material）底色 alpha 一致，
+        //    切换路径时不得出现 0.94 → 0.96 之类的底色闪变。
+        assert!(!css.contains("rgba(255, 255, 255, 0.96)"));
+        assert!(!css.contains("rgba(28, 28, 30, 0.95)"));
+        assert!(css.contains("background: rgba(255, 255, 255, 0.94);"));
+        assert!(css.contains("background: rgba(28, 28, 30, 0.92);"));
     }
 }
