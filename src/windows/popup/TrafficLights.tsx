@@ -29,6 +29,7 @@ export function TrafficLights({
     <div className="traffic-lights group" data-no-drag>
       <TrafficLight
         variant="close"
+        label="关闭"
         title={activated ? "关闭 (Esc / 空格)" : "关闭"}
         onClick={onClose}
         glyph={
@@ -42,9 +43,10 @@ export function TrafficLights({
       />
       <TrafficLight
         variant="collapse"
-        // 动作标签 + aria-expanded 已完整表达「按下会发生什么 / 现在是什么
-        // 状态」。label 若随状态翻转（"展开"↔"折叠"），读屏用户会听到
-        // 「展开，已展开」这种自相矛盾的组合。
+        // 固定动作名称 + aria-expanded 完整表达「做什么 / 现在是否展开」。
+        // 不让 aria-label 随状态翻转（"展开"↔"折叠"），否则读屏会播报
+        // 「展开，已展开」这种自相矛盾的组合；title 仅作视觉 tooltip 提示当前点击动作。
+        label="折叠/展开"
         title={collapsed ? "展开" : "折叠"}
         onClick={onToggleCollapse}
         ariaExpanded={!collapsed}
@@ -68,11 +70,11 @@ export function TrafficLights({
       />
       <TrafficLight
         variant="wide"
-        // 固定为动作标签。此前是 `wide ? "标准宽度" : "阅读宽度"` ——
-        // 按下态（aria-pressed=true，即当前就是阅读宽）配 label「阅读宽度」
-        // 读出来是「阅读宽度，已按下」，用户无法分辨这是「当前状态」还是
-        // 「点下去会变成什么」。固定成动作名 + aria-pressed 表达状态，
-        // 两者不再互相矛盾。
+        // 固定动作名称「切换阅读宽度」+ aria-pressed 表达当前是否处于阅读宽。
+        // 不用档位名 `wide ? "标准宽度" : "阅读宽度"` 作 aria-label：按下态
+        // （aria-pressed=true）若配「标准宽度」，读出来是「标准宽度，已按下」，
+        // 用户无法分辨这是当前档位还是点下去的目标档位。视觉 tooltip 仍提示下一档位。
+        label="切换阅读宽度"
         title={wide ? "标准宽度" : "阅读宽度"}
         onClick={onToggleWide}
         disabled={collapsed}
@@ -103,6 +105,7 @@ export function TrafficLights({
 
 function TrafficLight({
   variant,
+  label,
   title,
   onClick,
   glyph,
@@ -111,6 +114,9 @@ function TrafficLight({
   ariaPressed,
 }: {
   variant: "close" | "collapse" | "wide";
+  /** 固定动作描述（aria-label），不随当前状态翻转 */
+  label: string;
+  /** 视觉 tooltip（可提示当前点击后的具体动作或快捷键） */
   title: string;
   onClick: () => void;
   glyph: React.ReactNode;
@@ -137,13 +143,13 @@ function TrafficLight({
   // window 的「点击外部关闭」监听器时 popup.contains(e.target) 为 false，
   // 浮窗在执行完折叠/切宽 90ms 后被误判为「点击外部」自动关闭。
   //
-  // aria-label 已经写明动作（"折叠"/"展开"），aria-expanded / aria-pressed
-  // 补的是**当前状态**：屏幕阅读器只读 label 时，用户无法知道现在是展开
-  // 还是折叠、是标准宽还是阅读宽。
+  // aria-label 固定描述动作（关闭 / 折叠/展开 / 切换阅读宽度），aria-expanded / aria-pressed
+  // 补的是**当前状态**：读屏输出「折叠/展开，已展开」或「切换阅读宽度，未按下」时，
+  // 动作名与状态位各司其职，不会出现「展开，已展开」或「阅读宽度，已按下」的歧义。
   return (
     <button
       type="button"
-      aria-label={title}
+      aria-label={label}
       title={title}
       aria-expanded={ariaExpanded}
       aria-pressed={ariaPressed}
