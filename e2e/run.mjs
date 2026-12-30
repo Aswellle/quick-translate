@@ -15,6 +15,7 @@ import { run as documentStructured } from "./scenarios/document-structured.mjs";
 import { run as manualPrivacy } from "./scenarios/manual-privacy.mjs";
 import { run as crossModuleSync } from "./scenarios/cross-module-sync.mjs";
 import { run as documentLifecycle } from "./scenarios/document-lifecycle.mjs";
+import { run as popupMaterial } from "./scenarios/popup-material.mjs";
 
 const ALL = {
   smoke,
@@ -29,6 +30,7 @@ const ALL = {
   "manual-privacy": manualPrivacy,
   "cross-module-sync": crossModuleSync,
   "document-lifecycle": documentLifecycle,
+  "popup-material": popupMaterial,
 };
 
 const requested = process.argv.slice(2);
