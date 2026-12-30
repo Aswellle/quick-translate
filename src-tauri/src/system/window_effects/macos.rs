@@ -74,8 +74,24 @@ pub fn platform_capabilities() -> PopupMaterialCapabilities {
     }
 }
 
+/// 测试用的 `tauri::test::MockRuntime` 在 macOS 上返回的 AppKit 窗口句柄是指向占位单元的
+/// 伪造指针（`NonNull::from(&()).cast()`），对其调用 `set_effects` 或 `ns_window()` 会解引用
+/// 伪造指针直接 SIGSEGV。单元测试只校验 IPC 与命令契约，不触碰原生窗口；真实运行时恒为 false。
+#[cfg(test)]
+fn is_mock_runtime<R: tauri::Runtime>() -> bool {
+    std::any::TypeId::of::<R>() == std::any::TypeId::of::<tauri::test::MockRuntime>()
+}
+
+#[cfg(not(test))]
+fn is_mock_runtime<R: tauri::Runtime>() -> bool {
+    false
+}
+
 /// 读取 `NSWindow` 的 Retained 强引用（必须在主线程）。
 fn retain_ns_window<R: tauri::Runtime>(window: &WebviewWindow<R>) -> Option<Retained<NSWindow>> {
+    if is_mock_runtime::<R>() {
+        return None;
+    }
     MainThreadMarker::new()?;
     let ptr = match window.ns_window() {
         Ok(p) if !p.is_null() => p,
@@ -160,6 +176,28 @@ pub fn platform_apply<R: tauri::Runtime>(
     req: MaterialRequest,
     key: Option<usize>,
 ) -> PopupMaterialReport {
+    if is_mock_runtime::<R>() {
+        // MockRuntime 的 AppKit 句柄是伪造指针，不能投递 set_effects 或读取 ns_window；
+        // 测试只校验 IPC 契约与命令成功返回，不触碰原生材质。
+        let report = PopupMaterialReport {
+            platform: "macos".to_string(),
+            os_version: platform_capabilities().os_version,
+            material: MaterialKind::CssTintFallback,
+            status: if req.reduced_transparency {
+                MaterialStatus::DisabledByUser
+            } else {
+                MaterialStatus::Requested
+            },
+            native_api_code: None,
+            diagnostic_code: Some("mock_runtime_skipped".to_string()),
+            dark: req.dark,
+            follow_system: req.follow_system,
+            reduced_transparency: req.reduced_transparency,
+            native_supported: true,
+        };
+        cache_put(key, req, &report);
+        return report;
+    }
     let prev = super::get_popup_material_status(window);
     let prev_reduced = prev.reduced_transparency;
     let already_applied = prev.native_api_code.is_some() && prev.status.is_native_material_active();
