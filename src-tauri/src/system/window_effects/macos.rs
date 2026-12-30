@@ -76,9 +76,7 @@ pub fn platform_capabilities() -> PopupMaterialCapabilities {
 
 /// 读取 `NSWindow` 的 Retained 强引用（必须在主线程）。
 fn retain_ns_window<R: tauri::Runtime>(window: &WebviewWindow<R>) -> Option<Retained<NSWindow>> {
-    if MainThreadMarker::new().is_none() {
-        return None;
-    }
+    MainThreadMarker::new()?;
     let ptr = match window.ns_window() {
         Ok(p) if !p.is_null() => p,
         _ => return None,
@@ -112,10 +110,10 @@ fn apply_appearance_on_main(ns_window: &NSWindow, dark: bool, follow_system: boo
 
 /// 只读探测材质子视图当前是否仍挂在 contentView 下（不修改任何视图）。
 fn has_material_subview_on_main<R: tauri::Runtime>(window: &WebviewWindow<R>) -> bool {
-    match detect_material_kind_on_main(window, false).1 {
-        MaterialStatus::ApiAccepted => true,
-        _ => false,
-    }
+    matches!(
+        detect_material_kind_on_main(window, false).1,
+        MaterialStatus::ApiAccepted
+    )
 }
 
 /// 在原生视图层级中只读探测已挂载的材质视图种类（不修改任何视图）。
