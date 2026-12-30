@@ -78,18 +78,18 @@ pub fn platform_capabilities() -> PopupMaterialCapabilities {
 /// 伪造指针（`NonNull::from(&()).cast()`），对其调用 `set_effects` 或 `ns_window()` 会解引用
 /// 伪造指针直接 SIGSEGV。单元测试只校验 IPC 与命令契约，不触碰原生窗口；真实运行时恒为 false。
 #[cfg(test)]
-fn is_mock_runtime<R: tauri::Runtime>() -> bool {
+fn is_mock_runtime<R: tauri::Runtime>(_window: &WebviewWindow<R>) -> bool {
     std::any::TypeId::of::<R>() == std::any::TypeId::of::<tauri::test::MockRuntime>()
 }
 
 #[cfg(not(test))]
-fn is_mock_runtime<R: tauri::Runtime>() -> bool {
+fn is_mock_runtime<R: tauri::Runtime>(_window: &WebviewWindow<R>) -> bool {
     false
 }
 
 /// 读取 `NSWindow` 的 Retained 强引用（必须在主线程）。
 fn retain_ns_window<R: tauri::Runtime>(window: &WebviewWindow<R>) -> Option<Retained<NSWindow>> {
-    if is_mock_runtime::<R>() {
+    if is_mock_runtime(window) {
         return None;
     }
     MainThreadMarker::new()?;
@@ -176,7 +176,7 @@ pub fn platform_apply<R: tauri::Runtime>(
     req: MaterialRequest,
     key: Option<usize>,
 ) -> PopupMaterialReport {
-    if is_mock_runtime::<R>() {
+    if is_mock_runtime(window) {
         // MockRuntime 的 AppKit 句柄是伪造指针，不能投递 set_effects 或读取 ns_window；
         // 测试只校验 IPC 契约与命令成功返回，不触碰原生材质。
         let report = PopupMaterialReport {
