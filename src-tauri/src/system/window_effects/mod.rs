@@ -365,6 +365,89 @@ use other::{platform_apply, platform_capabilities, platform_clear, platform_sync
 #[cfg(target_os = "windows")]
 use windows::{platform_apply, platform_capabilities, platform_clear, platform_sync_theme};
 
+/// Linux 及其他非 Windows/macOS 平台的 CSS tint 回退决策（纯函数）。
+///
+/// `other.rs` 只做窗口参数透传与缓存读写，报告构造全部落在这里：这样即使在 Windows/macOS 宿主上
+/// 也能跨平台编译并运行单测，覆盖「如实上报 unsupported、不谎报原生材质」的回退契约。
+/// 非 Linux/macOS 的非测试构建不引用本模块，故仅在测试或回退平台下编译，避免 dead_code 告警。
+#[cfg(any(test, not(any(target_os = "windows", target_os = "macos"))))]
+mod css_fallback {
+    use super::{
+        MaterialKind, MaterialRequest, MaterialStatus, PopupMaterialCapabilities,
+        PopupMaterialReport,
+    };
+
+    pub(crate) fn capabilities(os_version: &str) -> PopupMaterialCapabilities {
+        PopupMaterialCapabilities {
+            platform: "linux_or_other".to_string(),
+            os_version: os_version.to_string(),
+            preferred_material: MaterialKind::CssTintFallback,
+            fallback_material: MaterialKind::CssTintFallback,
+            native_supported: false,
+            supports_transient_backdrop: false,
+            supports_dark_hint: false,
+        }
+    }
+
+    /// 非减少透明：`unsupported` + `native_material_unsupported`；
+    /// 减少透明：`disabled_by_user` + `reduced_transparency_requested`。
+    pub(crate) fn apply_report(
+        caps: &PopupMaterialCapabilities,
+        req: MaterialRequest,
+    ) -> PopupMaterialReport {
+        let (status, diagnostic) = if req.reduced_transparency {
+            (
+                MaterialStatus::DisabledByUser,
+                "reduced_transparency_requested",
+            )
+        } else {
+            (MaterialStatus::Unsupported, "native_material_unsupported")
+        };
+        PopupMaterialReport {
+            platform: caps.platform.clone(),
+            os_version: caps.os_version.clone(),
+            material: MaterialKind::CssTintFallback,
+            status,
+            native_api_code: None,
+            diagnostic_code: Some(diagnostic.to_string()),
+            dark: req.dark,
+            follow_system: req.follow_system,
+            reduced_transparency: req.reduced_transparency,
+            native_supported: false,
+        }
+    }
+
+    /// 主动撤除材质：保留主题字段、清掉 reduced 标志，诊断码 `material_cleared`，
+    /// 使前端回到普通 CSS 回退档位。
+    pub(crate) fn clear_report(prev: &PopupMaterialReport) -> PopupMaterialReport {
+        PopupMaterialReport {
+            platform: prev.platform.clone(),
+            os_version: prev.os_version.clone(),
+            material: MaterialKind::CssTintFallback,
+            status: MaterialStatus::Unsupported,
+            native_api_code: None,
+            diagnostic_code: Some("material_cleared".to_string()),
+            dark: prev.dark,
+            follow_system: prev.follow_system,
+            reduced_transparency: false,
+            native_supported: false,
+        }
+    }
+
+    /// 主题同步沿用上一条报告的减少透明开关，避免只切主题时误恢复原生/普通档位。
+    pub(crate) fn sync_theme_request(
+        prev: &PopupMaterialReport,
+        dark: bool,
+        follow_system: bool,
+    ) -> MaterialRequest {
+        MaterialRequest {
+            dark,
+            follow_system,
+            reduced_transparency: prev.reduced_transparency,
+        }
+    }
+}
+
 // 浮窗圆角半径唯一来源为 `popup_geometry::POPUP_CORNER_RADIUS`（CSS `--qt-popup-radius` 同步锁定），
 // 本模块不再额外暴露第二份圆角访问器，避免多处读取入口漂移。
 
@@ -596,5 +679,147 @@ mod tests {
         let bg = lum(152, 152, 152);
         let ratio = (bg + 0.05) / (fg + 0.05);
         assert!(ratio >= 4.5, "浅色 tertiary 在最差玻璃底上仅 {ratio:.2}:1");
+    }
+
+    // ── Linux / 其他平台 CSS 回退（other.rs 委托给 css_fallback，跨平台可测） ──
+
+    #[test]
+    fn css_fallback_capabilities_report_no_native_material() {
+        let caps = css_fallback::capabilities("linux");
+        assert_eq!(caps.platform, "linux_or_other");
+        assert_eq!(caps.os_version, "linux");
+        assert_eq!(caps.preferred_material, MaterialKind::CssTintFallback);
+        assert_eq!(caps.fallback_material, MaterialKind::CssTintFallback);
+        assert!(!caps.native_supported);
+        assert!(!caps.supports_transient_backdrop);
+        assert!(!caps.supports_dark_hint);
+    }
+
+    #[test]
+    fn css_fallback_apply_reports_unsupported_without_native_api() {
+        let caps = css_fallback::capabilities("linux");
+        let req = MaterialRequest {
+            dark: true,
+            follow_system: false,
+            reduced_transparency: false,
+        };
+        let r = css_fallback::apply_report(&caps, req);
+        assert_eq!(r.platform, "linux_or_other");
+        assert_eq!(r.os_version, "linux");
+        assert_eq!(r.material, MaterialKind::CssTintFallback);
+        assert_eq!(r.status, MaterialStatus::Unsupported);
+        assert_eq!(r.native_api_code, None);
+        assert_eq!(
+            r.diagnostic_code.as_deref(),
+            Some("native_material_unsupported")
+        );
+        assert!(r.dark);
+        assert!(!r.follow_system);
+        assert!(!r.reduced_transparency);
+        assert!(!r.native_supported);
+        assert_eq!(r.css_mode(), "fallback");
+    }
+
+    #[test]
+    fn css_fallback_reduced_reports_disabled_by_user() {
+        let caps = css_fallback::capabilities("linux");
+        let req = MaterialRequest {
+            dark: false,
+            follow_system: true,
+            reduced_transparency: true,
+        };
+        let r = css_fallback::apply_report(&caps, req);
+        assert_eq!(r.material, MaterialKind::CssTintFallback);
+        assert_eq!(r.status, MaterialStatus::DisabledByUser);
+        assert_eq!(r.native_api_code, None);
+        assert_eq!(
+            r.diagnostic_code.as_deref(),
+            Some("reduced_transparency_requested")
+        );
+        assert!(r.reduced_transparency);
+        assert!(!r.native_supported);
+        assert_eq!(r.css_mode(), "reduced");
+    }
+
+    #[test]
+    fn css_fallback_clear_keeps_theme_and_resets_reduced() {
+        let caps = css_fallback::capabilities("linux");
+        let prev = css_fallback::apply_report(
+            &caps,
+            MaterialRequest {
+                dark: true,
+                follow_system: false,
+                reduced_transparency: true,
+            },
+        );
+        let r = css_fallback::clear_report(&prev);
+        assert_eq!(r.platform, prev.platform);
+        assert_eq!(r.os_version, prev.os_version);
+        assert_eq!(r.material, MaterialKind::CssTintFallback);
+        assert_eq!(r.status, MaterialStatus::Unsupported);
+        assert_eq!(r.native_api_code, None);
+        assert_eq!(r.diagnostic_code.as_deref(), Some("material_cleared"));
+        assert!(r.dark);
+        assert!(!r.follow_system);
+        assert!(!r.reduced_transparency);
+        assert!(!r.native_supported);
+        assert_eq!(r.css_mode(), "fallback");
+    }
+
+    #[test]
+    fn css_fallback_sync_theme_preserves_reduced_flag() {
+        let caps = css_fallback::capabilities("linux");
+        let prev = css_fallback::apply_report(
+            &caps,
+            MaterialRequest {
+                dark: false,
+                follow_system: false,
+                reduced_transparency: true,
+            },
+        );
+        let req = css_fallback::sync_theme_request(&prev, true, true);
+        assert!(req.dark);
+        assert!(req.follow_system);
+        assert!(req.reduced_transparency);
+        let report = css_fallback::apply_report(&caps, req);
+        assert_eq!(report.status, MaterialStatus::DisabledByUser);
+        assert_eq!(report.css_mode(), "reduced");
+    }
+
+    #[test]
+    fn css_fallback_cache_roundtrip_allows_restore_after_clear() {
+        let key = Some(usize::MAX - 0x5f);
+        let caps = css_fallback::capabilities("linux");
+        let req = MaterialRequest {
+            dark: false,
+            follow_system: true,
+            reduced_transparency: false,
+        };
+        let applied = css_fallback::apply_report(&caps, req);
+        cache_put(key, req, &applied);
+        let (cached_req, cached_report) = cache_get(key).expect("apply 后缓存命中");
+        assert_eq!(cached_req, Some(req));
+        assert_eq!(cached_report.status, MaterialStatus::Unsupported);
+
+        let cleared = css_fallback::clear_report(&cached_report);
+        cache_put_entry(key, None, &cleared);
+        let (cached_req, cached_report) = cache_get(key).expect("clear 后缓存命中");
+        assert_eq!(
+            cached_req, None,
+            "clear 后请求签名必须为 None 才能阻止幂等跳过"
+        );
+        assert_eq!(cached_report.status, MaterialStatus::Unsupported);
+        assert_eq!(
+            cached_report.diagnostic_code.as_deref(),
+            Some("material_cleared")
+        );
+
+        // 后续再次 apply 仍能正常写回并恢复 fallback 档位
+        cache_put(key, req, &applied);
+        let (cached_req, cached_report) = cache_get(key).expect("恢复后缓存命中");
+        assert_eq!(cached_req, Some(req));
+        assert_eq!(cached_report.css_mode(), "fallback");
+        cache_invalidate(key);
+        assert!(cache_get(key).is_none());
     }
 }
