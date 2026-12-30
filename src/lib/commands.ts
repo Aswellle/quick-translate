@@ -419,6 +419,33 @@ export async function setPopupTransparency(enhanced: boolean): Promise<void> {
   return invoke("set_popup_transparency", { enhanced });
 }
 
+/** 浮窗材质原生请求在 API 层的状态（`api_accepted` / `requested` 仅代表原生请求已被接受，非视觉验收结论） */
+export type PopupMaterialStatus =
+  | "api_accepted"
+  | "requested"
+  | "unsupported"
+  | "failed"
+  | "disabled_by_user"
+  | "fallback";
+
+export interface PopupMaterialReport {
+  platform: string;
+  os_version: string;
+  material: string;
+  status: PopupMaterialStatus;
+  native_api_code: string | null;
+  diagnostic_code: string | null;
+  dark: boolean;
+  follow_system: boolean;
+  reduced_transparency: boolean;
+  native_supported: boolean;
+}
+
+/** 查询浮窗当前原生材质报告（后端 window_effects 适配层快照，幂等只读） */
+export async function getPopupMaterialStatus(): Promise<PopupMaterialReport | null> {
+  return invoke<PopupMaterialReport | null>("get_popup_material_status");
+}
+
 export async function resizePopup(width: number, height: number): Promise<void> {
   return invoke("resize_popup", { width, height });
 }

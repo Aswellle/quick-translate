@@ -97,6 +97,31 @@ describe("ToastItem", () => {
     expect(onAction).not.toHaveBeenCalled();
   });
 
+  it("带动作的提示：卡片按父容器宽度封顶、正文不按字符强行断词、动作按钮不换行", () => {
+    act(() => {
+      root.render(
+        <ToastItem
+          id={8}
+          message="该内容疑似包含 GitHub 访问令牌，未自动发送到翻译服务"
+          type="warning"
+          action={{ id: "translate_filtered", label: "仍然翻译" }}
+          onClose={vi.fn()}
+        />
+      );
+    });
+    const card = container.firstElementChild as HTMLElement;
+    expect(card.className).toContain("w-fit");
+    expect(card.className).toContain("max-w-[min(24rem,100%)]");
+    expect(card.className).not.toContain("100vw-2rem");
+    const msg = card.querySelector("span.flex-1") as HTMLElement;
+    expect(msg.className).toContain("break-words");
+    expect(msg.className).not.toContain("[overflow-wrap:anywhere]");
+    const actionBtn = Array.from(card.querySelectorAll("button")).find(
+      (b) => b.textContent === "仍然翻译"
+    )!;
+    expect(actionBtn.className.split(/\s+/)).toContain("whitespace-nowrap");
+  });
+
   it("错误条目以 role=alert 播报（管理器传入）", () => {
     act(() => {
       root.render(

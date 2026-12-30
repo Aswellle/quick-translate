@@ -140,9 +140,13 @@ export function ToastManager({
   // （live region 的规则是「节点先存在，内容后变化」—— 此前空队列时
   // return null，第一条 toast 常被漏播）。error 条目自带 role="alert"，
   // 按规范以 assertive 播报，不被 polite 的空闲队列拖延。
+  // 固定定位只设 left:50% 不设 width/right 时，shrink-to-fit 可用宽度只剩半屏（50vw），
+  // 在 400px 宽的浮窗里会把卡片压成窄条、正文逐字竖排。改为 inset-x-0 全宽居中（内边距 px-4），
+  // 根节点保持 pointer-events-none，不拦截底层点击，也不遮挡浮窗。
   return (
     <div
-      className={`fixed ${positionClassName} left-1/2 -translate-x-1/2 z-50 flex flex-col gap-2 items-center pointer-events-none`}
+      data-qt-toast-root=""
+      className={`fixed inset-x-0 ${positionClassName} z-50 flex flex-col gap-2 items-center px-4 pointer-events-none`}
       aria-live="polite"
     >
       {toasts.map((t) => (

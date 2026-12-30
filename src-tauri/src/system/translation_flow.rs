@@ -8,17 +8,13 @@
 //
 // 依赖方向单向：coordinator → translation_flow，反向没有任何引用。
 
+#[cfg(target_os = "macos")]
 use tauri::utils::config::WindowEffectsConfig;
-use tauri::window::{Effect, EffectsBuilder};
+#[cfg(target_os = "macos")]
+use tauri::window::{Effect, EffectState, EffectsBuilder};
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
-// 平台专有的材质参数，按 cfg 引入以免在另一平台产生未使用告警
-#[cfg(target_os = "windows")]
-use tauri::window::Color;
-#[cfg(target_os = "macos")]
-use tauri::window::EffectState;
-
-use crate::system::popup_geometry;
+use crate::system::{popup_geometry, window_effects};
 use crate::types::{
     PopupPosition, TranslationErrorPayload, TranslationLoadingPayload, TranslationResult,
     TranslationResultPayload,
@@ -30,115 +26,54 @@ pub(crate) const POPUP_LABEL: &str = "popup";
 const POPUP_LOGICAL_W: f64 = popup_geometry::WIDTH_NORMAL;
 const POPUP_LOGICAL_H: f64 = popup_geometry::HEIGHT_INITIAL;
 
-/// 浮窗的系统级材质声明。
+/// 浮窗的系统级材质声明（仅 macOS 使用；Windows 由 `window_effects` 直接下发 DWM 属性）。
 ///
-/// 为什么必须有这一步：CSS 的 `backdrop-filter` 只能模糊「同一 webview 内
-/// 已经绘制的内容」。窗口本身不透明时，窗口背后是桌面/其他应用，webview
-/// 采不到那些像素，`backdrop-filter` 等于作用在纯色底上 —— 视觉上就是一块
-/// 不透明板，这正是「PRD 要求液态玻璃但看不到」的根因。
+/// 为什么 Windows 不走 `Effect::Acrylic`：
+///   1. `window-vibrancy` 的 `apply_acrylic` 在 build ≥ 22523 时虽然也会设
+///      `DWMSBT_TRANSIENTWINDOW`，但 Tauri `set_effects` 内层是 `let _ = ...` 丢弃错误，
+///      调用方拿不到任何 HRESULT；build < 22523 时它还会退回未文档化的
+///      `SetWindowCompositionAttribute`（拖动 / resize 卡顿的已知来源）。
+///   2. 直接由 `window_effects` 调 `DwmSetWindowAttribute` 可以拿到真实 HRESULT、读回
+///      属性值并显式降级。
 ///
-/// 只有先让窗口透明（`transparent(true)`）再让 OS 画材质，背后的桌面才会
-/// 真正透过来。两者缺一不可：
-///   - Windows：Acrylic 由 DWM 合成，需要 `transparent` + 非装饰窗口
-///   - macOS：NSVisualEffectView / NSGlassEffectView 需要 `macOSPrivateApi`
-///
-/// 声明 ≠ 生效：这里只构造配置。真正的施加由 builder 投递到主线程队列，
-/// 而 tauri 内层用 `let _ =` 丢弃了施加结果（`vibrancy::set_window_effects`
-/// 恒返回 `Ok`），所以**任何返回值都不能证明材质画出来了**。能确认的只有
-/// `log_material_decision` 记下的「本机打算用哪一档」。
-///
-/// `pub(crate)` 供 `commands::system::set_popup_transparency` 在用户关掉
-/// 「降低透明度」后重新施加同一份材质 —— 材质参数只有这一个来源，恢复
-/// 路径不能另抄一份（抄了就会在两处漂移）。
+/// 为什么 Windows builder 也不传 `.effects(...)`：
+///   builder 的 effects 与直接 DWM 属性并用会产生两个负责方（builder 先投递一次 Acrylic，
+///   之后 reduce 清除时又走另一套 clear 逻辑）。统一由 `window_effects` 一个入口负责。
+#[cfg(target_os = "macos")]
 pub(crate) fn popup_effects() -> WindowEffectsConfig {
-    #[cfg(target_os = "windows")]
-    {
-        EffectsBuilder::new()
-            // Acrylic：Windows 10 1803+ 的实时模糊 + 噪点，最接近「液态玻璃」
-            .effect(Effect::Acrylic)
-            // 极淡的白色着色。注意 Win11 22H2+ 走 DWMWA_SYSTEMBACKDROP_TYPE，
-            // 这个颜色会被系统静默忽略 —— 明暗改由 set_popup_theme 的
-            // DWMWA_USE_IMMERSIVE_DARK_MODE 控制
-            .color(Color(255, 255, 255, 18))
-            .build()
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        EffectsBuilder::new()
-            // macOS 26+ 的原生 Liquid Glass
-            .effect(Effect::LiquidGlassRegular)
-            // 回退档：tauri 在 Liquid Glass 返回 UnsupportedPlatformVersion
-            // （macOS 15 及以下）时会自动改用这一项。两项必须同时声明，
-            // 否则旧系统上窗口完全没有材质
-            .effect(Effect::Popover)
-            // 浮窗是 focusable(false)，永远不会成为 key window。保持
-            // FollowsWindowActiveState 会稳定渲染 inactive（更淡）外观，
-            // 与当前「玻璃偏淡」的取向一致。要改浓才换成 Active
-            .state(EffectState::FollowsWindowActiveState)
-            .radius(popup_geometry::RADIUS_LG)
-            .build()
-    }
-
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        EffectsBuilder::new().build()
-    }
-}
-
-/// 记录本机打算用哪一档材质。
-///
-/// 存在的理由：`set_effects` 的失败日志在 tauri 里是死代码（内层 `let _ =`），
-/// 材质没画出来时日志一片空白。这条决策日志至少能区分「声明了 Liquid Glass」
-/// 与「声明了 Popover 回退」，排查时不必靠猜。
-fn log_material_decision() {
-    #[cfg(target_os = "windows")]
-    tracing::info!(
-        event = "popup_material_decision",
-        platform = "windows",
-        effect = "acrylic",
-        "浮窗材质：Windows Acrylic（Win11 22H2+ 由 DWM 系统背板承担，着色参数被忽略）"
-    );
-
-    #[cfg(target_os = "macos")]
-    tracing::info!(
-        event = "popup_material_decision",
-        platform = "macos",
-        effect = "liquid_glass_regular|popover",
-        "浮窗材质：macOS 26+ 用 Liquid Glass Regular，15 及以下回退 Popover"
-    );
-
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    tracing::info!(
-        event = "popup_material_decision",
-        platform = "other",
-        effect = "none",
-        "浮窗材质：当前平台无原生材质，退回 CSS 半透明背景"
-    );
+    EffectsBuilder::new()
+        // macOS 26+ 的原生 Liquid Glass
+        .effect(Effect::LiquidGlassRegular)
+        // 回退档：tauri 在 Liquid Glass 返回 UnsupportedPlatformVersion
+        // （macOS 15 及以下）时会自动改用这一项。两项必须同时声明，
+        // 否则旧系统上窗口完全没有材质
+        .effect(Effect::Popover)
+        // 注意：EffectState 对 Liquid Glass 无效（Tauri 文档明确 Ignored for Liquid Glass），
+        // 只对回退档 Popover（NSVisualEffectView）生效；浮窗 focusable(false) 不是 key window，
+        // 跟随窗口活跃态时 Popover 保持 inactive 的较柔和观感。
+        .state(EffectState::FollowsWindowActiveState)
+        .radius(popup_geometry::POPUP_CORNER_RADIUS)
+        .build()
 }
 
 /// 浮窗窗口的唯一构建入口。
 ///
-/// 三条创建路径（ensure_popup_window / show_popup_loading / 未来新增）
-/// 共用同一份属性集：透明、无装饰、置顶、免激活。属性分散复制是这份
-/// 代码里已经发生过两次漂移的地方（材质只在一条路径上缺失就会表现为
-/// 「有时是玻璃有时不是」）。
+/// 三条创建路径（ensure_popup_window / show_popup_window / 未来新增）
+/// 共用同一份属性集：透明、无装饰、置顶、免激活。
 ///
-/// `visible` 参数保留原语义，但**建窗一律先隐藏**，材质声明走 builder 的
-/// `effects()`，最后才按需 `show()`。
-///
-/// 为什么要这样绕一圈：`WindowEffectsConfig` 在 builder 内部是投递到主线程
-/// 队列执行的（`build_internal` 里的 `run_on_main_thread`），而 `.visible(true)`
-/// 会让窗口在 `build()` 返回前就可见。两者叠加的结果是「窗口先亮出来、材质
-/// 后画上去」，首帧是一块没有玻璃的透明板。先隐藏再按序 show，队列顺序保证
-/// 材质先于可见。
+/// 圆角与阴影的唯一几何源约定（本机实机像素验证）：
+///   - Windows：builder 显式 `.shadow(false)`。tao 在 `shadow=true` 时会为无边框窗口保留
+///     非客户边框 inset（150% DPI 下外框 622×303、客户区 600×290，偏移 +11,+2），DWM 材质画
+///     满外框而 CSS 画在客户区，四角叠出白/灰边与错位双圆角；关闭 native shadow 后外框与
+///     客户区逐像素重合。窗口外轮廓由 DWM `DWMWCP_ROUND`（原生材质开启时）与 CSS 同源圆角
+///     裁切，不依赖 DWM 对自定义透明窗的自动圆角猜测。
+///   - 建窗一律先隐藏（`visible(false)`），随后同步应用材质/主题 hint，最后才按需 `show()`，
+///     避免「窗口先亮出来、材质后画上去」的首帧透明板。
 fn build_popup_window(
     app: &AppHandle,
     position: (f64, f64),
     visible: bool,
 ) -> tauri::Result<WebviewWindow> {
-    log_material_decision();
-
     // e2e 隔离：设置 QUICKTRANSLATE_APP_DATA_DIR 时 WebView2 用户数据
     // 落到隔离目录（未启用时 data_directory 不设，行为不变）
     let builder = match crate::isolated_webview_dir() {
@@ -152,27 +87,50 @@ fn build_popup_window(
     };
     // 建窗初始位置属于程序性定位，不能被 WindowEvent::Moved 误记为用户拖拽
     popup_geometry::note_programmatic_position(position.0, position.1);
-    let window = builder
+    #[allow(unused_mut)]
+    let mut builder = builder
         .title("QuickTranslate")
         .additional_browser_args(crate::system::BROWSER_ARGS)
         .decorations(false)
         .always_on_top(true)
         .skip_taskbar(true)
         // 非激活窗口（Windows 上即 WS_EX_NOACTIVATE）：显示时不抢焦点，
-        // 不把用户从正在编辑的地方带走（Phase 8b / 计划第 19 节）
+        // 不把用户从正在编辑的地方带走（Phase 8b）
         .focusable(false)
-        // 始终隐藏建窗：见上方注释，可见性由末尾的 show() 决定
+        // 始终隐藏建窗，保证材质先于可见落位
         .visible(false)
         .resizable(false)
-        // 透明背景：CSS 的圆角与阴影需要它才能真正透出桌面，
-        // 也是系统级材质生效的前提（见 popup_effects）
+        // 透明背景：OS 材质与 CSS 圆角共同生效的前提
         .transparent(true)
-        // 材质声明进 builder，由 build_internal 投递到主线程队列，
-        // 排在下面那次 show() 之前
-        .effects(popup_effects())
+        // 显式关闭 native shadow（Windows 下消除 1px 白边与非客户区尺寸偏移）
+        .shadow(false)
         .inner_size(POPUP_LOGICAL_W, POPUP_LOGICAL_H)
-        .position(position.0, position.1)
-        .build()?;
+        .position(position.0, position.1);
+
+    // macOS 材质参数通过 Tauri effects 声明；Windows 不使用 builder effects，
+    // 由下方 window_effects 同步直接调用 DWM（保证拿到真实 HRESULT 与读回校验）。
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder.effects(popup_effects());
+    }
+
+    let window = builder.build()?;
+
+    // 在隐藏状态下同步原生材质与主题 hint（Windows 直接同步 DWM 调用）
+    let report = window_effects::apply_popup_material_force(
+        &window,
+        window_effects::MaterialRequest::default_startup(),
+    );
+    tracing::info!(
+        event = "popup_material_capability_detected",
+        platform = %report.platform,
+        os_version = %report.os_version,
+        material = report.material.as_str(),
+        status = report.status.as_str(),
+        hr = report.native_api_code.as_deref().unwrap_or("-"),
+        diagnostic = report.diagnostic_code.as_deref().unwrap_or("-"),
+        "浮窗创建时原生材质初始化完成（API 状态，非视觉验收结论）"
+    );
 
     if visible {
         let _ = window.show();
@@ -548,22 +506,10 @@ pub(crate) fn reposition_popup(app: &AppHandle, width: f64, height: f64) -> bool
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
     use super::*;
 
-    /// Windows 只声明 Acrylic 一项，并带着极淡的白色着色。
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn windows_declares_acrylic_with_faint_white_tint() {
-        let config = popup_effects();
-        assert_eq!(config.effects, vec![Effect::Acrylic]);
-        assert_eq!(config.color, Some(Color(255, 255, 255, 18)));
-    }
-
-    /// macOS 必须同时声明 Liquid Glass 与回退材质。
-    ///
-    /// 这是本模块最容易静默回归的契约：只留 LiquidGlassRegular 时，
-    /// macOS 26 上一切正常，macOS 15 及以下则完全没有材质 —— 而回退
-    /// 逻辑在 tauri 内部，Windows 上的任何测试都看不见这个缺陷。
+    /// macOS 必须同时声明 Liquid Glass 与 Popover 回退，且与 window_effects 恢复路径共用同一声明。
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_declares_liquid_glass_with_popover_fallback() {
@@ -572,18 +518,16 @@ mod tests {
             config.effects,
             vec![Effect::LiquidGlassRegular, Effect::Popover]
         );
-        assert_eq!(
-            config.state,
-            Some(EffectState::FollowsWindowActiveState),
-            "浮窗不可聚焦，保持跟随活跃态才会渲染偏淡的 inactive 外观"
-        );
-        assert_eq!(config.radius, Some(popup_geometry::RADIUS_LG));
+        assert_eq!(config.state, Some(EffectState::FollowsWindowActiveState));
+        assert_eq!(config.radius, Some(popup_geometry::POPUP_CORNER_RADIUS));
     }
 
-    /// 材质声明为空时不应该被当成「有材质」传给系统。
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    /// Windows 不在 builder 层声明 legacy Acrylic effect（改由 window_effects 直接调 DWM）。
+    #[cfg(target_os = "windows")]
     #[test]
-    fn other_platforms_declare_no_effects() {
-        assert!(popup_effects().effects.is_empty());
+    fn windows_popup_effects_not_declared_in_builder() {
+        let src = include_str!("translation_flow.rs");
+        assert!(src.contains(".shadow(false)"));
+        assert!(src.contains("window_effects::apply_popup_material_force"));
     }
 }

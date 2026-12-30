@@ -237,7 +237,7 @@ describe("ManualTranslateWindow 文稿面板", () => {
     );
     expect(fileName, "文件卡片必须展示文件名").toBeTruthy();
     expect(fileName!.className, "长文件名应换行完整显示").not.toContain("truncate");
-    expect(container.textContent).toContain("1,234 字");
+    expect(container.textContent).toContain("1,234 字符");
     expect(container.textContent).toContain("0 / 3 段");
     expect(container.textContent).not.toContain("3 段待翻译");
     expect(container.textContent).toContain("共 3 页");
@@ -910,5 +910,191 @@ describe("ManualTranslateWindow 文稿面板", () => {
     expect(container.textContent).toContain("保留格式与排版 · 导出 RTF");
     expect(container.textContent).toContain("译文变长时换行或分页可能略有变化");
     expect(container.textContent).not.toContain("原文与导出说明");
+  });
+
+  it("页签 aria-controls 不悬空，窗口提供 h1 主标题与说明小节 h2 标题层级", async () => {
+    mockedPick.mockResolvedValue("C:/docs/report.docx");
+    mockedImport.mockResolvedValue({
+      ...INFO,
+      warnings: [{ code: "docx_fields_preserved", message: "页码等自动更新的编号保持原样（2 处）" }],
+    });
+    render();
+
+    expect(container.querySelector("h1")?.textContent).toBe("翻译工作区");
+    const assertControlsResolve = () => {
+      const tabs = Array.from(container.querySelectorAll<HTMLElement>('[role="tab"]'));
+      expect(tabs.length).toBeGreaterThan(0);
+      for (const tab of tabs) {
+        const targetId = tab.getAttribute("aria-controls");
+        if (!targetId) continue;
+        expect(
+          document.getElementById(targetId),
+          `aria-controls="${targetId}" 必须指向 DOM 中真实存在的元素`
+        ).not.toBeNull();
+      }
+      const selectedModeTab = container.querySelector(
+        '[aria-label="翻译模式"] [role="tab"][aria-selected="true"]'
+      )!;
+      expect(selectedModeTab.getAttribute("aria-controls")).toBeTruthy();
+    };
+
+    assertControlsResolve();
+    openDocumentTab();
+    assertControlsResolve();
+
+    clickByText(container, "选择文件…");
+    await flush();
+    assertControlsResolve();
+
+    const heading = Array.from(container.querySelectorAll("h2")).find(
+      (h) => h.textContent?.trim() === "原文与导出说明"
+    );
+    expect(heading, "原文与导出说明应为 h2 小节标题").toBeTruthy();
+    expect(container.querySelector('[aria-label="翻译来源分布"]')).toBeNull();
+  });
+
+  it("文稿尚无分段时保留阅读方式页签骨架并给出方向明确的占位说明", async () => {
+    mockedPick.mockResolvedValue("C:/docs/report.docx");
+    mockedImport.mockResolvedValue(INFO);
+    mockedSegments.mockResolvedValue([]);
+    render();
+    openDocumentTab();
+
+    // 未导入任务时不显示文稿阅读工具条
+    expect(container.querySelector('[aria-label="阅读方式"]')).toBeNull();
+
+    clickByText(container, "选择文件…");
+    await flush();
+
+    const tablist = container.querySelector('[aria-label="阅读方式"]') as HTMLElement;
+    expect(tablist, "待开始态也应保留阅读方式页签骨架").not.toBeNull();
+    const viewPanel = container.querySelector("#workspace-view-panel") as HTMLElement;
+    expect(viewPanel).not.toBeNull();
+    expect(viewPanel.getAttribute("role")).toBe("tabpanel");
+    expect(viewPanel.closest(".sticky")).toBeNull();
+    for (const tab of Array.from(tablist.querySelectorAll<HTMLElement>('[role="tab"]'))) {
+      expect(document.getElementById(tab.getAttribute("aria-controls")!)).toBe(viewPanel);
+    }
+
+    // pending 且 0 段：指引去点「开始翻译」；复制全部译文禁用
+    expect(viewPanel.textContent).toContain("点上方「开始翻译」，译文会按段落显示在这里。");
+    const copyBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => (b.textContent ?? "").trim() === "复制全部译文"
+    ) as HTMLButtonElement;
+    expect(copyBtn.disabled).toBe(true);
+
+    // 运行中但仍未产出首个分段：告知译文将陆续出现，而非保持待开始的措辞
+    emitProgress(snap({ revision: 2, state: "running", done: 0, progress: 0 }));
+    await flush();
+    expect(viewPanel.textContent).toContain("译文会按段落陆续显示在这里。");
+    expect(viewPanel.textContent).not.toContain("点上方「开始翻译」");
+
+    // 原文视图下占位措辞跟随当前阅读方式
+    clickByText(container, "原文");
+    expect(container.querySelector("#workspace-view-panel")!.textContent).toContain(
+      "文稿分段会陆续显示在这里。"
+    );
+  });
+
+  it("暂停说明与字符单位文案与实际按钮名称及上限口径一致", async () => {
+    mockedPick.mockResolvedValue("C:/docs/report.docx");
+    mockedImport.mockResolvedValue(INFO);
+    render();
+    expect(container.querySelector("#workspace-no-history-hint")!.textContent).toContain(
+      "超过 5000 字符的分段翻译本身就不会写入历史。"
+    );
+
+    openDocumentTab();
+    clickByText(container, "选择文件…");
+    await flush();
+    expect(container.textContent).toContain("共 1,234 字符");
+
+    emitProgress(snap({ revision: 2, state: "paused", done: 1, progress: 25 }));
+    await flush();
+    expect(container.textContent).toContain("点「继续翻译」将从下一段接着翻译");
+    expect(container.textContent).not.toContain("点「继续」将");
+  });
+
+  it("语言标签、字符计数与文稿进度元信息使用 12px 字号（11px 只留给胶囊徽标）", async () => {
+    mockedPick.mockResolvedValue("C:/docs/report.docx");
+    mockedImport.mockResolvedValue(INFO);
+    render();
+
+    const sourceLabel = container.querySelector('label[for="workspace-source-lang"]')!;
+    const targetLabel = container.querySelector('label[for="workspace-target-lang"]')!;
+    const charCount = container.querySelector("#workspace-char-count")!;
+    for (const el of [sourceLabel, targetLabel, charCount]) {
+      expect(el.className).toContain("text-[12px]");
+      expect(el.className).not.toContain("text-[11px]");
+    }
+
+    openDocumentTab();
+    clickByText(container, "选择文件…");
+    await flush();
+    emitProgress(
+      snap({
+        revision: 2,
+        state: "paused",
+        done: 1,
+        failed: 1,
+        progress: 25,
+        group_count: 3,
+        group_size: 2,
+        group_processed: 1,
+      })
+    );
+    await flush();
+
+    const progressRow = container.querySelector('[role="progressbar"]')!.parentElement!;
+    expect(progressRow.className).toContain("text-[12px]");
+    expect(progressRow.className).not.toContain("text-[11px]");
+
+    const groupLine = Array.from(container.querySelectorAll("p")).find((p) =>
+      p.textContent?.includes("第 1 / 3 组")
+    )!;
+    expect(groupLine.className).toContain("text-[12px]");
+    expect(groupLine.className).not.toContain("text-[11px]");
+
+    const totalSegSpan = Array.from(container.querySelectorAll("span")).find(
+      (s) => s.textContent?.trim() === "共 4 段"
+    )!;
+    expect(totalSegSpan.className).toContain("text-[12px]");
+    expect(totalSegSpan.className).not.toContain("text-[11px]");
+  });
+
+  it("分段卡片上的失败原因说明使用 12px 字号而非 11px", async () => {
+    mockedPick.mockResolvedValue("C:/docs/report.docx");
+    mockedImport.mockResolvedValue(INFO);
+    mockedSegments.mockResolvedValue([
+      {
+        index: 0,
+        status: "failed",
+        source_text: "Hello",
+        translated_text: null,
+        error_code: "ALL_PROVIDERS_FAILED",
+      },
+    ]);
+    render();
+    openDocumentTab();
+    clickByText(container, "选择文件…");
+    await flush();
+    emitProgress(
+      snap({
+        revision: 2,
+        state: "partial",
+        done: 0,
+        failed: 1,
+        progress: 25,
+        error_reasons: [{ code: "ALL_PROVIDERS_FAILED", count: 1 }],
+      })
+    );
+    await flush();
+
+    const failP = Array.from(container.querySelectorAll("#workspace-view-panel p")).find((p) =>
+      p.textContent?.startsWith("此段翻译失败：")
+    );
+    expect(failP).toBeTruthy();
+    expect(failP!.className).toContain("text-[12px]");
+    expect(failP!.className).not.toContain("text-[11px]");
   });
 });

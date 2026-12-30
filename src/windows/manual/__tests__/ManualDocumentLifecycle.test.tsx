@@ -79,6 +79,7 @@ import {
   resumeDocumentJob,
   cancelDocumentJob,
   retryDocumentJob,
+  getDocumentSegments,
   listDocumentJobs,
   discardDocumentJob,
   exportDocumentToFile,
@@ -93,6 +94,7 @@ const mockedPause = vi.mocked(pauseDocumentJob);
 const mockedResume = vi.mocked(resumeDocumentJob);
 const mockedCancel = vi.mocked(cancelDocumentJob);
 const mockedRetry = vi.mocked(retryDocumentJob);
+const mockedSegments = vi.mocked(getDocumentSegments);
 const mockedList = vi.mocked(listDocumentJobs);
 const mockedDiscard = vi.mocked(discardDocumentJob);
 const mockedExport = vi.mocked(exportDocumentToFile);
@@ -149,6 +151,14 @@ async function flush() {
   await act(async () => {
     await new Promise((r) => setTimeout(r, 0));
   });
+}
+
+function toastTexts(): string[] {
+  const rootEl = document.querySelector("[data-qt-toast-root]");
+  if (!rootEl) return [];
+  return Array.from(
+    rootEl.querySelectorAll("button[aria-label='关闭通知']")
+  ).map((btn) => btn.parentElement?.textContent ?? "");
 }
 
 function clickByText(container: HTMLElement, text: string) {
@@ -252,7 +262,7 @@ describe("ManualTranslateWindow 文稿生命周期补全测试", () => {
     expect(container.textContent).toContain("current.html");
     expect(container.textContent).not.toContain("old.txt");
     expect(container.textContent).toContain("2 / 4 段");
-    expect(container.textContent).toContain("共 1,234 字");
+    expect(container.textContent).toContain("共 1,234 字符");
     expect(container.textContent).toContain("HTML 文件");
     expect(container.textContent).toContain("保留格式与排版");
 
@@ -506,7 +516,10 @@ describe("ManualTranslateWindow 文稿生命周期补全测试", () => {
     clickByText(container, "导出 RTF");
     await flush();
     expect(mockedExport).toHaveBeenCalledWith("job-1", "notes-译文.rtf");
-    expect(document.body.textContent).toContain("已导出 notes-译文.rtf");
+    // 成功提示必须交代落点（导出目录窗口内不可见），但只给末级目录，不铺完整路径
+    expect(document.body.textContent).toContain(
+      "已导出到「exports」文件夹：notes-译文.rtf"
+    );
     expect(document.body.textContent).not.toContain("C:\\exports");
   });
 
@@ -532,5 +545,139 @@ describe("ManualTranslateWindow 文稿生命周期补全测试", () => {
       (el) => el.parentElement?.textContent?.includes("不保存到历史")
     ) as HTMLInputElement;
     expect(checkbox2.checked).toBe(false);
+  });
+
+  it("暂停或取消 IPC 失败时弹出错误 toast 说明原因，不再静默吞掉", async () => {
+    mockedPause.mockRejectedValueOnce({ code: "CONFIG_ERROR", message: "backend busy" });
+    mockedCancel.mockRejectedValueOnce({ code: "UNKNOWN", message: "cancel failed" });
+    render(true);
+    openDocumentTab();
+    clickByText(container, "选择文件…");
+    await flush();
+    emitProgress(snap({ job_id: "job-1", state: "running", done: 1, progress: 25, revision: 2 }));
+
+    clickByText(container, "暂停");
+    await flush();
+    expect(mockedPause).toHaveBeenCalledWith("job-1");
+    expect(toastTexts()).toContain("操作未能完成，请重试");
+    expect(container.textContent).toContain("翻译中");
+
+    // 关闭错误 toast（error 类型常驻不自动消失），再验证取消失败
+    const closeBtns = Array.from(
+      document.querySelectorAll("[data-qt-toast-root] button[aria-label='关闭通知']")
+    );
+    act(() => closeBtns.forEach((b) => (b as HTMLButtonElement).click()));
+    await flush();
+    expect(toastTexts()).toEqual([]);
+
+    clickByText(container, "取消");
+    await flush();
+    expect(mockedCancel).toHaveBeenCalledWith("job-1");
+    expect(toastTexts()).toContain("翻译失败，请重试");
+  });
+
+  it("清除确认按终态是否可导出给出真实出路：可导出指引导出、不可导出指引复制全部、无译文不提导出", async () => {
+    mockedList.mockResolvedValue([
+      snap({ job_id: "job-completed", state: "completed", done: 4, progress: 100, revision: 1 }),
+    ]);
+    render();
+    await flush();
+
+    // completed：有「导出 RTF」按钮，文案指引导出
+    clickByText(container, "清除");
+    await flush();
+    let dlg = container.querySelector('[role="alertdialog"]')!;
+    expect(dlg.textContent).toContain("请先点击导出");
+    expect(dlg.textContent).not.toContain("复制全部译文");
+    clickByText(container, "取消");
+    await flush();
+
+    // cancelled 且已有部分译文：没有导出按钮，指引复制全部译文，且复制按钮可用
+    // 后端为已取消任务保留已完成分段视图，工具条据此渲染「复制全部译文」
+    mockedSegments.mockResolvedValueOnce([
+      { index: 0, status: "done", source_text: "One", translated_text: "一", error_code: null },
+      { index: 1, status: "done", source_text: "Two", translated_text: "二", error_code: null },
+    ]);
+    emitProgress(
+      snap({
+        job_id: "job-completed",
+        state: "cancelled",
+        done: 2,
+        failed: 0,
+        progress: 50,
+        revision: 2,
+      })
+    );
+    await flush();
+    expect(
+      Array.from(container.querySelectorAll("button")).some(
+        (b) => (b.textContent ?? "").trim().startsWith("导出 ")
+      )
+    ).toBe(false);
+    clickByText(container, "清除");
+    await flush();
+    dlg = container.querySelector('[role="alertdialog"]')!;
+    expect(dlg.textContent).toContain("请先用「复制全部译文」");
+    expect(dlg.textContent).not.toContain("请先点击导出");
+    // 对话框内不得只说不给路：背景工具条里的「复制全部译文」必须真实可用
+    const copyAll = Array.from(container.querySelectorAll("button")).find(
+      (b) => (b.textContent ?? "").trim() === "复制全部译文"
+    ) as HTMLButtonElement | undefined;
+    expect(copyAll).toBeTruthy();
+    expect(copyAll!.disabled).toBe(false);
+    clickByText(container, "取消");
+    await flush();
+
+    // failed 且 0 段完成（但有失败段，属于有进展任务会弹确认）：不得指引任何不存在的导出/复制出口
+    emitProgress(
+      snap({
+        job_id: "job-completed",
+        state: "failed",
+        done: 0,
+        failed: 4,
+        progress: 0,
+        revision: 3,
+      })
+    );
+    clickByText(container, "清除");
+    await flush();
+    dlg = container.querySelector('[role="alertdialog"]')!;
+    expect(dlg).toBeTruthy();
+    expect(dlg.textContent).toContain("当前的任务记录将被清除且无法恢复");
+    expect(dlg.textContent).not.toContain("导出");
+    expect(dlg.textContent).not.toContain("复制全部");
+    clickByText(container, "取消");
+    await flush();
+
+    // cancelled 且 0 完成 0 失败（jobHasWork=false）：无值得保留的进展，直接丢弃不弹确认框
+    mockedDiscard.mockClear();
+    emitProgress(
+      snap({
+        job_id: "job-completed",
+        state: "cancelled",
+        done: 0,
+        failed: 0,
+        progress: 0,
+        revision: 4,
+      })
+    );
+    clickByText(container, "清除");
+    await flush();
+    expect(container.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(mockedDiscard).toHaveBeenCalledWith("job-completed");
+  });
+
+  it("导出路径无目录段时退化为「已导出 文件名」，不拼出空文件夹名", async () => {
+    mockedExport.mockResolvedValueOnce("notes-译文.rtf");
+    render(true);
+    openDocumentTab();
+    clickByText(container, "选择文件…");
+    await flush();
+    emitProgress(snap({ job_id: "job-1", state: "completed", done: 4, progress: 100, revision: 5 }));
+
+    clickByText(container, "导出 RTF");
+    await flush();
+    expect(toastTexts()).toContain("已导出 notes-译文.rtf");
+    expect(document.body.textContent).not.toContain("「」");
   });
 });

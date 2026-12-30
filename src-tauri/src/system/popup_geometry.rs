@@ -35,11 +35,13 @@ pub const MAX_WIDTH: f64 = WIDTH_WIDE;
 pub const MIN_HEIGHT: f64 = 40.0;
 pub const MAX_HEIGHT: f64 = 480.0;
 
-/// 浮窗圆角（逻辑像素）—— 与 globals.css 的 `--radius-lg` 保持一致。
+/// 浮窗圆角（逻辑像素）—— 与 globals.css 的 `--qt-popup-radius` 保持一致。
 ///
-/// 系统级材质（macOS NSVisualEffectView 的圆角裁剪、Windows Acrylic 的
-/// 窗口形状）需要这个值在 Rust 侧也可见；CSS 变量无法跨进程传递。
-pub const RADIUS_LG: f64 = 14.0;
+/// 为什么从 14 调整为 8：Windows 11 的 DWM `DWMWCP_ROUND`（裁切 Acrylic 矩形背板的原生
+/// 圆角）实测曲率约为 8 逻辑像素。若 CSS 用 14px，两条圆弧半径不一致会叠出双重圆角亮边；
+/// 统一为 8px 后，DWM 裁切边界与 CSS 圆角重合，四角落点是干净的真实桌面。macOS 的
+/// Liquid Glass / Popover 材质层与 CSS 也读取同一个圆角值。
+pub const POPUP_CORNER_RADIUS: f64 = 8.0;
 
 /// 浮窗与光标之间的距离
 const OFFSET: f64 = 14.0;

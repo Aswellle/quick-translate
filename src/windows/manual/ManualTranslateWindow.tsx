@@ -694,7 +694,13 @@ export function ManualTranslateWindow() {
 
   const onPause = useCallback(async () => {
     if (!job) return;
-    await pauseDocumentJob(job.job_id).catch(() => undefined);
+    // 暂停/取消都是工具条上的主操作：失败时静默会让状态徽标纹丝不动，
+    // 读起来就是按钮坏了。与 onRetry 一致地把后端原因说出来。
+    try {
+      await pauseDocumentJob(job.job_id);
+    } catch (err) {
+      toast(errorText(err), "error");
+    }
   }, [job]);
 
   const onResume = useCallback(async () => {
@@ -723,7 +729,12 @@ export function ManualTranslateWindow() {
 
   const onCancel = useCallback(async () => {
     if (!job) return;
-    await cancelDocumentJob(job.job_id).catch(() => undefined);
+    // 与暂停同理：取消失败时必须说出来，否则按钮看起来毫无反应。
+    try {
+      await cancelDocumentJob(job.job_id);
+    } catch (err) {
+      toast(errorText(err), "error");
+    }
   }, [job]);
 
   const onRetry = useCallback(async () => {
@@ -745,10 +756,20 @@ export function ManualTranslateWindow() {
       const ext = doc?.export_extension || job.export_extension || "txt";
       const fileName = `${base}-译文.${ext}`;
       const written = await exportDocumentToFile(job.job_id, fileName);
-      // 只展示用户保存的文件名，不把完整磁盘目录平铺在底部浮层里。
+      // 只给出目录末级与文件名：导出位置由设置页决定、窗口内不可见，
+      // 成功提示若不给出处，用户仍要自己去猜文件落在哪；完整磁盘路径
+      // 会把这个短命浮层撑成一行满屏目录，不如只留最后一层。
       if (written) {
-        const savedName = written.split(/[\\/]/).pop() || fileName;
-        toast(`已导出 ${savedName}`, "success", 5000);
+        const parts = written.split(/[\\/]/);
+        const savedName = parts.pop() || fileName;
+        const dirTail = parts.pop();
+        toast(
+          dirTail
+            ? `已导出到「${dirTail}」文件夹：${savedName}`
+            : `已导出 ${savedName}`,
+          "success",
+          5000
+        );
       }
     } catch (err) {
       toast(errorText(err), "error");
@@ -759,6 +780,11 @@ export function ManualTranslateWindow() {
 
   const isTerminal = job
     ? ["completed", "partial", "cancelled", "failed"].includes(job.state)
+    : false;
+  /** 后端只允许 Completed/Partial 导出：清除确认里的「先导出」提示
+   *  必须与屏幕上真实存在的按钮一致，否则把用户指向一个不存在的出路。 */
+  const jobCanExport = job
+    ? job.state === "completed" || job.state === "partial"
     : false;
   /** 当前任务是否已有值得确认的进展：正在运行/排队暂停、或已产出译文/失败段。
    *  从未启动的 pending 任务（如敏感门取消后停在待开始）不算「正在进行的翻译」。 */
@@ -858,6 +884,10 @@ export function ManualTranslateWindow() {
 
   return (
     <div className="relative overflow-hidden flex flex-col h-full bg-[var(--surface-primary)] text-[var(--text-primary)]">
+      {/* 窗口的文档标题：视觉上重复了顶栏的页签名，但对读屏用户是唯一的
+          标题导航入口 —— 此前整个工作区没有 h1–h6，几百段的文稿页只能
+          从头线性读。 */}
+      <h1 className="sr-only">翻译工作区</h1>
       <div className="sr-only" role="status">
         {liveStatus}
       </div>
@@ -883,12 +913,16 @@ export function ManualTranslateWindow() {
               ["document", "文稿翻译"],
             ] as const
           ).map(([key, label]) => (
+            // 非当前页签的面板整块卸载：只在选中的页签上保留 aria-controls，
+            // 否则 IDREF 指向不存在的元素，读屏会读到「控制一个不存在的区域」。
             <button
               key={key}
               id={`workspace-mode-tab-${key}`}
               role="tab"
               aria-selected={mode === key}
-              aria-controls={`workspace-mode-panel-${key}`}
+              aria-controls={
+                mode === key ? `workspace-mode-panel-${key}` : undefined
+              }
               tabIndex={mode === key ? 0 : -1}
               type="button"
               onClick={() => setMode(key)}
@@ -908,7 +942,7 @@ export function ManualTranslateWindow() {
           <div className="min-w-0">
             <label
               htmlFor="workspace-source-lang"
-              className="block mb-1 px-0.5 text-[11px] font-medium text-[var(--text-tertiary)]"
+              className="block mb-1 px-0.5 text-[12px] font-medium text-[var(--text-tertiary)]"
             >
               源语言
             </label>
@@ -966,7 +1000,7 @@ export function ManualTranslateWindow() {
           <div className="min-w-0">
             <label
               htmlFor="workspace-target-lang"
-              className="block mb-1 px-0.5 text-[11px] font-medium text-[var(--text-tertiary)]"
+              className="block mb-1 px-0.5 text-[12px] font-medium text-[var(--text-tertiary)]"
             >
               目标语言
             </label>
@@ -1030,7 +1064,7 @@ export function ManualTranslateWindow() {
               <span
                 id="workspace-char-count"
                 className={[
-                  "text-[11px] tabular-nums",
+                  "text-[12px] tabular-nums",
                   overLimit
                     ? "text-orange-700 dark:text-orange-400 font-medium"
                     : "text-[var(--text-tertiary)]",
@@ -1171,7 +1205,7 @@ export function ManualTranslateWindow() {
             </span>
           </label>
           <span id="workspace-no-history-hint" className="sr-only">
-            开启后不保存本次翻译到历史记录。关闭窗口再打开仍保留勾选，重启应用后自动关闭。超过 5000 字的分段翻译本身就不会写入历史。
+            开启后不保存本次翻译到历史记录。关闭窗口再打开仍保留勾选，重启应用后自动关闭。超过 5000 字符的分段翻译本身就不会写入历史。
           </span>
         </footer>
       )}
@@ -1207,7 +1241,11 @@ export function ManualTranslateWindow() {
           description={
             confirm.kind === "discard"
               ? isTerminal
-                ? "当前的译文和任务记录将被清除且无法恢复。如需保留译文，请先点击导出。"
+                ? jobCanExport
+                  ? "当前的译文和任务记录将被清除且无法恢复。如需保留译文，请先点击导出。"
+                  : (job?.done ?? 0) > 0
+                    ? "当前的译文和任务记录将被清除且无法恢复。如需保留译文，请先用「复制全部译文」。"
+                    : "当前的任务记录将被清除且无法恢复。"
                 : "正在进行的翻译会停止，已翻译的内容不会保存到历史记录，也无法找回。"
               : jobHasWork
                 ? "当前文稿尚未导出的译文和翻译进度将被丢弃，且无法恢复。"
@@ -1451,7 +1489,7 @@ function DocumentPanel({
     sourceFormat && sourceFormat !== "text" ? `${sourceFormat.toUpperCase()} 文件` : null,
     `译为${languageLabel(job.target_lang)}`,
     doc?.page_count ? `共 ${doc.page_count} 页` : null,
-    doc?.total_chars ? `共 ${doc.total_chars.toLocaleString("en-US")} 字` : null,
+    doc?.total_chars ? `共 ${doc.total_chars.toLocaleString("en-US")} 字符` : null,
   ].filter(Boolean);
 
   return (
@@ -1501,7 +1539,7 @@ function DocumentPanel({
           </button>
         </div>
 
-        <div className="mt-1.5 flex items-center gap-2 text-[11px] text-[var(--text-tertiary)]">
+        <div className="mt-1.5 flex items-center gap-2 text-[12px] text-[var(--text-tertiary)]">
           <span className="tabular-nums shrink-0">
             {job.done} / {job.translatable} 段
             {job.failed > 0 && ` · ${job.failed} 段失败`}
@@ -1527,7 +1565,7 @@ function DocumentPanel({
         </div>
 
         {job.group_count > 1 && (
-          <p className="mt-1 text-[11px] tabular-nums text-[var(--text-tertiary)]">
+          <p className="mt-1 text-[12px] tabular-nums text-[var(--text-tertiary)]">
             {job.state === "pending" ? (
               <>
                 将按 {job.group_count.toLocaleString("en-US")} 组依次翻译（每组最多{" "}
@@ -1601,62 +1639,62 @@ function DocumentPanel({
           </button>
         </div>
 
-        {segments.length > 0 && (
-          <div className="mt-2 flex items-center gap-2">
-            <div
-              role="tablist"
-              aria-label="阅读方式"
-              className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-[var(--surface-secondary)]"
-              onKeyDown={(e) =>
-                onTablistKeyDown(
-                  e,
-                  viewMode === "translated" ? 0 : viewMode === "source" ? 1 : 2,
-                  3,
-                  (i) => setViewMode(i === 0 ? "translated" : i === 1 ? "source" : "compare")
-                )
-              }
-            >
-              {(
-                [
-                  ["translated", "译文"],
-                  ["source", "原文"],
-                  ["compare", "对照"],
-                ] as const
-              ).map(([key, label]) => (
-                <button
-                  key={key}
-                  id={`workspace-view-tab-${key}`}
-                  role="tab"
-                  aria-selected={viewMode === key}
-                  aria-controls="workspace-view-panel"
-                  tabIndex={viewMode === key ? 0 : -1}
-                  type="button"
-                  onClick={() => setViewMode(key)}
-                  className={[
-                    "px-2.5 py-1.5 rounded-md text-[12px] font-medium transition-colors",
-                    viewMode === key
-                      ? "bg-[var(--surface-primary)] text-[var(--text-primary)] shadow-sm"
-                      : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]",
-                  ].join(" ")}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-            <span className="text-[11px] tabular-nums text-[var(--text-tertiary)]">
-              共 {job.total} 段
-            </span>
-            <div className="-mr-1 ml-auto">
-              <CopyButton
-                key={viewMode}
-                text=""
-                loadText={handleCopyAllLoad}
-                disabled={copyAllDisabled}
-                label={copyAllLabel}
-              />
-            </div>
+        {/* 阅读方式工具条随任务常驻：分段还没回来时也保留视图切换骨架，
+            与下方常驻的 workspace-view-panel 构成稳定的 tab ↔ tabpanel 关系。 */}
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <div
+            role="tablist"
+            aria-label="阅读方式"
+            className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-[var(--surface-secondary)]"
+            onKeyDown={(e) =>
+              onTablistKeyDown(
+                e,
+                viewMode === "translated" ? 0 : viewMode === "source" ? 1 : 2,
+                3,
+                (i) => setViewMode(i === 0 ? "translated" : i === 1 ? "source" : "compare")
+              )
+            }
+          >
+            {(
+              [
+                ["translated", "译文"],
+                ["source", "原文"],
+                ["compare", "对照"],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                id={`workspace-view-tab-${key}`}
+                role="tab"
+                aria-selected={viewMode === key}
+                aria-controls="workspace-view-panel"
+                tabIndex={viewMode === key ? 0 : -1}
+                type="button"
+                onClick={() => setViewMode(key)}
+                className={[
+                  "px-2.5 py-1.5 rounded-md text-[12px] font-medium transition-colors",
+                  viewMode === key
+                    ? "bg-[var(--surface-primary)] text-[var(--text-primary)] shadow-sm"
+                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]",
+                ].join(" ")}
+              >
+                {label}
+              </button>
+            ))}
           </div>
-        )}
+          <span className="text-[12px] tabular-nums text-[var(--text-tertiary)]">
+            共 {job.total} 段
+          </span>
+          <div className="-mr-1 ml-auto">
+            <CopyButton
+              key={viewMode}
+              text=""
+              loadText={handleCopyAllLoad}
+              disabled={copyAllDisabled}
+              label={copyAllLabel}
+            />
+          </div>
+        </div>
       </div>
 
       {/* 文稿详情（随正文滚动）：一行元信息 + 输出格式徽标 + 一句边界说明 + 按需提示 */}
@@ -1681,9 +1719,9 @@ function DocumentPanel({
         </p>
         {warnings.length > 0 && (
           <div className="mt-2 rounded-lg bg-[var(--surface-primary)] px-2.5 py-2">
-            <p className="text-[12px] font-medium text-[var(--text-secondary)]">
+            <h2 className="text-[12px] font-medium text-[var(--text-secondary)]">
               原文与导出说明
-            </p>
+            </h2>
             <ul className="mt-1 space-y-1 pl-4 list-disc text-[12px] leading-relaxed text-[var(--text-secondary)]">
               {warnings.map((w) => (
                 <li key={`${w.code}:${w.part ?? ""}`}>{w.message}</li>
@@ -1694,7 +1732,7 @@ function DocumentPanel({
         <DocumentSourceSummaryBlock job={job} />
         {job.state === "paused" && (
           <p className="mt-2 text-[12px] text-[var(--text-secondary)]">
-            翻译已暂停，点「继续」将从下一段接着翻译，已完成的段落不会重译。
+            翻译已暂停，点「继续翻译」将从下一段接着翻译，已完成的段落不会重译。
           </p>
         )}
         {job.state === "cancelled" && (
@@ -1717,120 +1755,133 @@ function DocumentPanel({
       </div>
       {error && <ErrorBanner message={error} className="mt-2" />}
 
-      {/* 阅读区：译文 / 原文 / 对照（随 main 滚动，上方紧凑工具条始终可见） */}
-      {segments.length > 0 && (
-        <div
-          id="workspace-view-panel"
-          role="tabpanel"
-          aria-labelledby={`workspace-view-tab-${viewMode}`}
-          className="space-y-2 pt-3"
-        >
-{displayedSegments.map((seg) => {
-              const copyText =
-                viewMode === "source" ? seg.source_text : seg.translated_text;
-              const sourceBadge = segmentSourceBadge(seg, job.primary_provider);
-              return (
-                <article
-                  key={seg.index}
-                  className="rounded-lg bg-[var(--surface-secondary)] px-3 py-2.5"
-                >
-                  <div className="flex items-start gap-1.5">
-                    <div className="min-w-0 flex-1">
-                      {sourceBadge && (
-                        <span
-                          className={[
-                            "mb-1 inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium",
-                            sourceBadge.tone === "cache"
-                              ? "bg-amber-500/10 text-amber-800 dark:text-amber-400"
-                              : "bg-blue-500/10 text-blue-700 dark:text-blue-400",
-                          ].join(" ")}
-                        >
-                          {sourceBadge.text}
-                        </span>
-                      )}
-                      {seg.status === "failed" && (
-                        <p className="mb-1 text-[11px] font-medium text-red-700 dark:text-red-400">
-                          此段翻译失败：
-                          {documentErrorMessage(seg.error_code ?? "UNKNOWN")}
-                        </p>
-                      )}
-                      {viewMode !== "source" && seg.translated_text && (
-                        <p className="text-[13px] leading-[1.8] text-[var(--text-primary)] whitespace-pre-wrap break-words selectable">
-                          {seg.translated_text}
-                        </p>
-                      )}
-                      {viewMode === "translated" && !seg.translated_text && (
-                        <p className="text-[12px] text-[var(--text-tertiary)]">
-                          {seg.status === "preserved"
-                            ? "（无需翻译的内容，保留原文）"
-                            : seg.status === "failed"
-                              ? "（未翻译）"
-                              : "（待翻译）"}
-                        </p>
-                      )}
-                      {(viewMode === "source" || viewMode === "compare") && (
-                        <p
-                          className={[
-                            "text-[12.5px] leading-[1.75] whitespace-pre-wrap break-words selectable",
-                            viewMode === "compare"
-                              ? "mt-1.5 pt-1.5 border-t border-[var(--border-tertiary)] text-[var(--text-secondary)]"
-                              : "text-[var(--text-primary)]",
-                          ].join(" ")}
-                        >
-                          {seg.source_text}
-                        </p>
-                      )}
-                    </div>
-                    {copyText && (
-                      <CopyButton
-                        compact
-                        text={copyText}
-                        label={`第 ${seg.index + 1} 段${
-                          viewMode === "source" ? "原文" : "译文"
-                        }`}
-                        className="-mr-1 -mt-1 shrink-0"
-                      />
+      {/* 阅读区：译文 / 原文 / 对照（随 main 滚动，上方紧凑工具条始终可见）。
+          尚未产出分段时不留一片空白：主内容区什么都不显示，用户无法判断
+          是没开始、还在跑，还是已经坏了；同时保留 tabpanel 容器让上方
+          阅读方式页签的 aria-controls 始终指向真实存在的面板。 */}
+      <div
+        id="workspace-view-panel"
+        role="tabpanel"
+        aria-labelledby={`workspace-view-tab-${viewMode}`}
+        className={segments.length > 0 ? "space-y-2 pt-3" : "pt-3"}
+      >
+        {segments.length === 0 ? (
+          <p className="rounded-lg border border-dashed border-[var(--border-secondary)] px-3 py-4 text-[12px] leading-relaxed text-[var(--text-tertiary)] text-pretty">
+            {job.state === "pending"
+              ? "点上方「开始翻译」，译文会按段落显示在这里。"
+              : viewMode === "source"
+                ? "文稿分段会陆续显示在这里。"
+                : "译文会按段落陆续显示在这里。"}
+          </p>
+        ) : (
+          <>
+            {displayedSegments.map((seg) => {
+                  const copyText =
+                    viewMode === "source" ? seg.source_text : seg.translated_text;
+                  const sourceBadge = segmentSourceBadge(seg, job.primary_provider);
+                  return (
+                    <article
+                      key={seg.index}
+                      className="rounded-lg bg-[var(--surface-secondary)] px-3 py-2.5"
+                    >
+                      <div className="flex items-start gap-1.5">
+                        <div className="min-w-0 flex-1">
+                          {sourceBadge && (
+                            <span
+                              className={[
+                                "mb-1 inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium",
+                                sourceBadge.tone === "cache"
+                                  ? "bg-amber-500/10 text-amber-800 dark:text-amber-400"
+                                  : "bg-blue-500/10 text-blue-700 dark:text-blue-400",
+                              ].join(" ")}
+                            >
+                              {sourceBadge.text}
+                            </span>
+                          )}
+                          {seg.status === "failed" && (
+                            <p className="mb-1 text-[12px] font-medium text-red-700 dark:text-red-400">
+                              此段翻译失败：
+                              {documentErrorMessage(seg.error_code ?? "UNKNOWN")}
+                            </p>
+                          )}
+                          {viewMode !== "source" && seg.translated_text && (
+                            <p className="text-[13px] leading-[1.8] text-[var(--text-primary)] whitespace-pre-wrap break-words selectable">
+                              {seg.translated_text}
+                            </p>
+                          )}
+                          {viewMode === "translated" && !seg.translated_text && (
+                            <p className="text-[12px] text-[var(--text-tertiary)]">
+                              {seg.status === "preserved"
+                                ? "（无需翻译的内容，保留原文）"
+                                : seg.status === "failed"
+                                  ? "（未翻译）"
+                                  : "（待翻译）"}
+                            </p>
+                          )}
+                          {(viewMode === "source" || viewMode === "compare") && (
+                            <p
+                              className={[
+                                "text-[12.5px] leading-[1.75] whitespace-pre-wrap break-words selectable",
+                                viewMode === "compare"
+                                  ? "mt-1.5 pt-1.5 border-t border-[var(--border-tertiary)] text-[var(--text-secondary)]"
+                                  : "text-[var(--text-primary)]",
+                              ].join(" ")}
+                            >
+                              {seg.source_text}
+                            </p>
+                          )}
+                        </div>
+                        {copyText && (
+                          <CopyButton
+                            compact
+                            text={copyText}
+                            label={`第 ${seg.index + 1} 段${
+                              viewMode === "source" ? "原文" : "译文"
+                            }`}
+                            className="-mr-1 -mt-1 shrink-0"
+                          />
+                        )}
+                      </div>
+                    </article>
+                  );
+                })}
+              {segments.length > displayedSegments.length || job.total > displayedSegments.length ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 pb-2 text-[12px] text-[var(--text-secondary)]">
+                  <span className="tabular-nums">
+                    已显示前 {displayedSegments.length} 段，共 {job.total} 段
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      className={BTN_SECONDARY}
+                      onClick={() =>
+                        setVisibleSegmentLimit((n) =>
+                          Math.min(job.total, n + SEGMENT_VISIBLE_STEP)
+                        )
+                      }
+                    >
+                      再显示{" "}
+                      {Math.min(
+                        SEGMENT_VISIBLE_STEP,
+                        job.total - displayedSegments.length
+                      )}{" "}
+                      段
+                    </button>
+                    {job.total <= SEGMENT_VISIBLE_STEP * 2 && (
+                      <button
+                        type="button"
+                        className={BTN_SECONDARY}
+                        onClick={() => setVisibleSegmentLimit(job.total)}
+                      >
+                        显示全部
+                      </button>
                     )}
                   </div>
-                </article>
-              );
-            })}
-          {segments.length > displayedSegments.length || job.total > displayedSegments.length ? (
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 pb-2 text-[12px] text-[var(--text-secondary)]">
-              <span className="tabular-nums">
-                已显示前 {displayedSegments.length} 段，共 {job.total} 段
-              </span>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  className={BTN_SECONDARY}
-                  onClick={() =>
-                    setVisibleSegmentLimit((n) =>
-                      Math.min(job.total, n + SEGMENT_VISIBLE_STEP)
-                    )
-                  }
-                >
-                  再显示{" "}
-                  {Math.min(
-                    SEGMENT_VISIBLE_STEP,
-                    job.total - displayedSegments.length
-                  )}{" "}
-                  段
-                </button>
-                {job.total <= SEGMENT_VISIBLE_STEP * 2 && (
-                  <button
-                    type="button"
-                    className={BTN_SECONDARY}
-                    onClick={() => setVisibleSegmentLimit(job.total)}
-                  >
-                    显示全部
-                  </button>
-                )}
-              </div>
-            </div>
-          ) : null}
-        </div>
-      )}
+                </div>
+              ) : null}
+          </>
+        )}
+      </div>
     </section>
   );
 }

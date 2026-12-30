@@ -29,6 +29,7 @@ vi.mock("@/lib/commands", () => ({
   rememberPopupPosition: vi.fn(async () => {}),
   setPopupTheme: vi.fn(async () => {}),
   setPopupTransparency: vi.fn(async () => {}),
+  getPopupMaterialStatus: vi.fn(async () => null),
 }));
 
 vi.mock("@tauri-apps/api/window", () => ({

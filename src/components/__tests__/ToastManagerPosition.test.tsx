@@ -35,6 +35,19 @@ describe("ToastManager positionClassName", () => {
     expect(region.className).not.toContain("bottom-28");
   });
 
+  it("容器以 inset-x-0 全宽居中，不使用只剩 50vw 可用宽的 left-1/2 收缩定位", async () => {
+    await act(async () => {
+      root.render(<ToastManager />);
+    });
+    const region = container.querySelector('[aria-live="polite"]')!;
+    const cls = region.className.split(/\s+/);
+    expect(cls).toContain("inset-x-0");
+    expect(cls).toContain("px-4");
+    expect(cls).toContain("pointer-events-none");
+    expect(cls).not.toContain("left-1/2");
+    expect(cls).not.toContain("-translate-x-1/2");
+  });
+
   it("传入 bottom-28 时 Toast 栈上移，不遮挡底部操作栏", async () => {
     await act(async () => {
       root.render(<ToastManager positionClassName="bottom-28" />);

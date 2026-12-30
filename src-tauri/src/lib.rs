@@ -421,6 +421,7 @@ pub fn run() {
             commands::system::reset_popup_position,
             commands::system::set_popup_theme,
             commands::system::set_popup_transparency,
+            commands::system::get_popup_material_status,
             commands::system::resize_popup,
             commands::system::get_app_version,
             commands::system::notify_toast,
