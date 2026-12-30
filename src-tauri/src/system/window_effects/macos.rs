@@ -30,8 +30,8 @@ use objc2_app_kit::{
 use tauri::WebviewWindow;
 
 use super::{
-    cache_key, cache_put, MaterialKind, MaterialRequest, MaterialStatus, PopupMaterialCapabilities,
-    PopupMaterialReport,
+    cache_key, cache_put, cache_put_entry, MaterialKind, MaterialRequest, MaterialStatus,
+    PopupMaterialCapabilities, PopupMaterialReport,
 };
 
 // 与 window-vibrancy 0.8 一致的视图 tag（只读校验用，不依赖其私有类型）
@@ -167,7 +167,9 @@ fn detect_material_kind_on_main<R: tauri::Runtime>(
     } else if tag_check(NS_VIEW_TAG_BLUR_VIEW) {
         (MaterialKind::MacPopover, MaterialStatus::ApiAccepted)
     } else {
-        (MaterialKind::CssTintFallback, MaterialStatus::Requested)
+        // 视图层级里找不到玻璃/模糊子视图时，不能报 `Requested`（`Requested` 属于 native active，
+        // 会让前端切薄 tint CSS 而屏幕实际没有原生模糊）。如实报 `Fallback` 走更实的 CSS 底色。
+        (MaterialKind::CssTintFallback, MaterialStatus::Fallback)
     }
 }
 
@@ -275,12 +277,12 @@ pub fn platform_apply<R: tauri::Runtime>(
             } else {
                 None
             };
-            (
-                material,
-                status,
-                Some("tauri_set_effects_dispatched".to_string()),
-                diagnostic,
-            )
+            let code = if native_active || reduced {
+                Some("tauri_set_effects_dispatched".to_string())
+            } else {
+                None
+            };
+            (material, status, code, diagnostic)
         }
         None => (
             MaterialKind::CssTintFallback,
@@ -313,6 +315,69 @@ pub fn platform_apply<R: tauri::Runtime>(
         "macOS 浮窗原生材质请求已处理"
     );
     cache_put(key, req, &report);
+    report
+}
+
+/// 清除原生材质子视图（非用户 reduced 语义）：撤除 vibrancy 子视图、保留当前 appearance，
+/// 报告 `Fallback` + `material_cleared`，缓存签名置 `None` 以便后续恢复。
+pub fn platform_clear<R: tauri::Runtime>(
+    window: &WebviewWindow<R>,
+    key: Option<usize>,
+) -> PopupMaterialReport {
+    let prev = super::get_popup_material_status(window);
+    let report = if is_mock_runtime(window) {
+        PopupMaterialReport {
+            platform: "macos".to_string(),
+            os_version: platform_capabilities().os_version,
+            material: MaterialKind::CssTintFallback,
+            status: MaterialStatus::Fallback,
+            native_api_code: None,
+            diagnostic_code: Some("material_cleared".to_string()),
+            dark: prev.dark,
+            follow_system: prev.follow_system,
+            reduced_transparency: false,
+            native_supported: true,
+        }
+    } else {
+        let w_main = window.clone();
+        let clear_on_main = move |w: &WebviewWindow<R>| {
+            // `run_on_main_thread` 闭包执行时已在主线程；Tauri `set_effects` 在主线程同步内联执行
+            // vibrancy clear（tauri-runtime-wry `send_user_message` 按 `main_thread_id` 判断内联）。
+            let _ = w.set_effects(None);
+        };
+        let dispatched = if MainThreadMarker::new().is_some() {
+            clear_on_main(window);
+            true
+        } else {
+            window
+                .run_on_main_thread(move || clear_on_main(&w_main))
+                .is_ok()
+        };
+        PopupMaterialReport {
+            platform: "macos".to_string(),
+            os_version: platform_capabilities().os_version,
+            material: MaterialKind::CssTintFallback,
+            status: if dispatched {
+                MaterialStatus::Fallback
+            } else {
+                MaterialStatus::Failed
+            },
+            native_api_code: None,
+            diagnostic_code: Some(
+                if dispatched {
+                    "material_cleared"
+                } else {
+                    "main_thread_dispatch_failed"
+                }
+                .to_string(),
+            ),
+            dark: prev.dark,
+            follow_system: prev.follow_system,
+            reduced_transparency: false,
+            native_supported: true,
+        }
+    };
+    cache_put_entry(key, None, &report);
     report
 }
 

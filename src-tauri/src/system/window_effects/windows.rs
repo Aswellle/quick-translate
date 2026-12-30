@@ -34,8 +34,8 @@ use windows_sys::Win32::Graphics::Dwm::{
 };
 
 use super::{
-    cache_key, cache_put, MaterialKind, MaterialRequest, MaterialStatus, PopupMaterialCapabilities,
-    PopupMaterialReport,
+    cache_key, cache_put, cache_put_entry, MaterialKind, MaterialRequest, MaterialStatus,
+    PopupMaterialCapabilities, PopupMaterialReport,
 };
 
 const S_OK: HRESULT = 0;
@@ -365,6 +365,56 @@ pub fn platform_apply<R: tauri::Runtime>(
         );
     }
     cache_put(key, req, &report);
+    report
+}
+
+/// 清除原生背板（非用户 reduced 语义）：切到 `DWMSBT_NONE` + `DWMWCP_DONOTROUND`，
+/// 保留 dark hint 不动，报告 `Fallback` + `material_cleared`，缓存签名置 `None` 以便后续恢复。
+pub fn platform_clear<R: tauri::Runtime>(
+    window: &WebviewWindow<R>,
+    key: Option<usize>,
+) -> PopupMaterialReport {
+    let prev = super::get_popup_material_status(window);
+    let req = MaterialRequest {
+        dark: prev.dark,
+        follow_system: prev.follow_system,
+        reduced_transparency: false,
+    };
+    let Ok(hwnd_handle) = window.hwnd() else {
+        let r = make_report(
+            req,
+            MaterialKind::CssTintFallback,
+            MaterialStatus::Failed,
+            None,
+            Some("window_handle_unavailable"),
+        );
+        cache_put_entry(key, None, &r);
+        return r;
+    };
+    let hwnd = hwnd_handle.0 as isize;
+    let (major, _minor, build) = os_version_tuple();
+    let hr_backdrop = set_i32_attribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE);
+    if supports_immersive_dark(major, build) {
+        let _ = set_i32_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND);
+        let _ = set_u32_attribute(hwnd, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
+    }
+    let ok = hr_backdrop == S_OK;
+    let report = make_report(
+        req,
+        MaterialKind::CssTintFallback,
+        if ok {
+            MaterialStatus::Fallback
+        } else {
+            MaterialStatus::Failed
+        },
+        Some(hr_backdrop),
+        Some(if ok {
+            "material_cleared"
+        } else {
+            "native_api_rejected"
+        }),
+    );
+    cache_put_entry(key, None, &report);
     report
 }
 

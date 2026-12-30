@@ -141,10 +141,32 @@ impl MaterialRequest {
             reduced_transparency: false,
         }
     }
+
+    /// 由应用主题配置与减少透明开关构造请求。
+    ///
+    /// `theme` 取值 `"light" | "dark" | "system"`；`"system"` 时 `follow_system = true`
+    /// 且 `dark` 取系统当前明暗（`system_dark`），避免首帧原生 hint 硬编码浅色。
+    pub fn from_theme_and_reduced(
+        theme: &str,
+        reduce_transparency: bool,
+        system_dark: bool,
+    ) -> Self {
+        Self {
+            dark: match theme {
+                "dark" => true,
+                "light" => false,
+                _ => system_dark,
+            },
+            follow_system: theme == "system",
+            reduced_transparency: reduce_transparency,
+        }
+    }
 }
 
 struct MaterialCacheEntry {
-    request: MaterialRequest,
+    /// 产生该报告的材质请求；`None` 表示由 `clear_popup_material` 主动撤除，
+    /// 后续 `apply` 不得按签名去重跳过恢复。
+    request: Option<MaterialRequest>,
     report: PopupMaterialReport,
 }
 
@@ -169,18 +191,28 @@ pub(crate) fn cache_key<R: tauri::Runtime>(window: &WebviewWindow<R>) -> Option<
     }
 }
 
-pub(crate) fn cache_get(key: Option<usize>) -> Option<(MaterialRequest, PopupMaterialReport)> {
+pub(crate) fn cache_get(
+    key: Option<usize>,
+) -> Option<(Option<MaterialRequest>, PopupMaterialReport)> {
     let k = key?;
     let c = cache().lock().ok()?;
     c.get(&k).map(|e| (e.request, e.report.clone()))
 }
 
 pub(crate) fn cache_put(key: Option<usize>, req: MaterialRequest, report: &PopupMaterialReport) {
+    cache_put_entry(key, Some(req), report);
+}
+
+pub(crate) fn cache_put_entry(
+    key: Option<usize>,
+    request: Option<MaterialRequest>,
+    report: &PopupMaterialReport,
+) {
     if let (Some(k), Ok(mut c)) = (key, cache().lock()) {
         c.insert(
             k,
             MaterialCacheEntry {
-                request: req,
+                request,
                 report: report.clone(),
             },
         );
@@ -227,7 +259,9 @@ pub fn build_initial_report(req: MaterialRequest) -> PopupMaterialReport {
     PopupMaterialReport {
         platform: caps.platform,
         os_version: caps.os_version,
-        material: caps.fallback_material,
+        // material 与 status 保持自洽：native_supported 时目标材质即 preferred_material
+        // （尚未 apply 的状态为 Requested）；不支持时 preferred_material 本身就是 CssTintFallback。
+        material: caps.preferred_material,
         status: if caps.native_supported {
             MaterialStatus::Requested
         } else {
@@ -253,7 +287,7 @@ pub fn apply_popup_material<R: tauri::Runtime>(
 ) -> PopupMaterialReport {
     let key = cache_key(window);
     if let Some((prev_req, prev_report)) = cache_get(key) {
-        if prev_req == req {
+        if prev_req == Some(req) {
             return prev_report;
         }
     }
@@ -276,35 +310,45 @@ pub fn sync_popup_theme<R: tauri::Runtime>(
     dark: bool,
     follow_system: bool,
 ) -> PopupMaterialReport {
-    platform_sync_theme(window, dark, follow_system)
+    let key = cache_key(window);
+    let prev_entry = cache_get(key);
+    if let Some((Some(prev_req), prev_report)) = &prev_entry {
+        if prev_req.dark == dark && prev_req.follow_system == follow_system {
+            return prev_report.clone();
+        }
+    }
+    let was_cleared = prev_entry.as_ref().is_some_and(|(req, _)| req.is_none());
+    let report = platform_sync_theme(window, dark, follow_system);
+    if was_cleared {
+        // clear 状态在主题同步后仍保持「已撤除」：仅刷新主题字段，不把请求签名写成可 apply 去重的形态。
+        cache_put_entry(key, None, &report);
+    }
+    report
 }
 
 /// 同步减少透明效果（`enhanced = true` 表示开启「减少透明效果」）。
+/// 与 `apply_popup_material` 共用同一签名幂等入口，避免重复写 DWM 属性与重复日志。
 pub fn sync_popup_transparency<R: tauri::Runtime>(
     window: &WebviewWindow<R>,
     enhanced: bool,
 ) -> PopupMaterialReport {
     let prev = get_popup_material_status(window);
-    let req = MaterialRequest {
-        dark: prev.dark,
-        follow_system: prev.follow_system,
-        reduced_transparency: enhanced,
-    };
-    platform_apply(window, req, cache_key(window))
-}
-
-/// 清除浮窗原生材质并降级为 CSS 近实色/回退底色。
-pub fn clear_popup_material<R: tauri::Runtime>(window: &WebviewWindow<R>) -> PopupMaterialReport {
-    let prev = get_popup_material_status(window);
-    platform_apply(
+    apply_popup_material(
         window,
         MaterialRequest {
             dark: prev.dark,
             follow_system: prev.follow_system,
-            reduced_transparency: true,
+            reduced_transparency: enhanced,
         },
-        cache_key(window),
     )
+}
+
+/// 清除浮窗原生材质并降级为 CSS 半透明回退底色。
+///
+/// 与「用户开启减少透明」（`DisabledByUser`）区分：这里返回 `Fallback` + `material_cleared`，
+/// 且缓存请求签名为 `None`，后续显式 `apply_popup_material` / `sync_popup_transparency` 可正常恢复原生材质。
+pub fn clear_popup_material<R: tauri::Runtime>(window: &WebviewWindow<R>) -> PopupMaterialReport {
+    platform_clear(window, cache_key(window))
 }
 
 #[cfg(target_os = "macos")]
@@ -315,16 +359,14 @@ mod other;
 mod windows;
 
 #[cfg(target_os = "macos")]
-use macos::{platform_apply, platform_capabilities, platform_sync_theme};
+use macos::{platform_apply, platform_capabilities, platform_clear, platform_sync_theme};
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-use other::{platform_apply, platform_capabilities, platform_sync_theme};
+use other::{platform_apply, platform_capabilities, platform_clear, platform_sync_theme};
 #[cfg(target_os = "windows")]
-use windows::{platform_apply, platform_capabilities, platform_sync_theme};
+use windows::{platform_apply, platform_capabilities, platform_clear, platform_sync_theme};
 
-/// 浮窗圆角半径（与 `popup_geometry::POPUP_CORNER_RADIUS`、CSS `--qt-popup-radius` 一致）。
-pub fn popup_radius() -> f64 {
-    crate::system::popup_geometry::POPUP_CORNER_RADIUS
-}
+// 浮窗圆角半径唯一来源为 `popup_geometry::POPUP_CORNER_RADIUS`（CSS `--qt-popup-radius` 同步锁定），
+// 本模块不再额外暴露第二份圆角访问器，避免多处读取入口漂移。
 
 /// 供 Tauri command 按 label 查找浮窗（找不到时返回 None，不报错阻断翻译）。
 pub fn get_popup_window(app: &tauri::AppHandle) -> Option<WebviewWindow> {
@@ -414,7 +456,7 @@ mod tests {
 
     #[test]
     fn capabilities_report_platform_consistently() {
-        let caps = platform_capabilities();
+        let caps = capabilities();
         if cfg!(target_os = "windows") {
             assert_eq!(caps.platform, "windows");
             assert_eq!(caps.fallback_material, MaterialKind::CssTintFallback);
@@ -425,6 +467,55 @@ mod tests {
             assert_eq!(caps.platform, "linux_or_other");
             assert!(!caps.native_supported);
             assert_eq!(caps.preferred_material, MaterialKind::CssTintFallback);
+        }
+    }
+
+    #[test]
+    fn capabilities_serializes_expected_fields() {
+        let v = serde_json::to_value(capabilities()).unwrap();
+        for key in [
+            "platform",
+            "os_version",
+            "preferred_material",
+            "fallback_material",
+            "native_supported",
+            "supports_transient_backdrop",
+            "supports_dark_hint",
+        ] {
+            assert!(v.get(key).is_some(), "缺少能力字段 {key}");
+        }
+    }
+
+    #[test]
+    fn request_from_theme_and_reduced_resolves_dark_and_follow_system() {
+        for (theme, system_dark, expected_dark, expected_follow) in [
+            ("light", true, false, false),
+            ("dark", false, true, false),
+            ("system", true, true, true),
+            ("system", false, false, true),
+            ("unknown", true, true, false),
+        ] {
+            for reduced in [false, true] {
+                let req = MaterialRequest::from_theme_and_reduced(theme, reduced, system_dark);
+                assert_eq!(req.dark, expected_dark, "theme={theme}");
+                assert_eq!(req.follow_system, expected_follow, "theme={theme}");
+                assert_eq!(req.reduced_transparency, reduced);
+            }
+        }
+    }
+
+    #[test]
+    fn initial_report_non_reduced_material_matches_status() {
+        let caps = capabilities();
+        let r = build_initial_report(MaterialRequest::default_startup());
+        assert_eq!(r.material, caps.preferred_material);
+        if caps.native_supported {
+            assert_eq!(r.status, MaterialStatus::Requested);
+            assert_eq!(r.css_mode(), "native");
+        } else {
+            assert_eq!(r.status, MaterialStatus::Unsupported);
+            assert_eq!(r.material, MaterialKind::CssTintFallback);
+            assert_eq!(r.css_mode(), "fallback");
         }
     }
 

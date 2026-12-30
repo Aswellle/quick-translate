@@ -10,8 +10,8 @@
 use tauri::WebviewWindow;
 
 use super::{
-    cache_put, MaterialKind, MaterialRequest, MaterialStatus, PopupMaterialCapabilities,
-    PopupMaterialReport,
+    cache_put, cache_put_entry, MaterialKind, MaterialRequest, MaterialStatus,
+    PopupMaterialCapabilities, PopupMaterialReport,
 };
 
 pub fn platform_capabilities() -> PopupMaterialCapabilities {
@@ -61,6 +61,27 @@ pub fn platform_apply<R: tauri::Runtime>(
         }
     };
     cache_put(key, req, &report);
+    report
+}
+
+pub fn platform_clear<R: tauri::Runtime>(
+    window: &WebviewWindow<R>,
+    key: Option<usize>,
+) -> PopupMaterialReport {
+    let prev = super::get_popup_material_status(window);
+    let report = PopupMaterialReport {
+        platform: prev.platform,
+        os_version: prev.os_version,
+        material: MaterialKind::CssTintFallback,
+        status: MaterialStatus::Unsupported,
+        native_api_code: None,
+        diagnostic_code: Some("material_cleared".to_string()),
+        dark: prev.dark,
+        follow_system: prev.follow_system,
+        reduced_transparency: false,
+        native_supported: false,
+    };
+    cache_put_entry(key, None, &report);
     report
 }
 
