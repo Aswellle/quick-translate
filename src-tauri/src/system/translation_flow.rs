@@ -56,6 +56,47 @@ pub(crate) fn popup_effects() -> WindowEffectsConfig {
         .build()
 }
 
+/// 从 `AppState.config` 读取 `(theme, reduce_transparency)`（同步非 async 上下文使用，
+/// 例如 `on_window_event` 与 `setup`；与 `lib.rs` 中 `config.blocking_read()` 同一纪律）。
+pub(crate) fn read_material_theme_config(app: &AppHandle) -> Option<(String, bool)> {
+    let state = app.try_state::<crate::state::AppState>()?;
+    let cfg = state.config.blocking_read();
+    Some((
+        cfg.get("theme").unwrap_or_else(|| "system".to_string()),
+        cfg.get("reduce_transparency").as_deref() == Some("true"),
+    ))
+}
+
+/// `read_material_theme_config` 的 async 版本：在 `async fn show_popup_window` 等 Tokio 任务
+/// 内用 `.await` 读取 `RwLock`，绝不在 Tokio 运行时上下文里调 `blocking_read()`。
+pub(crate) async fn read_material_theme_config_async(app: &AppHandle) -> Option<(String, bool)> {
+    let state = app.try_state::<crate::state::AppState>()?;
+    let cfg = state.config.read().await;
+    Some((
+        cfg.get("theme").unwrap_or_else(|| "system".to_string()),
+        cfg.get("reduce_transparency").as_deref() == Some("true"),
+    ))
+}
+
+/// 由 `(theme, reduce_transparency)` 构造初始/同步材质请求。
+/// `follow_system` 时 `dark` 取 `system_dark`（窗口当前 OS 主题，tao 在未 `set_theme` 时
+/// 返回 `should_use_dark_mode()` / `get_ns_theme()` 的系统结果）。
+pub(crate) fn material_request_from_theme_config(
+    theme_cfg: Option<(String, bool)>,
+    system_dark: bool,
+) -> window_effects::MaterialRequest {
+    match theme_cfg {
+        Some((theme, reduce)) => {
+            window_effects::MaterialRequest::from_theme_and_reduced(&theme, reduce, system_dark)
+        }
+        None => window_effects::MaterialRequest::default_startup(),
+    }
+}
+
+fn webview_system_is_dark(window: &WebviewWindow) -> bool {
+    window.theme().ok() == Some(tauri::Theme::Dark)
+}
+
 /// 浮窗窗口的唯一构建入口。
 ///
 /// 三条创建路径（ensure_popup_window / show_popup_window / 未来新增）
@@ -69,6 +110,8 @@ pub(crate) fn popup_effects() -> WindowEffectsConfig {
 ///     裁切，不依赖 DWM 对自定义透明窗的自动圆角猜测。
 ///   - 建窗一律先隐藏（`visible(false)`），随后同步应用材质/主题 hint，最后才按需 `show()`，
 ///     避免「窗口先亮出来、材质后画上去」的首帧透明板。
+///   - 各平台 builder 都不传 `.effects(...)`，原生材质统一只由 `window_effects` 一处下发，
+///     避免 macOS 创建期 `effects` 与随后 `apply` 两次 clear + 重建玻璃子视图。
 fn build_popup_window(
     app: &AppHandle,
     position: (f64, f64),
@@ -87,8 +130,7 @@ fn build_popup_window(
     };
     // 建窗初始位置属于程序性定位，不能被 WindowEvent::Moved 误记为用户拖拽
     popup_geometry::note_programmatic_position(position.0, position.1);
-    #[allow(unused_mut)]
-    let mut builder = builder
+    let builder = builder
         .title("QuickTranslate")
         .additional_browser_args(crate::system::BROWSER_ARGS)
         .decorations(false)
@@ -107,20 +149,14 @@ fn build_popup_window(
         .inner_size(POPUP_LOGICAL_W, POPUP_LOGICAL_H)
         .position(position.0, position.1);
 
-    // macOS 材质参数通过 Tauri effects 声明；Windows 不使用 builder effects，
-    // 由下方 window_effects 同步直接调用 DWM（保证拿到真实 HRESULT 与读回校验）。
-    #[cfg(target_os = "macos")]
-    {
-        builder = builder.effects(popup_effects());
-    }
-
     let window = builder.build()?;
 
-    // 在隐藏状态下同步原生材质与主题 hint（Windows 直接同步 DWM 调用）
-    let report = window_effects::apply_popup_material_force(
-        &window,
-        window_effects::MaterialRequest::default_startup(),
+    // 在隐藏状态下同步原生材质与主题 hint（Windows 直接同步 DWM 调用；macOS 统一在此投递 set_effects）
+    let req = material_request_from_theme_config(
+        read_material_theme_config(app),
+        webview_system_is_dark(&window),
     );
+    let report = window_effects::apply_popup_material_force(&window, req);
     tracing::info!(
         event = "popup_material_capability_detected",
         platform = %report.platform,
@@ -214,6 +250,12 @@ pub(crate) async fn show_popup_window(app: &AppHandle, position: &PopupPosition)
 
     if let Some(window) = app.get_webview_window(POPUP_LABEL) {
         tracing::info!("[show_popup_window] 找到 popup，设置位置={:?}", target);
+        // 复用已存在窗口也走统一幂等材质入口（签名未变时零原生调用直接返回缓存）。
+        let req = material_request_from_theme_config(
+            read_material_theme_config_async(app).await,
+            webview_system_is_dark(&window),
+        );
+        window_effects::apply_popup_material(&window, req);
         popup_geometry::note_programmatic_position(target.0, target.1);
         if let Err(e) = window.set_position(tauri::LogicalPosition::new(target.0, target.1)) {
             // 位置失败不阻断显示：浮窗沿用上一次的位置，仍然可见
@@ -506,7 +548,6 @@ pub(crate) fn reposition_popup(app: &AppHandle, width: f64, height: f64) -> bool
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "macos")]
     use super::*;
 
     /// macOS 必须同时声明 Liquid Glass 与 Popover 回退，且与 window_effects 恢复路径共用同一声明。
@@ -522,12 +563,58 @@ mod tests {
         assert_eq!(config.radius, Some(popup_geometry::POPUP_CORNER_RADIUS));
     }
 
-    /// Windows 不在 builder 层声明 legacy Acrylic effect（改由 window_effects 直接调 DWM）。
-    #[cfg(target_os = "windows")]
+    /// 各平台 builder 均不声明 `.effects(`，原生材质只由 `window_effects` 一处下发，
+    /// 且建窗首帧请求来自真实配置而非硬编码 `default_startup()`。
     #[test]
-    fn windows_popup_effects_not_declared_in_builder() {
+    fn builder_does_not_double_declare_effects_and_uses_config_request() {
         let src = include_str!("translation_flow.rs");
         assert!(src.contains(".shadow(false)"));
         assert!(src.contains("window_effects::apply_popup_material_force"));
+        assert!(src.contains("read_material_theme_config(app)"));
+        // 排除注释与测试断言字符串本身：builder 链式调用处不得出现 `.effects(`。
+        let builder_call = src
+            .split("let builder = builder")
+            .nth(1)
+            .expect("存在 builder 链式调用")
+            .split("let window = builder.build()?")
+            .next()
+            .expect("builder 链式调用闭合");
+        assert!(
+            !builder_call.contains(".effects("),
+            "builder 不得声明 effects，避免与 window_effects 双重投递"
+        );
+    }
+
+    #[test]
+    fn initial_material_request_follows_theme_and_reduce_config() {
+        use crate::system::window_effects::MaterialRequest;
+        assert_eq!(
+            material_request_from_theme_config(Some(("dark".into(), true)), false),
+            MaterialRequest {
+                dark: true,
+                follow_system: false,
+                reduced_transparency: true,
+            }
+        );
+        assert_eq!(
+            material_request_from_theme_config(Some(("light".into(), false)), true),
+            MaterialRequest {
+                dark: false,
+                follow_system: false,
+                reduced_transparency: false,
+            }
+        );
+        assert_eq!(
+            material_request_from_theme_config(Some(("system".into(), false)), true),
+            MaterialRequest {
+                dark: true,
+                follow_system: true,
+                reduced_transparency: false,
+            }
+        );
+        assert_eq!(
+            material_request_from_theme_config(None, true),
+            MaterialRequest::default_startup()
+        );
     }
 }

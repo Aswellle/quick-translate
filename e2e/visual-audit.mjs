@@ -102,6 +102,7 @@ async function probe(page, label) {
     return {
       hash: location.hash,
       dark: document.documentElement.classList.contains("dark"),
+      popupMaterial: document.documentElement.getAttribute("data-popup-material"),
       innerW: window.innerWidth,
       innerH: window.innerHeight,
       horizOverflowPx: overflowX > 0 ? overflowX : 0,
@@ -114,7 +115,7 @@ async function probe(page, label) {
   prev[label] = info;
   writeFileSync(file, JSON.stringify(prev, null, 2), "utf8");
   console.log(
-    `  [probe] ${label}: dark=${info.dark} overflowPx=${info.horizOverflowPx} lowContrast=${info.lowContrast.length} smallText=${info.smallText.length}`
+    `  [probe] ${label}: dark=${info.dark} popupMaterial=${info.popupMaterial} overflowPx=${info.horizOverflowPx} lowContrast=${info.lowContrast.length} smallText=${info.smallText.length}`
   );
 }
 
@@ -126,6 +127,45 @@ async function setDarkTheme(page, dark) {
     })()`
   );
   await sleep(500);
+}
+
+// 通过真实 IPC 同时切换主题与减少透明，并等待后端材质报告、`.dark` 类与
+// `<html data-popup-material>`（native | fallback | reduced）全部一致后返回状态。
+async function waitPopupMaterial(page, { dark, reduced, timeoutMs = 6000 }) {
+  await page.invoke("set_config_batch", {
+    updates: [
+      ["theme", dark ? "dark" : "light"],
+      ["reduce_transparency", reduced ? "true" : "false"],
+    ],
+  });
+  const deadline = Date.now() + timeoutMs;
+  let state = null;
+  while (Date.now() < deadline) {
+    const report = await page.invoke("get_popup_material_status");
+    const dom = await page.evaluate(`({
+      dark: document.documentElement.classList.contains("dark"),
+      cssMode: document.documentElement.getAttribute("data-popup-material"),
+    })`);
+    state = { ...dom, report };
+    const expectedCssMode = !report
+      ? "fallback"
+      : report.reduced_transparency || report.status === "disabled_by_user"
+        ? "reduced"
+        : ["api_accepted", "requested"].includes(report.status)
+          ? "native"
+          : "fallback";
+    if (
+      dom.dark === dark &&
+      report &&
+      report.dark === dark &&
+      report.reduced_transparency === reduced &&
+      dom.cssMode === expectedCssMode
+    ) {
+      return state;
+    }
+    await sleep(150);
+  }
+  throw new Error(`浮窗材质未稳定到 dark=${dark} reduced=${reduced}: ${JSON.stringify(state)}`);
 }
 
 async function clickButton(page, pattern, scopeExpr = "document") {
@@ -492,7 +532,7 @@ db.close()
       settings.close();
     }
 
-    // ── F. 浮窗默认态 ──
+    // ── F. 浮窗默认态与材质矩阵 ──
     const targetsAfter = await refreshTargets(app.port);
     const popupTarget =
       findTarget(targetsAfter, "index.html") || targetsAfter.find((t) => t.webSocketDebuggerUrl);
@@ -506,6 +546,24 @@ db.close()
       await setDarkTheme(pp, true);
       await shot(pp, "30-popup-default-dark", { width: 400, height: 300 });
       await setDarkTheme(pp, false);
+
+      // 31–34 材质矩阵：主题 × 减少透明经真实 IPC 切换，固定 400×300（2x）采集，
+      // 截图前等待后端材质报告与 data-popup-material 档位一致（native/fallback/reduced）。
+      for (const [name, dark, reduced] of [
+        ["31-popup-material-light", false, false],
+        ["32-popup-material-dark", true, false],
+        ["33-popup-material-reduced-light", false, true],
+        ["34-popup-material-reduced-dark", true, true],
+      ]) {
+        const state = await waitPopupMaterial(pp, { dark, reduced });
+        console.log(
+          `  [material] ${name}: css=${state.cssMode} material=${state.report.material} status=${state.report.status}`
+        );
+        await shot(pp, name, { width: 400, height: 300 });
+        await probe(pp, name);
+      }
+      // 恢复浅色非 reduced，避免污染退出配置
+      await waitPopupMaterial(pp, { dark: false, reduced: false });
       pp.close();
     }
 

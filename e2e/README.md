@@ -49,6 +49,7 @@ node e2e/run.mjs smoke        # 指定场景
 | `manual-privacy` | 「不保存到历史」IPC 与 UI 双路径（0 历史写入、徽标、不持久化配置）、文本敏感确认取消/放行 force 链路 |
 | `cross-module-sync` | 设置窗口改 `target_lang` / `sensitive_filter_enabled` 经 `config-changed` 实时同步到工作区与文稿门，历史窗口来源筛选隔离文稿记录 |
 | `document-lifecycle` | 取消任务「继续翻译」补跑剩余段且成功段不重译、挂载恢复自动切文稿页与真实字符数、敏感门取消后「开始翻译」恢复入口、知情确认主蓝按钮、未启动任务「清除」不弹误导框、「导入新文档」按钮 |
+| `popup-material` | 离线、不触碰剪贴板：材质报告与平台能力一致性、原生材质 CSS 壳契约（单圆角/无 box-shadow/无 backdrop-filter）、浅/深/减少透明矩阵与 API 状态联动、红绿灯固定 aria-label + `aria-expanded`/`aria-pressed` + 折叠/切宽尺寸联动、20 次 show/hide 材质不漂移 |
 
 ## 视觉审计（非断言套件）
 

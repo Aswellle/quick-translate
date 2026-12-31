@@ -367,9 +367,10 @@ html, body, #root {
    `:where()` 使 `:not()` 特异性归零，整体保持 (0,1,0)，与 `.popup-container` 层级一致。 */
 :root:where(:not(.reduce-transparency)):where(:not([data-popup-material="reduced"])) .popup-container {
   --text-secondary: #262628;
-  /* tertiary 用于折叠态语言方向/元信息；黑壁纸被 Acrylic 最亮变体提亮到约 165 灰度时，
-     全局 #6E6E73 只有约 3.6:1，提级到 #3A3A3E 后为 4.6:1+。 */
-  --text-tertiary: #3A3A3E;
+  /* tertiary 用于折叠态语言方向/元信息、idle 与错误码文字；纯黑背景下
+     DWMSBT_TRANSIENTWINDOW 背板仍是约 135 灰，叠 0.14 白 tint 后实测最差玻璃底约 152 灰：
+     原 #3A3A3E 仅 3.93:1（低于 AA 4.5:1），改 #2C2C30 后实测 4.82:1。 */
+  --text-tertiary: #2C2C30;
   --hover-bg: rgba(0, 0, 0, 0.10);
   --active-bg: rgba(0, 0, 0, 0.16);
   --copy-hover-text: var(--popup-text-primary);
@@ -1080,7 +1081,9 @@ select.workspace-select:focus-visible {
    （::after 已由 content:none 关闭，这里同时撤掉 ::before 顶部受光渐变）。
    同样恢复次级文字基值，避免与 reduce 近实色面板撞色或层次塌掉。 */
 :root[data-popup-material="reduced"]:not(.reduce-transparency) .popup-container {
-  background: rgba(255, 255, 255, 0.96);
+  /* alpha 与 @media (prefers-reduced-transparency: reduce) 和 .reduce-transparency 保持
+     完全一致（0.94 / 0.92），避免后端 data-popup-material 写入前后底色从 0.94 跳到 0.96。 */
+  background: rgba(255, 255, 255, 0.94);
   border-color: rgba(0, 0, 0, 0.12);
   --text-secondary: #3A3A3E;
   --text-tertiary: #69696E;
@@ -1089,7 +1092,7 @@ select.workspace-select:focus-visible {
   --copy-hover-text: var(--text-primary);
 }
 :root[data-popup-material="reduced"]:not(.reduce-transparency).dark .popup-container {
-  background: rgba(28, 28, 30, 0.95);
+  background: rgba(28, 28, 30, 0.92);
   border-color: rgba(255, 255, 255, 0.14);
   --text-secondary: #C0C0C5;
   --text-tertiary: #C7C7CC;
@@ -1098,10 +1101,10 @@ select.workspace-select:focus-visible {
   --copy-hover-text: var(--text-primary);
 }
 :root[data-popup-material="reduced"] .popup-reading-surface {
-  background: rgba(255, 255, 255, 0.96);
+  background: rgba(255, 255, 255, 0.94);
 }
 :root[data-popup-material="reduced"].dark .popup-reading-surface {
-  background: rgba(28, 28, 30, 0.95);
+  background: rgba(28, 28, 30, 0.92);
 }
 :root[data-popup-material="reduced"] .popup-container::before {
   background: none;

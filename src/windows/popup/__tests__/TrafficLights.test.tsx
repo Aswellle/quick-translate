@@ -99,19 +99,24 @@ describe("TrafficLights 无障碍契约", () => {
     // 而 aria-pressed 同步表达状态。wide=true 时读屏得到「阅读宽度，已按下」
     // —— 用户无法分辨「阅读宽度」是当前状态还是点下去会变成什么。
     // 折叠按钮同理（"展开"/"折叠" 配 aria-expanded）。
-    // 约定：label = 动作（点下去会发生什么），aria-* = 当前状态。
-    const normal = render({ wide: false, collapsed: false });
-    const [, collapseN, wideN] = buttons(normal.container);
-    expect(wideN.getAttribute("aria-label")).toBe("阅读宽度");
-    expect(collapseN.getAttribute("aria-label")).toBe("折叠");
+    // 约定：aria-label = 固定动作名称，aria-expanded / aria-pressed = 当前状态。
+    // title（视觉 tooltip）可提示当前点击的具体目标动作，不承担读屏名称。
+    const normal = render({ wide: false, collapsed: false, activated: false });
+    const [closeN, collapseN, wideN] = buttons(normal.container);
+    expect(closeN.getAttribute("aria-label")).toBe("关闭");
+    expect(wideN.getAttribute("aria-label")).toBe("切换阅读宽度");
+    expect(collapseN.getAttribute("aria-label")).toBe("折叠/展开");
 
-    const wide = render({ wide: true, collapsed: false });
-    const [, , wideW] = buttons(wide.container);
-    expect(wideW.getAttribute("aria-label")).toBe("标准宽度");
+    const wide = render({ wide: true, collapsed: false, activated: true });
+    const [closeA, , wideW] = buttons(wide.container);
+    expect(wideW.getAttribute("aria-label")).toBe("切换阅读宽度");
+    expect(closeA.getAttribute("aria-label")).toBe("关闭");
+    expect(closeA.getAttribute("title")).toContain("Esc");
 
     const collapsed = render({ collapsed: true });
     const [, collapseC] = buttons(collapsed.container);
-    expect(collapseC.getAttribute("aria-label")).toBe("展开");
+    expect(collapseC.getAttribute("aria-label")).toBe("折叠/展开");
+    expect(collapseC.getAttribute("aria-expanded")).toBe("false");
   });
 
   it("图标对辅助技术隐藏，避免与 aria-label 重复播报", () => {
